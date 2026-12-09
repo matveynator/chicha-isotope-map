@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "อยู่ในอากาศ",
   "api_example_archive_desc": "ดาวน์โหลดแพ็กเกจ tgz ที่มีไฟล์ .json ทั้งหมดเมื่อเปิดใช้งานคลัง JSON",
   "api_example_archive_link": "ดาวน์โหลดคลังรายสัปดาห์",
   "api_example_archive_note": "หากปิดคลัง เซิร์ฟเวอร์จะส่งกลับ HTTP 404 Not Found",

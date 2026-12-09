@@ -349,6 +349,15 @@
     <footer>
       Server: <code>chicha-isotope-map</code>. Explore the web map at <a href="/" target="_blank" rel="noopener">/</a>.
     </footer>
-  </main>
+  <section id="environmental-measurements">
+  <h2>Environmental measurements</h2>
+  <p>Track JSON and archives expose <code>original</code>, <code>environment</code>,
+    <code>airborne</code> and <code>snowAnalysis</code> for each measurement.
+    Missing values are <code>null</code>. Track-level <code>flight</code> describes confirmed airborne segments.</p>
+  <p>Use <code>airborne=1</code> on <code>/get_markers</code>, <code>/stream_markers</code>
+    and <code>/stream_playback</code> to select airborne observations.
+    <code>include=environment</code> requests stored observations in map, latest and realtime history responses.</p>
+</section>
+</main>
 </body>
 </html>

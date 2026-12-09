@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "In die lug",
   "api_example_archive_desc": "Laai 'n tgz-pakket af met elke gepubliseerde .json-lêer wanneer die bediener die JSON-argief aktiveer.",
   "api_example_archive_link": "Laai weeklikse argief af",
   "api_example_archive_note": "As argiewe gedeaktiveer is, gee die bediener HTTP 404 Not Found terug.",

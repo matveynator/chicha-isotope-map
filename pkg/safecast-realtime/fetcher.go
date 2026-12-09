@@ -133,6 +133,18 @@ func metricKeyFor(raw string) (string, bool) {
 	if strings.Contains(raw, "humidity") || strings.HasPrefix(raw, "humid") {
 		return "humidity_percent", true
 	}
+	switch raw {
+	case "altitude", "altitude_m", "height_m":
+		return "altitude", true
+	case "counts", "raw_counts":
+		return "counts", true
+	case "integration_seconds", "integration_time_seconds":
+		return "integration_seconds", true
+	case "horizontal_accuracy", "horizontal_accuracy_m":
+		return "horizontal_accuracy", true
+	case "vertical_accuracy", "vertical_accuracy_m":
+		return "vertical_accuracy", true
+	}
 	if strings.Contains(raw, "press") || strings.Contains(raw, "baro") {
 		return "pressure_hpa", true
 	}

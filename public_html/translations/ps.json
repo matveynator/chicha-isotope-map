@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "په هوا کې",
   "api_example_archive_desc": "کله چې سرور د JSON آرشیف فعال کړي، د ټولو خپرو شوو .json فایلونو لرونکی tgz بنډل ښکته کوي.",
   "api_example_archive_link": "اونیز آرشیف ښکته کړئ",
   "api_example_archive_note": "که آرشیفونه غیر فعال وي، سرور HTTP 404 Not Found بېرته ورکوي.",

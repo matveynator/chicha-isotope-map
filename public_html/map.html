@@ -5689,7 +5689,51 @@ function buildRealtimeIcon(marker, zoomLevel, nowSec) {
  * should be displayed according to current speed-filter state.
  * In single-track view there is no filtering — show everything.
  */
+let airborneOnly = new URLSearchParams(location.search).get('airborne') === '1';
+
+function openAirborneMarkerStream(query) {
+  const events = new EventTarget();
+  const endpoint = new URL('/ws/environment', window.location.href);
+  endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';
+  endpoint.search = new URLSearchParams(query);
+  const connection = new WebSocket(endpoint);
+  let settled = false;
+  events.addEventListener('message', function(event) { if (events.onmessage) events.onmessage(event); });
+  events.addEventListener('error', function(event) { if (events.onerror) events.onerror(event); });
+  events.close = function() {
+    settled = true;
+    connection.close();
+  };
+  connection.addEventListener('message', function(message) {
+    let packet;
+    try {
+      packet = JSON.parse(message.data);
+    } catch (error) {
+      console.warn('Invalid airborne stream message', error);
+      events.dispatchEvent(new Event('error'));
+      return;
+    }
+    if (packet.event === 'marker') {
+      events.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(packet.marker) }));
+    } else if (packet.event === 'done') {
+      settled = true;
+      events.dispatchEvent(new MessageEvent('done', { data: 'end' }));
+      connection.close();
+    } else if (packet.event === 'error') {
+      console.warn(packet.error);
+      events.dispatchEvent(new Event('error'));
+    }
+  });
+  connection.addEventListener('close', function() {
+    if (!settled) {
+      events.dispatchEvent(new Event('error'));
+    }
+  });
+  return events;
+}
+
 function shouldDisplayBySpeed(speed) {
+  if (airborneOnly) return speed >= 0;
   /* Key line */
   if (isTrackView) return true;        // filter disabled in track view
 
@@ -6226,6 +6270,7 @@ function buildMapStateParams() {
   params.set('maxLon', maxLon);
   params.set('zoom', zoom);
   params.set('layer', layer);
+  if (airborneOnly) params.set('airborne', '1');
 
   const theme = getThemePreference();
   if (theme) {
@@ -6712,6 +6757,7 @@ function parseMarkerStreamQueryParams(params, layerName) {
   }
   return {
     layerName: layerName || '',
+    airborne: params.get('airborne') || '',
     zoom: zoom,
     minLat: minLat,
     minLon: minLon,
@@ -6747,6 +6793,7 @@ function markerStreamRequestCompatible(cachedQuery, requestedQuery) {
   }
   return (cachedQuery.layerName || '') === (requestedQuery.layerName || '') &&
     (cachedQuery.trackID || '') === (requestedQuery.trackID || '') &&
+    (cachedQuery.airborne || '') === (requestedQuery.airborne || '') &&
     (cachedQuery.speeds || '') === (requestedQuery.speeds || '') &&
     (cachedQuery.dateFrom || '') === (requestedQuery.dateFrom || '') &&
     (cachedQuery.dateTo || '') === (requestedQuery.dateTo || '') &&
@@ -9312,6 +9359,8 @@ document.addEventListener('DOMContentLoaded', function () {
           row('sfCar', 'car', state.car, transportCarTitle),
           row('sfPlane', 'airplane', state.plane, transportPlaneTitle)
         );
+        pieces.push('<label class="speed-filter-row"><input id="sfAirborne" type="checkbox"' +
+          (airborneOnly ? ' checked' : '') + '> ' + escapeHtml(translate('filter_airborne')) + '</label>');
         div.innerHTML = pieces.join('');
         refreshThemedNewIcons();
 
@@ -9335,6 +9384,12 @@ document.addEventListener('DOMContentLoaded', function () {
         // attach change-handlers
         checkboxes.forEach(cb => {
           cb.addEventListener('change', () => {
+            if (cb.id === 'sfAirborne') {
+              airborneOnly = cb.checked;
+              updateMarkers(true);
+              updateUrl();
+              return;
+            }
             const prevState = cloneMarkerFilterState(state);
             if (window.safecastRealtimeEnabled) {
               state.live = div.querySelector('#sfLive').checked;
@@ -9707,6 +9762,36 @@ function createDateRangeSlider(){
       params.set('speeds', speedTags.join(','));
     }
 
+    if (airborneOnly) {
+      params.set('playback', '1');
+      params.delete('speeds');
+      return new Promise(function(resolve, reject) {
+        const stream = openAirborneMarkerStream(params);
+        const tracks = new Map();
+        const abort = function() {
+          stream.close();
+          reject(new DOMException('Playback cancelled', 'AbortError'));
+        };
+        signal.addEventListener('abort', abort, { once: true });
+        stream.onmessage = function(message) {
+          const marker = JSON.parse(message.data);
+          if (!tracks.has(marker.trackID)) tracks.set(marker.trackID, { trackID: marker.trackID, points: [] });
+          tracks.get(marker.trackID).points.push(marker);
+        };
+        stream.addEventListener('done', function() {
+          signal.removeEventListener('abort', abort);
+          tracks.forEach(onTrackReady);
+          onDone();
+          resolve();
+        });
+        stream.onerror = function() {
+          signal.removeEventListener('abort', abort);
+          stream.close();
+          reject(new Error('airborne_playback_failed'));
+        };
+        if (signal.aborted) abort();
+      });
+    }
     const resp = await fetch('/stream_playback?' + params.toString(), { signal: signal });
     if (!resp.ok) {
       throw new Error('playback_fetch_failed');
@@ -10468,6 +10553,7 @@ function buildMarkerViewKey() {
   const zoom = map.getZoom();
   // Round to fixed precision so minor float drift doesn't thrash reloads.
   return [
+    airborneOnly,
     zoom,
     bounds.getSouthWest().lat.toFixed(5),
     bounds.getSouthWest().lng.toFixed(5),
@@ -10591,6 +10677,7 @@ function buildIncrementalBoundsRegions(previousBounds, nextBounds) {
 }
 
 function markerLayerEnabled(name, state) {
+  if (airborneOnly) return name === 'plane';
   if (!state) {
     return false;
   }
@@ -10898,7 +10985,7 @@ function startMarkerLayerStream(layerName, params, viewKey, handlers) {
     return;
   }
 
-  const es = new EventSource('/stream_markers?' + params.toString());
+  const es = airborneOnly ? openAirborneMarkerStream(params) : new EventSource('/stream_markers?' + params.toString());
   if (!state.source || typeof state.source.add !== 'function') {
     state.source = new Set();
   }
@@ -11336,7 +11423,9 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
       maxLat: requestBounds.maxLat,
       maxLon: requestBounds.maxLon,
     });
-    if (speedTag) {
+    if (airborneOnly) {
+      params.set('airborne', '1');
+    } else if (speedTag) {
       params.set('speeds', speedTag);
     }
     if (includeRealtime) {
@@ -11528,6 +11617,7 @@ function updateMarkers(forceReload){
     maxLat: prefetchBounds.maxLat,
     maxLon: prefetchBounds.maxLon
   };
+  if (airborneOnly) params.airborne = '1';
   if (currentTrackID) {
     params.trackID = currentTrackID; // focus on a single track when set
     params.realtime = 0;
@@ -11640,7 +11730,7 @@ function updateMarkers(forceReload){
     }
   }
 
-  const es = new EventSource('/stream_markers?' + new URLSearchParams(params));
+  const es = airborneOnly ? openAirborneMarkerStream(params) : new EventSource('/stream_markers?' + new URLSearchParams(params));
   markerStreamSource = es;
   let streamSummary = null;
 

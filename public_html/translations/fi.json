@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "Ilmassa",
   "api_example_archive_desc": "Lataa tgz-paketin, jossa on kaikki julkaistut .json-tiedostot, kun JSON-arkisto on käytössä.",
   "api_example_archive_link": "Lataa viikkoarkisto",
   "api_example_archive_note": "Jos arkisto on pois päältä, palvelin palauttaa HTTP 404 Not Found.",

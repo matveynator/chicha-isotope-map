@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "W powietrzu",
   "api_example_archive_desc": "Pobiera paczkę tgz ze wszystkimi opublikowanymi plikami .json, gdy archiwum JSON jest włączone.",
   "api_example_archive_link": "Pobierz archiwum tygodniowe",
   "api_example_archive_note": "Jeśli archiwum jest wyłączone, serwer zwraca błąd HTTP 404 Not Found.",

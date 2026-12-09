@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "ჰაერში",
   "api_example_archive_desc": "ჩამოტვირთავს tgz არქივს ყველა გამოქვეყნებული .json ფაილით, როდესაც სერვერზე JSON არქივი ჩართულია.",
   "api_example_archive_link": "კვირეული არქივის ჩამოტვირთვა",
   "api_example_archive_note": "თუ არქივები გამორთულია, სერვერი აბრუნებს HTTP 404 Not Found პასუხს.",

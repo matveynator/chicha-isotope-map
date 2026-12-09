@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/matveynator/chicha-isotope-map/pkg/database"
+	"github.com/matveynator/chicha-isotope-map/pkg/environment"
 	"github.com/matveynator/chicha-isotope-map/pkg/trackjson"
 )
 
@@ -584,6 +585,12 @@ func writeTrackJSON(
 	trackIndex int64,
 	w *bufio.Writer,
 ) (time.Time, error) {
+	measurements, err := db.GetTrackSummary(ctx, summary.TrackID, dbType)
+	if err != nil {
+		return time.Time{}, err
+	}
+	summary = measurements
+
 	if _, err := fmt.Fprintf(w, "{\n"); err != nil {
 		return time.Time{}, err
 	}
@@ -621,6 +628,7 @@ func writeTrackJSON(
 
 	latest := time.Time{}
 	first := true
+	var flights []environment.Flight
 	handler := func(marker database.Marker) error {
 		select {
 		case <-ctx.Done():
@@ -629,6 +637,9 @@ func writeTrackJSON(
 		}
 
 		payload, when := trackjson.MakeMarkerPayload(marker)
+		if payload.Airborne != nil {
+			flights = append(flights, *payload.Airborne)
+		}
 		if when.After(latest) {
 			latest = when
 		}
@@ -666,6 +677,13 @@ func writeTrackJSON(
 		}
 	}
 
+	flightSummary, err := json.Marshal(environment.SummarizeFlight(flights))
+	if err != nil {
+		return time.Time{}, err
+	}
+	if _, err := fmt.Fprintf(w, "  \"flight\": %s,\n", flightSummary); err != nil {
+		return time.Time{}, err
+	}
 	disclaimers, err := json.Marshal(trackjson.Disclaimers)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("marshal disclaimers: %w", err)
@@ -691,6 +709,8 @@ func streamTrackMarkers(
 		return nil
 	}
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	chunkSize := 1000
 	nextID := summary.FirstID
 	for nextID <= summary.LastID {
@@ -708,7 +728,8 @@ func streamTrackMarkers(
 			got = true
 			lastID = marker.ID
 			if err := handler(marker); err != nil {
-				// Drain the error channel so the goroutine terminates cleanly.
+				// Release the producer if the output stream stops accepting markers.
+				cancel()
 				<-errCh
 				return err
 			}

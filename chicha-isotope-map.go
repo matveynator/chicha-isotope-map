@@ -3,7 +3,6 @@
 package main
 
 import (
-
 	// http://localhost:8765/debug/pprof/profile?seconds=30
 	// go tool pprof -http=:8080 Downloads/profile
 	//_ "net/http/pprof"
@@ -15,6 +14,7 @@ import (
 	"compress/gzip"
 	"context"
 	cryptorand "crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"database/sql"
 	"embed"
@@ -25,6 +25,7 @@ import (
 	"flag"
 	"fmt"
 	"golang.org/x/crypto/acme/autocert"
+	"golang.org/x/net/websocket"
 	"html"
 	"html/template"
 	"image/color"
@@ -43,6 +44,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,6 +58,8 @@ import (
 	"github.com/matveynator/chicha-isotope-map/pkg/database"
 	"github.com/matveynator/chicha-isotope-map/pkg/database/drivers"
 	"github.com/matveynator/chicha-isotope-map/pkg/desktop"
+	"github.com/matveynator/chicha-isotope-map/pkg/enrichment"
+	"github.com/matveynator/chicha-isotope-map/pkg/environment"
 	"github.com/matveynator/chicha-isotope-map/pkg/jsonarchive"
 	"github.com/matveynator/chicha-isotope-map/pkg/logger"
 	"github.com/matveynator/chicha-isotope-map/pkg/qrlogoext"
@@ -92,6 +96,13 @@ var defaultLayer = flag.String("default-layer", "OpenStreetMap", `Default base l
 var osmVectorLightStyleURL = flag.String("osm-vector-light-style-url", "https://vector.openstreetmap.org/styles/shortbread/colorful.json", "MapLibre style URL for the light OpenStreetMap vector base layer; empty uses the raster fallback")
 var osmVectorDarkStyleURL = flag.String("osm-vector-dark-style-url", "https://vector.openstreetmap.org/styles/shortbread/eclipse.json", "MapLibre style URL for the dark OpenStreetMap vector base layer; empty uses the raster fallback")
 var autoLocateDefault = flag.Bool("auto-locate-default", true, "Auto-center initial map view using browser or GeoIP fallbacks when no URL bounds are provided.")
+var environmentRecovery = flag.String("recover-metadata", "", "Recover original metadata using a track ID and file CSV manifest, then exit")
+var environmentEnabled = flag.Bool("environment", true, "Enrich measurement history in the background")
+var environmentSnowRadius = flag.Float64("snow-radius-m", 35, "Maximum snow comparison distance (20–50 metres)")
+var environmentWeatherArchive = flag.String("environment-weather-url", environment.DefaultArchive, "Open-Meteo compatible weather archive")
+var environmentWeatherForecast = flag.String("environment-forecast-url", environment.DefaultForecast, "Open-Meteo compatible recent weather endpoint")
+var environmentElevation = flag.String("environment-dem-url", environment.DefaultElevation, "Open Topo Data compatible native DEM endpoint")
+
 var safecastRealtimeEnabled = flag.Bool("safecast-realtime", false, "Enable polling and display of Safecast realtime devices")
 
 // Keep the default UI toggle explicit so operators can expose realtime data without auto-enabling it.
@@ -1039,6 +1050,76 @@ type SpeedRange struct{ Min, Max float64 }
 
 var errNotChichaTrackJSON = errors.New("not chicha track json payload")
 
+// Original measurement parsing
+
+func setOriginalField(original *environment.Original, field, raw string) {
+	switch field {
+	case "ele", "altitude", "altitudem", "altitude (m)":
+		original.Altitude = environment.Number(raw)
+	case "wgs84_alt (m.)":
+		original.Altitude = environment.Number(raw)
+		original.Datum = "WGS84"
+	case "altitudedatum":
+		original.Datum = strings.TrimSpace(raw)
+	case "geoidheight":
+		original.GeoidHeight = environment.Number(raw)
+	case "fix", "gpsfix":
+		original.Fix = strings.TrimSpace(raw)
+	case "sat", "satellites":
+		original.Satellites = environment.Integer(raw)
+	case "hdop":
+		original.HDOP = environment.Number(raw)
+	case "vdop":
+		original.VDOP = environment.Number(raw)
+	case "atemp", "temp", "temperature", "temperaturec", "temperature (°c)":
+		original.Temperature = environment.Number(raw)
+	case "humidity", "humiditypercent", "humidity (%)":
+		original.Humidity = environment.Number(raw)
+	case "pressure", "pressurehpa", "pressure (hpa)":
+		original.Pressure = environment.Number(raw)
+	case "deviceid", "device_id":
+		original.DeviceID = environment.Text(raw)
+	case "horizontalaccuracy", "horizontal accuracy (radius of 68% confidence [m])":
+		original.HorizontalError = environment.Number(raw)
+	case "verticalaccuracy":
+		original.VerticalError = environment.Number(raw)
+	case "counts", "rawcounts":
+		original.Counts = environment.Number(raw)
+	case "integrationtime", "integrationseconds":
+		original.Integration = environment.Number(raw)
+	case "cp_2s":
+		original.Counts = environment.Number(raw)
+		seconds := 2.0
+		original.Integration = &seconds
+	case "cps":
+		original.CountRate = environment.Number(raw)
+	}
+}
+
+func applyOriginalMetadata(marker *database.Marker) {
+	if marker.Original == nil {
+		return
+	}
+	if marker.Original.Altitude != nil {
+		marker.Altitude, marker.AltitudeValid = *marker.Original.Altitude, true
+	}
+	if marker.Original.Temperature != nil {
+		marker.Temperature, marker.TemperatureValid = *marker.Original.Temperature, true
+	}
+	if marker.Original.Humidity != nil {
+		marker.Humidity, marker.HumidityValid = *marker.Original.Humidity, true
+	}
+}
+
+func isBGeigieSample(sample string) bool {
+	for _, line := range strings.Split(sample, "\n") {
+		if looksLikeBGeigieLine(line) {
+			return true
+		}
+	}
+	return false
+}
+
 // processBGeigieZenFile parses bGeigie Zen/Nano $BNRDD logs.
 // Supports ISO8601 timestamps at field[2] and DMM coordinates with N/S/E/W.
 func processBGeigieZenFile(
@@ -1049,12 +1130,23 @@ func processBGeigieZenFile(
 ) (database.Bounds, string, error) {
 	logT(trackID, "BGEIGIE", "▶ start (stream)")
 
-	sc := bufio.NewScanner(file)
+	markers, err := parseBGeigieLog(file)
+	if err != nil {
+		return database.Bounds{}, trackID, err
+	}
+	applyDeviceNameToMarkers(markers, "bGeigie")
+	return processAndStoreMarkers(markers, trackID, db, dbType)
+}
+
+func parseBGeigieLog(reader io.Reader) ([]database.Marker, error) {
+
+	sc := bufio.NewScanner(reader)
 	sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 
 	const cpmPerMicroSv = 334.0
 	markers := make([]database.Marker, 0, 4096)
 
+	status := make(map[string]environment.Original)
 	parsed := 0
 	skipped := 0
 	for sc.Scan() {
@@ -1063,7 +1155,7 @@ func processBGeigieZenFile(
 			skipped++
 			continue
 		}
-		if !looksLikeBGeigieLine(line) {
+		if !looksLikeBGeigieLine(line) && !strings.HasPrefix(line, "$BNXSTS,") {
 			skipped++
 			continue
 		}
@@ -1071,6 +1163,17 @@ func processBGeigieZenFile(
 			line = line[:i]
 		}
 		p := strings.Split(line, ",")
+		if p[0] == "$BNXSTS" && len(p) >= 11 {
+			if _, err := time.Parse(time.RFC3339, p[2]); err == nil {
+				key := p[1] + " " + p[2]
+				if _, exists := status[key]; exists {
+					status[key] = environment.Original{}
+				} else {
+					status[key] = environment.Original{Satellites: environment.Integer(p[7]), Temperature: environment.Number(p[9]), Humidity: environment.Number(p[10])}
+				}
+			}
+			continue
+		}
 		if len(p) < 6 { // need at least up to CPMvalid
 			skipped++
 			continue
@@ -1123,7 +1226,7 @@ func processBGeigieZenFile(
 			dose = cpm / cpmPerMicroSv
 		} else if cps > 0 {
 			dose = (cps * 60.0) / cpmPerMicroSv
-		} else {
+		} else if environment.Number(p[3]) == nil || environment.Number(p[4]) == nil {
 			skipped++
 			continue
 		}
@@ -1133,7 +1236,43 @@ func processBGeigieZenFile(
 			countRate = cpm / 60.0
 		}
 
+		original := &environment.Original{
+			Format: strings.TrimPrefix(p[0], "$"), Source: p[2], DeviceID: environment.Text(p[1]),
+			MinuteCounts: environment.Number(p[3]), Counts: environment.Number(p[4]), TotalCounts: environment.Number(p[5]),
+		}
+		if len(p) >= 12 {
+			original.Altitude = environment.Number(p[11])
+			original.Datum = "MSL"
+		}
+		if len(p) >= 13 {
+			original.Fix = p[12]
+		}
+		original.CountStatus = p[6]
+		switch p[0] {
+		case "$BNXRDD":
+			fiveSeconds := 5.0
+			original.Integration = &fiveSeconds
+			if len(p) >= 14 {
+				original.HDOP = environment.Number(p[13])
+			}
+			if len(p) >= 15 {
+				original.FixQuality = environment.Integer(p[14])
+			}
+		case "$BNRDD":
+			fiveSeconds := 5.0
+			original.Integration = &fiveSeconds
+			if len(p) >= 14 {
+				original.Satellites = environment.Integer(p[13])
+			}
+			if len(p) >= 15 {
+				original.HDOP = environment.Number(p[14])
+				if original.HDOP != nil && !strings.Contains(p[14], ".") {
+					*original.HDOP /= 100
+				}
+			}
+		}
 		markers = append(markers, database.Marker{
+			Original:  original,
 			DoseRate:  dose,
 			Date:      ts,
 			Lon:       lon,
@@ -1141,28 +1280,27 @@ func processBGeigieZenFile(
 			CountRate: countRate,
 			Zoom:      0,
 			Speed:     0,
-			TrackID:   trackID,
 		})
 		parsed++
 	}
 	if err := sc.Err(); err != nil {
-		return database.Bounds{}, trackID, err
+		return nil, err
 	}
 	if len(markers) == 0 {
-		return database.Bounds{}, trackID, fmt.Errorf("no valid $BNRDD points found (parsed=%d skipped=%d)", parsed, skipped)
+		return nil, fmt.Errorf("no valid $BNRDD points found (parsed=%d skipped=%d)", parsed, skipped)
 	}
 
-	// bGeigie logs do not carry device names, so we stamp the default label here
-	// to keep both Safecast imports and manual uploads consistent.
-	applyDeviceNameToMarkers(markers, "bGeigie")
-	logT(trackID, "BGEIGIE", "device name: bGeigie")
-
-	bbox, trackID, err := processAndStoreMarkers(markers, trackID, db, dbType)
-	if err != nil {
-		return bbox, trackID, err
+	for index := range markers {
+		marker := &markers[index]
+		if marker.Original.Format != "BNXRDD" {
+			continue
+		}
+		extra := status[environment.Value(marker.Original.DeviceID)+" "+marker.Original.Source]
+		marker.Original.Temperature = extra.Temperature
+		marker.Original.Humidity = extra.Humidity
+		marker.Original.Satellites = extra.Satellites
 	}
-	logT(trackID, "BGEIGIE", "✔ done (parsed=%d)", parsed)
-	return bbox, trackID, nil
+	return markers, nil
 }
 
 // looksLikeBGeigieLine keeps parsing flexible across variants like $BNRDD or
@@ -1370,7 +1508,7 @@ func convertRhToSv(markers []database.Marker) []database.Marker {
 func filterZeroMarkers(markers []database.Marker) []database.Marker {
 	filteredMarkers := []database.Marker{}
 	for _, m := range markers {
-		if m.DoseRate == 0 && m.CountRate == 0 {
+		if m.DoseRate == 0 && m.CountRate == 0 && (m.Original == nil || environment.CPS(*m.Original) == nil) {
 			continue
 		}
 		filteredMarkers = append(filteredMarkers, m)
@@ -1438,6 +1576,8 @@ func fastMergeMarkersByZoom(markers []database.Marker, zoom int, radiusPx float6
 		key := int64(int(px/cell))<<32 | int64(int32(py/cell))
 		if prev, ok := cl[key]; !ok || markerDoseWinner(m, prev) {
 			m.Zoom = zoom
+			m.Original = nil
+			m.Environmental = nil
 			cl[key] = m
 		}
 	}
@@ -2338,6 +2478,7 @@ func parseGPX(trackID string, r io.Reader) ([]database.Marker, error) {
 			lat, lon      float64
 			tUnix, doseSv float64
 			count, speed  float64
+			original      *environment.Original
 		)
 
 		for {
@@ -2355,6 +2496,7 @@ func parseGPX(trackID string, r io.Reader) ([]database.Marker, error) {
 				switch el.Name.Local {
 				case "trkpt":
 					inTrkpt = true
+					original = &environment.Original{Format: "gpx"}
 					lat, lon, tUnix, doseSv, count, speed = 0, 0, 0, 0, 0, 0
 					for _, a := range el.Attr {
 						if a.Name.Local == "lat" {
@@ -2362,6 +2504,15 @@ func parseGPX(trackID string, r io.Reader) ([]database.Marker, error) {
 						} else if a.Name.Local == "lon" {
 							lon = parseFloat(a.Value)
 						}
+					}
+				case "ele", "geoidheight", "fix", "sat", "hdop", "vdop", "atemp", "temp", "humidity", "pressure", "deviceid", "horizontalaccuracy", "verticalaccuracy", "counts", "integrationtime":
+					if inTrkpt {
+						var raw string
+						if err := dec.DecodeElement(&raw, &el); err != nil {
+							out <- result{err: err}
+							return
+						}
+						setOriginalField(original, el.Name.Local, raw)
 					}
 				case "time":
 					if inTrkpt {
@@ -2381,22 +2532,27 @@ func parseGPX(trackID string, r io.Reader) ([]database.Marker, error) {
 					if inTrkpt {
 						var s string
 						_ = dec.DecodeElement(&s, &el)
-						count = parseFloat(s) / 2.0
+						original.Counts = environment.Number(s)
+						seconds := 2.0
+						original.Integration = &seconds
+						count = parseFloat(s) / seconds
 					}
 				case "speed":
 					if inTrkpt {
 						var s string
 						_ = dec.DecodeElement(&s, &el)
 						speed = parseFloat(s)
+						original.Speed = environment.Number(s)
 					}
 				}
 			case xml.EndElement:
 				if el.Name.Local == "trkpt" && inTrkpt {
 					inTrkpt = false
-					if doseSv == 0 && count == 0 {
+					if doseSv == 0 && count == 0 && environment.CPS(*original) == nil {
 						continue
 					}
 					out <- result{marker: database.Marker{
+						Original:  original,
 						Lat:       lat,
 						Lon:       lon,
 						Date:      int64(tUnix),
@@ -2433,12 +2589,15 @@ func parseKML(trackID string, r io.Reader) ([]database.Marker, error) {
 	dec := xml.NewDecoder(r)
 
 	var (
-		inPlacemark bool
-		lat, lon    float64
-		name, desc  string
-		markers     []database.Marker
-		tz          *time.Location // ← NEW: chosen once
-		tzLocked    bool           // ←   and then locked
+		inPlacemark  bool
+		lat, lon     float64
+		name, desc   string
+		markers      []database.Marker
+		tz           *time.Location // ← NEW: chosen once
+		original     *environment.Original
+		altitudeMode string
+		inPoint      bool
+		tzLocked     bool // ←   and then locked
 	)
 
 	for {
@@ -2455,6 +2614,9 @@ func parseKML(trackID string, r io.Reader) ([]database.Marker, error) {
 			switch el.Name.Local {
 			case "Placemark":
 				inPlacemark, lat, lon, name, desc = true, 0, 0, "", ""
+				original = &environment.Original{Format: "kml"}
+				altitudeMode = ""
+				inPoint = false
 			case "name":
 				if inPlacemark {
 					_ = dec.DecodeElement(&name, &el)
@@ -2462,6 +2624,29 @@ func parseKML(trackID string, r io.Reader) ([]database.Marker, error) {
 			case "description":
 				if inPlacemark {
 					_ = dec.DecodeElement(&desc, &el)
+				}
+			case "Point":
+				inPoint = inPlacemark
+			case "altitudeMode":
+				if inPoint {
+					if err := dec.DecodeElement(&altitudeMode, &el); err != nil {
+						return nil, err
+					}
+				}
+			case "Data", "SimpleData":
+				if inPlacemark {
+					var field struct {
+						Value string `xml:"value"`
+						Text  string `xml:",chardata"`
+					}
+					if err := dec.DecodeElement(&field, &el); err != nil {
+						return nil, err
+					}
+					for _, attribute := range el.Attr {
+						if attribute.Name.Local == "name" {
+							setOriginalField(original, strings.ToLower(attribute.Value), strings.TrimSpace(field.Value+field.Text))
+						}
+					}
 				}
 			case "coordinates":
 				if inPlacemark {
@@ -2471,6 +2656,9 @@ func parseKML(trackID string, r io.Reader) ([]database.Marker, error) {
 					if len(parts) >= 2 {
 						lon = parseFloat(parts[0])
 						lat = parseFloat(parts[1])
+						if inPoint && len(parts) == 3 && original.Altitude == nil {
+							original.Altitude = environment.Number(parts[2])
+						}
 					}
 					// ── выбираем TZ только *один раз* ─────────────
 					if !tzLocked {
@@ -2480,7 +2668,18 @@ func parseKML(trackID string, r io.Reader) ([]database.Marker, error) {
 				}
 			}
 		case xml.EndElement:
+			if el.Name.Local == "Point" {
+				inPoint = false
+			}
 			if el.Name.Local == "Placemark" && inPlacemark {
+				if original.Datum == "" {
+					switch strings.TrimSpace(altitudeMode) {
+					case "absolute":
+						original.Datum = "EGM96"
+					case "relativeToGround":
+						original.Datum = "AGL"
+					}
+				}
 				inPlacemark = false
 				dose := extractDoseRate(name)
 				if dose == 0 {
@@ -2492,6 +2691,7 @@ func parseKML(trackID string, r io.Reader) ([]database.Marker, error) {
 					continue
 				}
 				markers = append(markers, database.Marker{
+					Original:  original,
 					DoseRate:  dose,
 					CountRate: count,
 					Lat:       lat,
@@ -2517,6 +2717,10 @@ func parseTextRCTRK(trackID string, data []byte) ([]database.Marker, error) {
 
 	var markers []database.Marker
 	lines := strings.Split(string(data), "\n")
+	var deviceID *string
+	if header := strings.Split(lines[0], "\t"); len(header) > 1 {
+		deviceID = environment.Text(header[1])
+	}
 
 	for idx, line := range lines {
 		if idx == 0 || strings.HasPrefix(line, "Timestamp") || strings.TrimSpace(line) == "" {
@@ -2537,7 +2741,7 @@ func parseTextRCTRK(trackID string, data []byte) ([]database.Marker, error) {
 		}
 
 		lat, lon := parseFloat(fields[3]), parseFloat(fields[4])
-		if lat == 0 || lon == 0 {
+		if (lat == 0 && lon == 0) || math.Abs(lat) > 90 || math.Abs(lon) > 180 {
 			logT(trackID, "RCTRK", "skip line %d: invalid coords (%.6f,%.6f)", idx+1, lat, lon)
 			continue
 		}
@@ -2549,6 +2753,7 @@ func parseTextRCTRK(trackID string, data []byte) ([]database.Marker, error) {
 		}
 
 		markers = append(markers, database.Marker{
+			Original:  &environment.Original{Format: "rctrk-text", DeviceID: deviceID, HorizontalError: environment.Number(fields[5]), CountRate: environment.Number(fields[7])},
 			DoseRate:  doseRaw / 100.0,
 			CountRate: countRaw,
 			Lat:       lat,
@@ -2574,7 +2779,8 @@ func parseAtomSwiftCSV(trackID string, r io.Reader) ([]database.Marker, error) {
 	cr.FieldsPerRecord = -1 // keep tolerant
 
 	// skip header -----------------------------------------------------------
-	if _, err := cr.Read(); err != nil {
+	header, err := cr.Read()
+	if err != nil {
 		return nil, fmt.Errorf("CSV header: %v", err)
 	}
 
@@ -2608,11 +2814,18 @@ func parseAtomSwiftCSV(trackID string, r io.Reader) ([]database.Marker, error) {
 		speed := parseFloat(rec[5]) // m/s
 		cps := parseFloat(rec[6])
 
-		if lat == 0 || lon == 0 || dose == 0 {
+		if (lat == 0 && lon == 0) || (dose == 0 && environment.Number(rec[6]) == nil) {
 			continue
 		}
 
+		original := &environment.Original{Format: "atomswift-csv", CountRate: environment.Number(rec[6]), Speed: environment.Number(rec[5])}
+		for column, label := range header {
+			if column < len(rec) {
+				setOriginalField(original, strings.ToLower(strings.TrimSpace(label)), rec[column])
+			}
+		}
 		markers = append(markers, database.Marker{
+			Original:  original,
 			DoseRate:  dose,
 			CountRate: cps,
 			Lat:       lat,
@@ -2842,6 +3055,29 @@ func processRCTRKFile(
 			data.Markers = convertRhToSv(data.Markers)
 		}
 
+		var telemetry struct {
+			Markers []struct {
+				Altitude    *float64 `json:"altitude"`
+				Temperature *float64 `json:"temperature"`
+				Humidity    *float64 `json:"humidity"`
+				Pressure    *float64 `json:"pressure"`
+				Accuracy    *float64 `json:"accuracy"`
+				Counts      *float64 `json:"counts"`
+				Integration *float64 `json:"integrationSeconds"`
+				CountRate   *float64 `json:"countRate"`
+				Speed       *float64 `json:"speed"`
+			} `json:"markers"`
+		}
+		if err := json.Unmarshal(raw, &telemetry); err != nil {
+			return database.Bounds{}, trackID, err
+		}
+		var deviceID *string
+		if len(data.Devices) == 1 {
+			deviceID = environment.Text(data.Devices[0])
+		}
+		for index, measurement := range telemetry.Markers {
+			data.Markers[index].Original = &environment.Original{Format: "rctrk-json", DeviceID: deviceID, Altitude: measurement.Altitude, Temperature: measurement.Temperature, Humidity: measurement.Humidity, Pressure: measurement.Pressure, HorizontalError: measurement.Accuracy, Counts: measurement.Counts, Integration: measurement.Integration, CountRate: measurement.CountRate, Speed: measurement.Speed}
+		}
 		deviceName := rctrkDeviceLabel(data.Devices)
 		if deviceName != "" {
 			logT(trackID, "RCTRK", "device name: %s", deviceName)
@@ -2895,20 +3131,41 @@ func processAtomFastData(
 	db *database.Database,
 	dbType string,
 ) (database.Bounds, string, error) {
+	markers, err := parseAtomFast(data, nil)
+	if err != nil {
+		return database.Bounds{}, trackID, err
+	}
+	return processAndStoreMarkers(markers, trackID, db, dbType)
+}
+
+func parseAtomFast(data []byte, deviceID *string) ([]database.Marker, error) {
 	var records []struct {
-		D   float64 `json:"d"`
-		Lat float64 `json:"lat"`
-		Lng float64 `json:"lng"`
-		T   int64   `json:"t"`
+		Altitude    *float64 `json:"altitude"`
+		Temperature *float64 `json:"temperature"`
+		Humidity    *float64 `json:"humidity"`
+		Pressure    *float64 `json:"pressure"`
+		Accuracy    *float64 `json:"accuracy"`
+		Counts      *float64 `json:"counts"`
+		Integration *float64 `json:"integrationSeconds"`
+		CPS         *float64 `json:"cps"`
+		DeviceID    *string  `json:"deviceId"`
+		D           float64  `json:"d"`
+		Lat         float64  `json:"lat"`
+		Lng         float64  `json:"lng"`
+		T           int64    `json:"t"`
 	}
 	if err := json.Unmarshal(data, &records); err != nil {
-		return database.Bounds{}, trackID, fmt.Errorf("parse AtomFast JSON: %w", err)
+		return nil, fmt.Errorf("parse AtomFast JSON: %w", err)
 	}
-	logT(trackID, "AtomFast", "parsed %d markers", len(records))
 
 	markers := make([]database.Marker, 0, len(records))
 	for _, r := range records {
+		original := &environment.Original{Format: "atomfast-json", DeviceID: r.DeviceID, Altitude: r.Altitude, Temperature: r.Temperature, Humidity: r.Humidity, Pressure: r.Pressure, HorizontalError: r.Accuracy, Counts: r.Counts, Integration: r.Integration, CountRate: r.CPS}
+		if original.DeviceID == nil {
+			original.DeviceID = deviceID
+		}
 		markers = append(markers, database.Marker{
+			Original:  original,
 			DoseRate:  r.D,
 			CountRate: r.D, // AtomFast stores cps in same field
 			Lat:       r.Lat,
@@ -2917,7 +3174,7 @@ func processAtomFastData(
 		})
 	}
 
-	return processAndStoreMarkers(markers, trackID, db, dbType)
+	return markers, nil
 }
 
 // processTrackExportFile ingests a single JSON track generated by our exporter.
@@ -3098,6 +3355,278 @@ func processTrackExportArchiveReader(
 	return combined, primaryTrack, importedAny, nil
 }
 
+// Original measurement recovery
+
+func recoverOriginalMeasurements(done <-chan struct{}, db *database.Database, trackID, source string, originals []database.Marker) (int, error) {
+	if trackID == "" {
+		return 0, fmt.Errorf("metadata recovery requires an existing track ID")
+	}
+	candidates := make(map[int64][]database.Marker)
+	for _, original := range originals {
+		if original.Original != nil {
+			candidates[original.Date] = append(candidates[original.Date], original)
+		}
+	}
+	var cursor int64
+	var recovered int
+	for {
+		select {
+		case <-done:
+			return recovered, context.Canceled
+		default:
+		}
+		markers, err := db.EnvironmentMarkers(context.Background(), trackID, cursor, 100)
+		if err != nil || len(markers) == 0 {
+			return recovered, err
+		}
+		keys := make([]string, len(markers))
+		for index, marker := range markers {
+			keys[index] = strconv.FormatInt(marker.ID, 10)
+		}
+		stored, err := db.EnvironmentRecords(context.Background(), "recovered-original", keys, database.WorkloadEnvironment)
+		if err != nil {
+			return recovered, err
+		}
+		var updates []database.EnvironmentRecord
+		for index, marker := range markers {
+			var match *environment.Original
+			for _, candidate := range candidates[marker.Date] {
+				if environment.Distance(environment.Location{Lat: marker.Lat, Lon: marker.Lon}, environment.Location{Lat: candidate.Lat, Lon: candidate.Lon}) > 5 {
+					continue
+				}
+				if match != nil {
+					match = nil
+					break
+				}
+				match = candidate.Original
+			}
+			if match == nil {
+				continue
+			}
+			// A repeated timestamp/position in the database has no unique original.
+			ambiguous := false
+			for _, other := range markers {
+				if marker.ID != other.ID && marker.Date == other.Date &&
+					environment.Distance(environment.Location{Lat: marker.Lat, Lon: marker.Lon}, environment.Location{Lat: other.Lat, Lon: other.Lon}) <= 5 {
+					ambiguous = true
+					break
+				}
+			}
+			if ambiguous {
+				continue
+			}
+			original := *marker.Original
+			if payload := stored[keys[index]]; payload != nil {
+				if err := json.Unmarshal(payload, &original); err != nil {
+					return recovered, err
+				}
+			}
+			if fillOriginal(&original, *match, source) {
+				updates = append(updates, database.EnvironmentRecord{Key: keys[index], Payload: original})
+			}
+		}
+		if err := db.SaveEnvironmentRecords(context.Background(), "recovered-original", updates); err != nil {
+			return recovered, err
+		}
+		recovered += len(updates)
+		cursor = markers[len(markers)-1].ID
+	}
+}
+
+func recoverField[T any](into **T, from *T, name, source string, provenance map[string]string) {
+	if *into == nil && from != nil {
+		*into = from
+		provenance[name] = source
+	}
+}
+
+func fillOriginal(target *environment.Original, source environment.Original, origin string) bool {
+	provenance := make(map[string]string)
+	for name, recorded := range target.Provenance {
+		provenance[name] = recorded
+	}
+	before := len(provenance)
+	if target.DeviceID == nil && source.DeviceID != nil {
+		target.PublicDeviceID = source.PublicDeviceID
+	}
+	if target.Altitude == nil || target.Datum == "" && target.Altitude != nil && source.Altitude != nil && *target.Altitude == *source.Altitude {
+		if source.Datum != "" && target.Datum != source.Datum {
+			target.Datum = source.Datum
+			provenance["altitudeDatum"] = origin
+		}
+	}
+	if target.Fix == "" && source.Fix != "" {
+		target.Fix = source.Fix
+		provenance["gpsFix"] = origin
+	}
+	if target.CountStatus == "" && source.CountStatus != "" {
+		target.CountStatus = source.CountStatus
+		provenance["countStatus"] = origin
+	}
+	recoverField(&target.DeviceID, source.DeviceID, "deviceID", origin, provenance)
+	recoverField(&target.Altitude, source.Altitude, "altitude", origin, provenance)
+	recoverField(&target.GeoidHeight, source.GeoidHeight, "geoidHeight", origin, provenance)
+	recoverField(&target.Temperature, source.Temperature, "temperature", origin, provenance)
+	recoverField(&target.Humidity, source.Humidity, "humidity", origin, provenance)
+	recoverField(&target.Pressure, source.Pressure, "pressure", origin, provenance)
+	recoverField(&target.Speed, source.Speed, "speed", origin, provenance)
+	recoverField(&target.FixQuality, source.FixQuality, "gpsFixQuality", origin, provenance)
+	recoverField(&target.Satellites, source.Satellites, "satellites", origin, provenance)
+	recoverField(&target.HDOP, source.HDOP, "hdop", origin, provenance)
+	recoverField(&target.VDOP, source.VDOP, "vdop", origin, provenance)
+	recoverField(&target.HorizontalError, source.HorizontalError, "horizontalAccuracy", origin, provenance)
+	recoverField(&target.VerticalError, source.VerticalError, "verticalAccuracy", origin, provenance)
+	recoverField(&target.Counts, source.Counts, "rawCounts", origin, provenance)
+	recoverField(&target.Integration, source.Integration, "integrationSeconds", origin, provenance)
+	recoverField(&target.MinuteCounts, source.MinuteCounts, "minuteCounts", origin, provenance)
+	recoverField(&target.TotalCounts, source.TotalCounts, "totalCounts", origin, provenance)
+	recoverField(&target.CountRate, source.CountRate, "reportedCPS", origin, provenance)
+	if len(provenance) == before {
+		return false
+	}
+	target.Provenance = provenance
+	if target.Format == "legacy" {
+		target.Format = source.Format
+	}
+	return true
+}
+
+// The manifest binds original files to existing tracks without filename inference.
+func recoverMetadataManifest(done <-chan struct{}, db *database.Database, manifestPath string) error {
+	file, err := os.Open(manifestPath)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	manifest := csv.NewReader(file)
+	manifest.FieldsPerRecord = 2
+	for {
+		entry, err := manifest.Read()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		trackID, path := strings.TrimSpace(entry[0]), strings.TrimSpace(entry[1])
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(filepath.Dir(manifestPath), path)
+		}
+		if err := recoverMetadataFile(done, db, trackID, path); err != nil {
+			return fmt.Errorf("%s: %w", filepath.Base(path), err)
+		}
+	}
+}
+
+func recoverMetadataFile(done <-chan struct{}, db *database.Database, trackID, path string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	name := filepath.Base(path)
+	var markers []database.Marker
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".log", ".txt":
+		markers, err = parseBGeigieLog(file)
+	case ".gpx":
+		markers, err = parseGPX(trackID, file)
+	case ".kml":
+		markers, err = parseKML(trackID, file)
+	case ".csv":
+		markers, err = parseAtomSwiftCSV(trackID, file)
+	case ".tgz", ".gz":
+		gzipReader, err := gzip.NewReader(file)
+		if err != nil {
+			return err
+		}
+		defer gzipReader.Close()
+		archive := tar.NewReader(gzipReader)
+		for {
+			header, err := archive.Next()
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if header.Typeflag != tar.TypeReg || !strings.EqualFold(filepath.Ext(header.Name), ".json") {
+				continue
+			}
+			export, err := cimimport.Parse(archive)
+			if err != nil {
+				return err
+			}
+			markers, _ := export.ToDatabaseMarkers(export.TrackID)
+			if _, err := recoverOriginalMeasurements(done, db, export.TrackID, name+"/"+filepath.Base(header.Name), markers); err != nil {
+				return err
+			}
+		}
+	case ".json", ".cim":
+		export, parseErr := cimimport.Parse(file)
+		err = parseErr
+		if err == nil {
+			markers, _ = export.ToDatabaseMarkers(trackID)
+		}
+	default:
+		return fmt.Errorf("unsupported recovery format")
+	}
+	if err != nil {
+		return err
+	}
+	_, err = recoverOriginalMeasurements(done, db, trackID, name, markers)
+	return err
+}
+
+func recoverUpstream(db *database.Database, trackID string) error {
+	source, sourceID, found := strings.Cut(trackID, "-")
+	if !found || (source != "safecast" && source != "atomfast") {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	history, exists, err := db.FindImportHistory(ctx, source, sourceID, db.Driver)
+	if err != nil || !exists || history.TrackID != trackID {
+		return err
+	}
+	var markers []database.Marker
+	switch source {
+	case "safecast":
+		id, err := strconv.ParseInt(sourceID, 10, 64)
+		if err != nil || id <= 0 {
+			return nil
+		}
+		client := safecastimport.NewClient(safecastimport.Config{BaseURL: "https://api.safecast.org"})
+		entry, err := client.FetchImport(ctx, id)
+		if err != nil {
+			return err
+		}
+		body, _, err := client.DownloadLogFile(ctx, entry.SourceURL)
+		if err != nil {
+			return err
+		}
+		markers, err = parseBGeigieLog(bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		for index := range markers {
+			markers[index].Original.PublicDeviceID = true
+		}
+	case "atomfast":
+		client := atomfastimport.NewClient(atomfastimport.Config{})
+		entry, err := client.FetchTrackPayload(ctx, sourceID)
+		if err != nil {
+			return err
+		}
+		markers, err = parseAtomFast(entry.Payload, environment.Text(entry.Device.ID))
+		if err != nil {
+			return err
+		}
+	}
+	_, err = recoverOriginalMeasurements(ctx.Done(), db, trackID, source+":"+sourceID, markers)
+	return err
+}
+
 // processTrackExportReader centralises the decoding and duplicate detection shared by
 // single-file and archive imports. We keep the logic small so the upload handler
 // simply forwards the context and fallback TrackID.
@@ -3162,6 +3691,9 @@ func processTrackExportReader(
 			return bounds, trackID, false, fmt.Errorf("detect duplicate: %w", detectErr)
 		}
 		if existing != "" {
+			if _, err := recoverOriginalMeasurements(ctx.Done(), db, existing, "chicha-export", markers); err != nil {
+				return bounds, existing, false, err
+			}
 			logT(existing, "CIM", "duplicate payload matches existing track; skipping import")
 			return bounds, existing, false, nil
 		}
@@ -3598,25 +4130,26 @@ func processChichaTrackJSON(
 			DeviceName     string   `json:"deviceName"`
 		} `json:"track"`
 		Markers []struct {
-			ID                 int64    `json:"id"`
-			TrackID            string   `json:"trackID"`
-			TimeUnix           int64    `json:"timeUnix"`
-			TimeUTC            string   `json:"timeUTC"`
-			Lat                float64  `json:"lat"`
-			Lon                float64  `json:"lon"`
-			AltitudeM          *float64 `json:"altitudeM"`
-			DoseMicroSvH       float64  `json:"doseRateMicroSvH"`
-			DoseMicroRoentgenH float64  `json:"doseRateMicroRh"`
-			DoseMilliSvH       float64  `json:"doseRateMilliSvH"`
-			DoseMilliRH        float64  `json:"doseRateMilliRH"`
-			CountRateCPS       float64  `json:"countRateCPS"`
-			SpeedMS            float64  `json:"speedMS"`
-			SpeedKMH           float64  `json:"speedKMH"`
-			TemperatureC       *float64 `json:"temperatureC"`
-			HumidityPercent    *float64 `json:"humidityPercent"`
-			DetectorName       string   `json:"detectorName"`
-			DetectorType       string   `json:"detectorType"`
-			RadiationTypes     []string `json:"radiationTypes"`
+			Original           *environment.Original `json:"original"`
+			ID                 int64                 `json:"id"`
+			TrackID            string                `json:"trackID"`
+			TimeUnix           int64                 `json:"timeUnix"`
+			TimeUTC            string                `json:"timeUTC"`
+			Lat                float64               `json:"lat"`
+			Lon                float64               `json:"lon"`
+			AltitudeM          *float64              `json:"altitudeM"`
+			DoseMicroSvH       float64               `json:"doseRateMicroSvH"`
+			DoseMicroRoentgenH float64               `json:"doseRateMicroRh"`
+			DoseMilliSvH       float64               `json:"doseRateMilliSvH"`
+			DoseMilliRH        float64               `json:"doseRateMilliRH"`
+			CountRateCPS       *float64              `json:"countRateCPS"`
+			SpeedMS            float64               `json:"speedMS"`
+			SpeedKMH           float64               `json:"speedKMH"`
+			TemperatureC       *float64              `json:"temperatureC"`
+			HumidityPercent    *float64              `json:"humidityPercent"`
+			DetectorName       string                `json:"detectorName"`
+			DetectorType       string                `json:"detectorType"`
+			RadiationTypes     []string              `json:"radiationTypes"`
 		} `json:"markers"`
 	}
 	if err := json.Unmarshal(data, &payload); err != nil {
@@ -3696,13 +4229,21 @@ func processChichaTrackJSON(
 			humidityValid = true
 		}
 
+		original := item.Original
+		if original != nil {
+			original.PublicDeviceID = false
+		}
+		if original == nil {
+			original = &environment.Original{Format: "chicha-track-json", Altitude: item.AltitudeM, Temperature: item.TemperatureC, Humidity: item.HumidityPercent, CountRate: item.CountRateCPS}
+		}
 		markers = append(markers, database.Marker{
+			Original:         original,
 			ID:               0,
 			DoseRate:         dose,
 			Date:             ts,
 			Lon:              item.Lon,
 			Lat:              item.Lat,
-			CountRate:        item.CountRateCPS,
+			CountRate:        environment.Value(item.CountRateCPS),
 			Speed:            speed,
 			Altitude:         altitude,
 			Temperature:      temperature,
@@ -3936,6 +4477,10 @@ func processAndStoreMarkersWithContextOptions(
 			return bbox, trackID, err
 		}
 		markers[i].TrackID = trackID
+	}
+
+	for index := range markers {
+		applyOriginalMetadata(&markers[index])
 	}
 
 	// ── step 3: light filters ───────────────────────────────────────
@@ -4452,7 +4997,12 @@ func (l *atomfastLoader) storeTrack(ctx context.Context, track atomfastimport.Tr
 	deviceName := strings.TrimSpace(track.Device.Model)
 	storedTrackID := atomfastStoredTrackID(track.TrackID)
 
-	_, finalTrackID, err := processAtomFastData(track.Payload, storedTrackID, l.db, l.dbType)
+	markers, err := parseAtomFast(track.Payload, environment.Text(track.Device.ID))
+	if err != nil {
+		return err
+	}
+	applyDeviceNameToMarkers(markers, deviceName)
+	_, finalTrackID, err := processAndStoreMarkers(markers, storedTrackID, l.db, l.dbType)
 	if err != nil {
 		return err
 	}
@@ -4854,8 +5404,16 @@ func (l *safecastAPILoader) storeImport(ctx context.Context, imp safecastimport.
 	}
 
 	trackID := fmt.Sprintf("safecast-%s", sourceID)
-	file := safecastimport.NewBytesFile(content, filename)
-	_, finalTrackID, err := processBGeigieZenFile(file, trackID, l.db, l.dbType)
+	markers, err := parseBGeigieLog(bytes.NewReader(content))
+	finalTrackID := trackID
+	if err == nil {
+		for index := range markers {
+			markers[index].Original.PublicDeviceID = true
+			markers[index].Original.Source = "safecast:" + sourceID
+		}
+		applyDeviceNameToMarkers(markers, "bGeigie")
+		_, finalTrackID, err = processAndStoreMarkers(markers, trackID, l.db, l.dbType)
+	}
 	if err != nil {
 		if isNoValidBGeigie(err) {
 			logT(trackID, "Safecast", "skip import %s: %v", sourceID, err)
@@ -5322,6 +5880,30 @@ func processSpectrumXMLUpload(
 		return database.Bounds{}, currentTrackID, currentHasBounds, nil, fmt.Errorf("parse spectrum xml: %w", err)
 	}
 
+	// Spectrum counting windows are separate observations. Attaching a spectrum
+	// to a track does not turn its channel totals into per-GPS-point counts.
+	digest := sha256.Sum256(raw)
+	var counts float64
+	for _, channel := range analysis.Measurement.Channels {
+		counts += channel
+	}
+	telemetry := struct {
+		Original environment.Original `json:"original"`
+		Start    int64                `json:"startUnix"`
+		End      int64                `json:"endUnix"`
+		Track    string               `json:"trackID,omitempty"`
+	}{
+		Original: environment.Original{Format: analysis.Measurement.Format, DeviceID: environment.Text(analysis.Measurement.DeviceSerial), Counts: &counts},
+		Start:    analysis.Measurement.StartTime.Unix(), End: analysis.Measurement.EndTime.Unix(), Track: currentTrackID,
+	}
+	if analysis.Measurement.MeasurementSec > 0 {
+		seconds := float64(analysis.Measurement.MeasurementSec)
+		telemetry.Original.Integration = &seconds
+	}
+	if err := db.SaveEnvironmentRecords(ctx, "spectrum", []database.EnvironmentRecord{{Key: fmt.Sprintf("%x", digest), Payload: telemetry}}); err != nil {
+		return database.Bounds{}, currentTrackID, currentHasBounds, nil, fmt.Errorf("store spectrum acquisition metadata: %w", err)
+	}
+
 	detail := map[string]any{
 		"spectrum_format": analysis.Measurement.Format,
 		"device_name":     analysis.Measurement.DeviceName,
@@ -5518,7 +6100,7 @@ func uploadLocalFiles(ctx context.Context, filePaths []string, emitProgress func
 			sample := make([]byte, 1024)
 			bytesRead, _ := openedFile.Read(sample)
 			_ = openedFile.Close()
-			if strings.Contains(string(sample[:bytesRead]), "$BNRDD") {
+			if isBGeigieSample(string(sample[:bytesRead])) {
 				// #nosec G304 -- currentPath was accepted from the native local file picker above.
 				reopenedFile, reopenErr := os.Open(currentPath)
 				if reopenErr != nil {
@@ -6059,7 +6641,7 @@ func uploadHandler(w http.ResponseWriter, r *http.Request) {
 			n, _ := f.Read(buf)
 			_ = f.Close()
 			content := string(buf[:n])
-			if strings.Contains(content, "$BNRDD") {
+			if isBGeigieSample(content) {
 				logT(trackID, "Upload", "sniffed bGeigie content for %s (ext=%q)", fh.Filename, ext)
 				// reopen fresh handle
 				f2, _ := fh.Open()
@@ -7168,7 +7750,116 @@ func qrPngHandler(w http.ResponseWriter, r *http.Request) {
 
 // getMarkersHandler — берёт маркеры в заданном окне и фильтрах
 // +НОВОЕ: dateFrom/dateTo (UNIX-seconds) диапазон времени.
+// Environmental map queries and WebSocket boundary
+
+func airborneMatches(query url.Values) bool {
+	return query.Get("airborne") == "1"
+}
+
+func airborneMarkers(request *http.Request, zoom int, playback bool) ([]database.Marker, error) {
+	query := request.URL.Query()
+	number := func(key string) float64 {
+		number, _ := strconv.ParseFloat(query.Get(key), 64)
+		return number
+	}
+	timestamp := func(key string) int64 {
+		value, _ := strconv.ParseInt(query.Get(key), 10, 64)
+		return value
+	}
+	bounds := database.Bounds{MinLat: number("minLat"), MaxLat: number("maxLat"), MinLon: number("minLon"), MaxLon: number("maxLon")}
+	markers, err := db.EnvironmentAirborne(request.Context(), query.Get("trackID"), bounds, timestamp("dateFrom"), timestamp("dateTo"), 25000)
+	if err != nil {
+		return nil, err
+	}
+	if supplied := query.Get("speeds"); supplied != "" {
+		ranges := make([]database.SpeedRange, 0, 3)
+		for _, label := range strings.Split(supplied, ",") {
+			if speedRange, known := speedCatalog[label]; known {
+				ranges = append(ranges, database.SpeedRange(speedRange))
+			}
+		}
+		markers = slices.DeleteFunc(markers, func(marker database.Marker) bool {
+			for _, speedRange := range ranges {
+				if marker.Speed >= speedRange.Min && marker.Speed <= speedRange.Max {
+					return false
+				}
+			}
+			return true
+		})
+	}
+	if !playback && zoom > 0 {
+		markers = fastMergeMarkersByZoom(markers, zoom, radiusForZoom(zoom))
+	}
+	if query.Get("include") == "environment" {
+		for start := 0; start < len(markers); start += 100 {
+			if err := db.HydrateEnvironment(request.Context(), markers[start:min(start+100, len(markers))]); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return markers, nil
+}
+
+type environmentMessage struct {
+	Event  string           `json:"event"`
+	Marker *database.Marker `json:"marker,omitempty"`
+	Error  string           `json:"error,omitempty"`
+}
+
+func websocketEnvironmentHandler() http.Handler {
+	return websocket.Server{
+		Handshake: func(config *websocket.Config, request *http.Request) error {
+			origin, err := websocket.Origin(config, request)
+			if err != nil {
+				return err
+			}
+			if origin == nil || origin.Host != request.Host {
+				return errors.New("environment WebSocket origin must match the request host")
+			}
+			return nil
+		},
+		Handler: func(connection *websocket.Conn) {
+			_ = connection.SetWriteDeadline(time.Now().Add(45 * time.Second))
+			request := connection.Request()
+			query := request.URL.Query()
+			zoom := parseMarkerStreamZoom(query.Get("zoom"))
+			markers, err := airborneMarkers(request, zoom, query.Get("playback") == "1")
+			if err != nil {
+				_ = websocket.JSON.Send(connection, environmentMessage{Event: "error", Error: "airborne lookup failed"})
+				return
+			}
+			for index := range markers {
+				if err := websocket.JSON.Send(connection, environmentMessage{Event: "marker", Marker: &markers[index]}); err != nil {
+					return
+				}
+			}
+			_ = websocket.JSON.Send(connection, environmentMessage{Event: "done"})
+		},
+	}
+}
+
+func hydrateMapEnvironment(ctx context.Context, markers []database.Marker) error {
+	for start := 0; start < len(markers); start += 100 {
+		if err := db.HydrateEnvironment(ctx, markers[start:min(start+100, len(markers))]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func getMarkersHandler(w http.ResponseWriter, r *http.Request) {
+	if airborneMatches(r.URL.Query()) {
+		zoom := parseMarkerStreamZoom(r.URL.Query().Get("zoom"))
+		markers, err := airborneMarkers(r, zoom, false)
+		if err != nil {
+			http.Error(w, "Airborne marker lookup failed", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(markers)
+		return
+	}
+
 	// Use the request context so map tiles cancel promptly when the browser closes,
 	// freeing the serialized DuckDB lane for ongoing imports.
 	ctx := r.Context()
@@ -7243,6 +7934,12 @@ func getMarkersHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if q.Get("include") == "environment" {
+		if err := hydrateMapEnvironment(ctx, markers); err != nil {
+			http.Error(w, "environment lookup failed", http.StatusInternalServerError)
+			return
+		}
+	}
 	logMapQueryActivity(r, trackID, zoom, minLat, minLon, maxLat, maxLon, q.Get("speeds"), dateFrom, dateTo, markers)
 
 	w.Header().Set("Content-Type", "application/json")
@@ -7256,6 +7953,22 @@ func getMarkersHandler(w http.ResponseWriter, r *http.Request) {
 // streamPlaybackHandler streams ordered markers so playback can start once the
 // first track buffer is ready, avoiding a full-buffer wait in the browser.
 func streamPlaybackHandler(w http.ResponseWriter, r *http.Request) {
+	if airborneMatches(r.URL.Query()) {
+		markers, err := airborneMarkers(r, 0, true)
+		if err != nil {
+			http.Error(w, "Airborne marker lookup failed", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		encoder := json.NewEncoder(w)
+		for _, marker := range markers {
+			if err := encoder.Encode(marker); err != nil {
+				return
+			}
+		}
+		return
+	}
+
 	// Use the request context so cancelled playback stops the query promptly.
 	ctx := r.Context()
 
@@ -7540,6 +8253,25 @@ func mapMarkerStreamZoom(zoom int) int {
 // streamMarkersHandler streams markers via Server-Sent Events.
 // Map views are aggregated for responsiveness while track views preserve order.
 func streamMarkersHandler(w http.ResponseWriter, r *http.Request) {
+	if airborneMatches(r.URL.Query()) {
+		zoom := parseMarkerStreamZoom(r.URL.Query().Get("zoom"))
+		markers, err := airborneMarkers(r, zoom, false)
+		if err != nil {
+			http.Error(w, "Airborne marker lookup failed", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, marker := range markers {
+			encoded, err := json.Marshal(marker)
+			if err != nil {
+				return
+			}
+			fmt.Fprintf(w, "data: %s\n\n", encoded)
+		}
+		fmt.Fprint(w, "event: done\ndata: end\n\n")
+		return
+	}
+
 	q := r.URL.Query()
 	zoom := parseMarkerStreamZoom(q.Get("zoom"))
 	minLat, _ := strconv.ParseFloat(q.Get("minLat"), 64)
@@ -8238,26 +8970,44 @@ func realtimeHistoryHandler(w http.ResponseWriter, r *http.Request) {
 	case agg = <-historyCh:
 	}
 
+	var observationDetails []environment.Details
+	if r.URL.Query().Get("include") == "environment" {
+		markers := make([]database.Marker, len(rows))
+		for index, row := range rows {
+			markers[index] = database.Marker{ID: row.ID, TrackID: "live:" + row.DeviceID, Speed: -1, RealtimeSource: true}
+		}
+		if err := hydrateMapEnvironment(r.Context(), markers); err != nil {
+			http.Error(w, "environment lookup failed", http.StatusInternalServerError)
+			return
+		}
+		// Detail order follows the original measurement history.
+		for _, marker := range markers {
+			observationDetails = append(observationDetails, *marker.Environmental)
+		}
+	}
+
 	resp := struct {
-		DeviceID    string                                `json:"deviceID"`
-		DeviceName  string                                `json:"deviceName,omitempty"`
-		Transport   string                                `json:"transport,omitempty"`
-		Tube        string                                `json:"tube,omitempty"`
-		Country     string                                `json:"country,omitempty"`
-		Series      map[string][]realtimePoint            `json:"series"`
-		Extra       map[string]float64                    `json:"extra,omitempty"`
-		ExtraSeries map[string]map[string][]realtimePoint `json:"extraSeries,omitempty"`
-		Ranges      map[string]rangeSummary               `json:"ranges,omitempty"`
+		Environmental []environment.Details                 `json:"observations,omitempty"`
+		DeviceID      string                                `json:"deviceID"`
+		DeviceName    string                                `json:"deviceName,omitempty"`
+		Transport     string                                `json:"transport,omitempty"`
+		Tube          string                                `json:"tube,omitempty"`
+		Country       string                                `json:"country,omitempty"`
+		Series        map[string][]realtimePoint            `json:"series"`
+		Extra         map[string]float64                    `json:"extra,omitempty"`
+		ExtraSeries   map[string]map[string][]realtimePoint `json:"extraSeries,omitempty"`
+		Ranges        map[string]rangeSummary               `json:"ranges,omitempty"`
 	}{
-		DeviceID:    device,
-		DeviceName:  agg.DeviceName,
-		Transport:   agg.Transport,
-		Tube:        agg.Tube,
-		Country:     agg.Country,
-		Series:      agg.Series,
-		Extra:       agg.Extra,
-		ExtraSeries: agg.ExtraSeries,
-		Ranges:      agg.Ranges,
+		Environmental: observationDetails,
+		DeviceID:      device,
+		DeviceName:    agg.DeviceName,
+		Transport:     agg.Transport,
+		Tube:          agg.Tube,
+		Country:       agg.Country,
+		Series:        agg.Series,
+		Extra:         agg.Extra,
+		ExtraSeries:   agg.ExtraSeries,
+		Ranges:        agg.Ranges,
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -8532,6 +9282,12 @@ func main() {
 	if err = db.InitSchema(dbCfg, log.Printf); err != nil {
 		log.Fatalf("DB schema: %v", err)
 	}
+	if *environmentRecovery != "" {
+		if err := recoverMetadataManifest(nil, db, *environmentRecovery); err != nil {
+			log.Fatalf("metadata recovery: %v", err)
+		}
+		return
+	}
 
 	analyticsCtx, analyticsCancel := context.WithCancel(context.Background())
 	defer analyticsCancel()
@@ -8639,6 +9395,24 @@ func main() {
 	http.HandleFunc("/desktop/admin/settings", desktopAdminSettingsHandler)
 	http.HandleFunc("/desktop/admin/status", desktopAdminStatusHandler)
 	http.HandleFunc("/desktop/open-external", desktopOpenExternalHandler)
+	environmentStop := make(chan struct{})
+	if *environmentEnabled {
+		geoid, geoidErr := environment.EGM96()
+		if geoidErr != nil {
+			log.Printf("environmental geoid: %v", geoidErr)
+		}
+		radius := math.Max(20, math.Min(50, *environmentSnowRadius))
+		environmentDone := enrichment.Start(environmentStop, db, enrichment.Config{
+			Providers: environment.Providers{Archive: *environmentWeatherArchive, Forecast: *environmentWeatherForecast, Elevation: *environmentElevation, APIKey: os.Getenv("CHICHA_WEATHER_API_KEY"), Client: &http.Client{Timeout: 20 * time.Second}},
+			Live:      *safecastRealtimeEnabled, Radius: radius, Geoid: geoid, Log: log.Printf, Recover: func(track string) error { return recoverUpstream(db, track) },
+		})
+		defer func() {
+			close(environmentStop)
+			<-environmentDone
+		}()
+
+	}
+	http.Handle("/ws/environment", websocketEnvironmentHandler())
 	http.HandleFunc("/get_markers", getMarkersHandler)
 	http.HandleFunc("/stream_playback", streamPlaybackHandler)
 	http.HandleFunc("/stream_markers", streamMarkersHandler)

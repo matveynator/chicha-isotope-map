@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "A cikin iska",
   "api_example_archive_desc": "Yana sauke kunshin tgz mai ɗauke da duk fayilolin .json da aka wallafa idan an kunna ma'ajiyar JSON a sabar.",
   "api_example_archive_link": "Sauke ma'ajiyar mako-mako",
   "api_example_archive_note": "Idan an kashe ma'ajiyoyi, sabar za ta dawo da HTTP 404 Not Found.",

@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "В воздухе",
   "api_example_archive_desc": "Скачивает архив tgz со всеми опубликованными файлами .json, если включён JSON‑архив.",
   "api_example_archive_link": "Скачать недельный архив",
   "api_example_archive_note": "Если архив выключен, сервер вернёт HTTP 404 Not Found.",

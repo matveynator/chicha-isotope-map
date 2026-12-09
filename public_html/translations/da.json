@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "I luften",
   "api_example_archive_desc": "Downloader en tgz-pakke med alle offentliggjorte .json-filer når JSON-arkivet er aktiveret.",
   "api_example_archive_link": "Download ugentligt arkiv",
   "api_example_archive_note": "Hvis arkivet er deaktiveret returnerer serveren HTTP 404 Not Found.",

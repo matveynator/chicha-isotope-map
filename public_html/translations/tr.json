@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "Havada",
   "api_example_archive_desc": "JSON arşivi etkinse yayımlanmış tüm .json dosyalarıyla bir tgz paketi indirir.",
   "api_example_archive_link": "Haftalık arşivi indir",
   "api_example_archive_note": "Arşiv devre dışıysa sunucu HTTP 404 Not Found döndürür.",

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/matveynator/chicha-isotope-map/pkg/database"
+	"github.com/matveynator/chicha-isotope-map/pkg/environment"
 )
 
 // ==========================
@@ -40,6 +41,7 @@ var Disclaimers = map[string]string{
 // measurement points. Reusing the struct keeps archives interchangeable with the
 // live endpoints and documents the fields in one place.
 type MarkerPayload struct {
+	environment.Details
 	ID                     int64    `json:"id"`
 	TimeUnix               int64    `json:"timeUnix"`
 	TimeUTC                string   `json:"timeUTC"`
@@ -73,6 +75,12 @@ func MakeMarkerPayload(marker database.Marker) (MarkerPayload, time.Time) {
 		CountRateCPS:           marker.CountRate,
 		SpeedMS:                marker.Speed,
 		SpeedKMH:               marker.Speed * 3.6,
+	}
+	if marker.Environmental != nil {
+		payload.Details = *marker.Environmental
+	} else if marker.Original != nil {
+		original := marker.Original.Public()
+		payload.Original = &original
 	}
 	if marker.AltitudeValid {
 		altitude := marker.Altitude

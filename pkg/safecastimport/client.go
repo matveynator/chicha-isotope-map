@@ -265,3 +265,29 @@ func defaultLanguages() []string {
 		"en-US,en;q=0.8,de;q=0.5",
 	}
 }
+
+// FetchImport retrieves the original log reference for a known upstream ID.
+func (c *Client) FetchImport(ctx context.Context, id int64) (Import, error) {
+	endpoint := fmt.Sprintf("%s/en-US/bgeigie_imports/%d.json", c.baseURL, id)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return Import{}, err
+	}
+	request.Header.Set("Accept", "application/json")
+	response, err := c.httpClient.Do(request)
+	if err != nil {
+		return Import{}, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return Import{}, fmt.Errorf("safecast import %d HTTP %d", id, response.StatusCode)
+	}
+	var record importRaw
+	if err := json.NewDecoder(response.Body).Decode(&record); err != nil {
+		return Import{}, err
+	}
+	if record.ID != id || strings.TrimSpace(record.Source.URL) == "" {
+		return Import{}, fmt.Errorf("no original log for Safecast import %d", id)
+	}
+	return Import{ID: record.ID, SourceURL: record.Source.URL, Status: record.Status}, nil
+}

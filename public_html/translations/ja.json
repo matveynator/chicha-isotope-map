@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "飛行中",
   "api_example_archive_desc": "JSON アーカイブが有効な場合、公開済みの .json ファイルをすべて含む tgz バンドルをダウンロードします。",
   "api_example_archive_link": "週間アーカイブをダウンロード",
   "api_example_archive_note": "アーカイブが無効なときは、サーバーは HTTP 404 Not Found を返します。",

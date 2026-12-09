@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/matveynator/chicha-isotope-map/pkg/environment"
 	"image/color"
 	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -455,5 +458,110 @@ func TestTranslationsCoverAllSupportedLocales(t *testing.T) {
 		if strings.TrimSpace(dict["legend_full"]) == "" {
 			t.Errorf("locale %q is missing localized ALARA legend %q", lang, "legend_full")
 		}
+	}
+}
+
+func TestSafecastOriginalTelemetry(t *testing.T) {
+	const log = `$BNXRDD,0300,2012-12-16T17:58:31Z,30,1,116,A,4618.9612,N,00658.4831,E,0,A,1.28,1*1D
+$BNXSTS,0300,2012-12-16T17:58:31Z,4618.9612,N,00658.4831,E,5,v3.0.3,0,50,3987,,1,1,1*7F`
+	markers, err := parseBGeigieLog(strings.NewReader(log))
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := markers[0].Original
+	if original == nil || original.Altitude == nil || *original.Altitude != 0 || original.Temperature == nil || *original.Temperature != 0 ||
+		environment.Value(original.DeviceID) != "0300" || environment.Value(original.Counts) != 1 || environment.Value(original.Integration) != 5 ||
+		environment.Value(original.HDOP) != 1.28 || environment.Value(original.Humidity) != 50 {
+		t.Fatalf("unexpected original telemetry %+v", original)
+	}
+}
+
+func TestMetadataRecoveryAndExport(t *testing.T) {
+	for _, driver := range []string{"sqlite", "chai"} {
+		t.Run(driver, func(t *testing.T) {
+			config := database.Config{DBType: driver, DBPath: filepath.Join(t.TempDir(), "observations.db")}
+			store, err := database.NewDatabase(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.DB.Close()
+			for attempt := 0; attempt < 2; attempt++ {
+				if err := store.InitSchema(config, t.Logf); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx := context.Background()
+			raw := database.Marker{Date: 1700000000, Lat: 45, Lon: 10, TrackID: "archive-example", DoseRate: .1, CountRate: 3}
+			display := raw
+			display.Zoom = 10
+			if err := store.InsertMarkersBulk(ctx, nil, []database.Marker{raw, display}, driver, 100, nil, database.WorkloadUserUpload); err != nil {
+				t.Fatal(err)
+			}
+			original := raw
+			original.Original = &environment.Original{Format: "test", Altitude: environment.Number("0"), Datum: "EGM96", DeviceID: environment.Text("private-serial")}
+			for attempt, want := range []int{1, 0} {
+				got, err := recoverOriginalMeasurements(ctx.Done(), store, raw.TrackID, "sample", []database.Marker{original})
+				if err != nil || got != want {
+					t.Fatalf("recovery %d returned %d, %v", attempt, got, err)
+				}
+			}
+			summary, err := store.GetTrackSummary(ctx, raw.TrackID, driver)
+			if err != nil || summary.MarkerCount != 1 {
+				t.Fatalf("unexpected summary %+v, %v", summary, err)
+			}
+			stream, failures := store.StreamMarkersByTrackRange(ctx, raw.TrackID, summary.FirstID, summary.LastID, 100, driver)
+			for row := range stream {
+				telemetry := row.Environmental.Original
+				if telemetry.Altitude == nil || *telemetry.Altitude != 0 || telemetry.DeviceID != nil || telemetry.Provenance["altitude"] != "sample" {
+					t.Fatalf("unexpected exported telemetry %+v", telemetry)
+				}
+			}
+			if err := <-failures; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestEnvironmentNetworkDatabase(t *testing.T) {
+	for name, dsn := range map[string]string{"pgx": os.Getenv("CHICHA_TEST_POSTGRES"), "clickhouse": os.Getenv("CHICHA_TEST_CLICKHOUSE")} {
+		t.Run(name, func(t *testing.T) {
+			if dsn == "" {
+				t.Skip("set the test DSN for a disposable database")
+			}
+			config := database.Config{DBType: name, DBConn: dsn}
+			store, err := database.NewDatabase(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.DB.Close()
+			for attempt := 0; attempt < 2; attempt++ {
+				if err := store.InitSchema(config, t.Logf); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx := context.Background()
+			raw := database.Marker{Date: 1700000000, Lat: 45, Lon: 10, TrackID: "environment-test-" + GenerateSerialNumber(), DoseRate: .1, CountRate: 3, Original: &environment.Original{Format: "test", Altitude: environment.Number("0"), Datum: "EGM96"}}
+			if err := store.InsertMarkersBulk(ctx, nil, []database.Marker{raw}, name, 100, nil, database.WorkloadUserUpload); err != nil {
+				t.Fatal(err)
+			}
+			markers, err := store.EnvironmentMarkers(ctx, raw.TrackID, 0, 10)
+			if err != nil || len(markers) != 1 {
+				t.Fatalf("load original measurement %v: %v", markers, err)
+			}
+			if altitude := markers[0].Original.Altitude; altitude == nil || *altitude != 0 {
+				t.Fatalf("lost original altitude: %+v", markers[0].Original)
+			}
+			for _, status := range []string{"unknown", "airborne"} {
+				err = store.SaveEnvironmentRecords(ctx, "flight", []database.EnvironmentRecord{{Key: database.EnvironmentMarkerKey(markers[0]), Payload: environment.Flight{Status: status}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			airborne, err := store.EnvironmentAirborne(ctx, raw.TrackID, database.Bounds{MinLat: 44, MaxLat: 46, MinLon: 9, MaxLon: 11}, 0, 0, 100)
+			if err != nil || len(airborne) != 1 {
+				t.Fatalf("airborne lookup %v: %v", airborne, err)
+			}
+		})
 	}
 }

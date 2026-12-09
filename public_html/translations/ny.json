@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "Mumlengalenga",
   "api_example_archive_desc": "Imatsitsa phukusi la tgz lomwe lili ndi mafayilo onse a .json ofalitsidwa ngati seva yatsegula JSON archive.",
   "api_example_archive_link": "Tsitsani archive ya mlungu",
   "api_example_archive_note": "Ngati ma archive azimitsidwa, seva imabwezera HTTP 404 Not Found.",

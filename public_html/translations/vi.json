@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "Trên không",
   "api_example_archive_desc": "Tải gói tgz chứa mọi tệp .json đã công bố khi bật lưu trữ JSON.",
   "api_example_archive_link": "Tải lưu trữ hàng tuần",
   "api_example_archive_note": "Nếu lưu trữ bị tắt, máy chủ sẽ trả về HTTP 404 Not Found.",

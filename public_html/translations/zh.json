@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "空中",
   "api_example_archive_desc": "在启用 JSON 归档时，下载包含所有已发布 .json 文件的 tgz 包。",
   "api_example_archive_link": "下载每周归档",
   "api_example_archive_note": "如果归档被禁用，服务器将返回 HTTP 404 Not Found。",

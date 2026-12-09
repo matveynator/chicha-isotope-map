@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "Di udara",
   "api_example_archive_desc": "Memuat turun pakej tgz dengan semua fail .json yang diterbitkan apabila arkib JSON diaktifkan.",
   "api_example_archive_link": "Muat turun arkib mingguan",
   "api_example_archive_note": "Jika arkib dilumpuhkan, pelayan memulangkan HTTP 404 Not Found.",

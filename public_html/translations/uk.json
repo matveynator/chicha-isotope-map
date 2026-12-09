@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "У повітрі",
   "api_example_archive_desc": "Завантажує tgz-пакет з усіма опублікованими файлами .json, коли JSON-архів увімкнено.",
   "api_example_archive_link": "Завантажити тижневий архів",
   "api_example_archive_note": "Якщо архів вимкнено, сервер поверне HTTP 404 Not Found.",
