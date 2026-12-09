@@ -229,14 +229,20 @@ func decodeOriginal(marker *Marker, raw string, driver string) error {
 		}
 	}
 	if marker.Original == nil {
+		if driver == "clickhouse" {
+			// Old ClickHouse columns used zero for absent telemetry.
+			marker.AltitudeValid = marker.AltitudeValid && marker.Altitude != 0
+			marker.TemperatureValid = marker.TemperatureValid && marker.Temperature != 0
+			marker.HumidityValid = marker.HumidityValid && marker.Humidity != 0
+		}
 		original := &environment.Original{Format: "legacy"}
-		if marker.AltitudeValid && (driver != "clickhouse" || marker.Altitude != 0) {
+		if marker.AltitudeValid {
 			original.Altitude = &marker.Altitude
 		}
-		if marker.TemperatureValid && (driver != "clickhouse" || marker.Temperature != 0) {
+		if marker.TemperatureValid {
 			original.Temperature = &marker.Temperature
 		}
-		if marker.HumidityValid && (driver != "clickhouse" || marker.Humidity != 0) {
+		if marker.HumidityValid {
 			original.Humidity = &marker.Humidity
 		}
 		marker.Original = original
@@ -276,6 +282,15 @@ func (db *Database) HydrateEnvironment(ctx context.Context, markers []Marker) er
 		if output.Original != nil {
 			original := output.Original.Public()
 			output.Original = &original
+			if original.Altitude != nil {
+				markers[index].Altitude, markers[index].AltitudeValid = *original.Altitude, true
+			}
+			if original.Temperature != nil {
+				markers[index].Temperature, markers[index].TemperatureValid = *original.Temperature, true
+			}
+			if original.Humidity != nil {
+				markers[index].Humidity, markers[index].HumidityValid = *original.Humidity, true
+			}
 		}
 		markers[index].Environmental = output
 	}

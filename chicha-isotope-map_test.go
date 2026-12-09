@@ -512,6 +512,9 @@ func TestMetadataRecoveryAndExport(t *testing.T) {
 			stream, failures := store.StreamMarkersByTrackRange(ctx, raw.TrackID, summary.FirstID, summary.LastID, 100, driver)
 			for row := range stream {
 				telemetry := row.Environmental.Original
+				if !row.AltitudeValid || row.Altitude != 0 {
+					t.Fatalf("recovered altitude missing from legacy fields: %+v", row)
+				}
 				if telemetry.Altitude == nil || *telemetry.Altitude != 0 || telemetry.DeviceID != nil || telemetry.Provenance["altitude"] != "sample" {
 					t.Fatalf("unexpected exported telemetry %+v", telemetry)
 				}
