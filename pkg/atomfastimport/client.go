@@ -15,10 +15,11 @@ import (
 )
 
 type Config struct {
-	BaseURL   string
-	PageLimit int
-	UserAgent string
-	Timeout   time.Duration
+	BaseURL    string
+	PageLimit  int
+	UserAgent  string
+	Timeout    time.Duration
+	HTTPClient *http.Client
 }
 
 type TrackPayload struct {
@@ -28,8 +29,9 @@ type TrackPayload struct {
 }
 
 type RecentTrack struct {
-	ID     string
-	Author string
+	ID         string
+	Author     string
+	UploadedAt time.Time
 }
 
 // Client reads the public API used by the AtomCloud map and feed.
@@ -57,20 +59,28 @@ func NewClient(cfg Config) *Client {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: timeout}
+	}
 	return &Client{
 		baseURL: base, pageLimit: min(limit, 100), userAgent: agent,
-		client: &http.Client{Timeout: timeout},
+		client: httpClient,
 	}
 }
 
 // Use upload order because measurements can be uploaded long after recording.
 func (c *Client) FetchRecentTracks(ctx context.Context, page int) ([]RecentTrack, error) {
-	offset := (max(1, page) - 1) * c.pageLimit
+	return c.FetchCatalog(ctx, (max(1, page)-1)*c.pageLimit)
+}
+
+func (c *Client) FetchCatalog(ctx context.Context, offset int) ([]RecentTrack, error) {
 	endpoint := fmt.Sprintf("/catalog/tracks?sort=uploaded&offset=%d&limit=%d", offset, c.pageLimit)
 	var catalog struct {
 		Items []struct {
-			ID     int64 `json:"id"`
-			Author *struct {
+			ID         int64     `json:"id"`
+			UploadedAt time.Time `json:"uploadedAt"`
+			Author     *struct {
 				Name     string `json:"name"`
 				Username string `json:"username"`
 			} `json:"author"`
@@ -87,7 +97,7 @@ func (c *Client) FetchRecentTracks(ctx context.Context, page int) ([]RecentTrack
 		if item.ID <= 0 {
 			return nil, errors.New("AtomCloud catalog has an invalid track ID")
 		}
-		track := RecentTrack{ID: strconv.FormatInt(item.ID, 10)}
+		track := RecentTrack{ID: strconv.FormatInt(item.ID, 10), UploadedAt: item.UploadedAt}
 		if item.Author != nil {
 			track.Author = strings.TrimSpace(item.Author.Name)
 			if track.Author == "" {

@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "فضا میں",
   "api_example_archive_desc": "جب سرور JSON آرکائیو فعال کرے تو تمام شائع شدہ .json فائلوں پر مشتمل tgz پیکیج ڈاؤن لوڈ کرتا ہے.",
   "api_example_archive_link": "ہفتہ وار آرکائیو ڈاؤن لوڈ کریں",
   "api_example_archive_note": "اگر آرکائیو غیر فعال ہو تو سرور HTTP 404 Not Found واپس کرتا ہے.",

@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "در هوا",
   "api_example_archive_desc": "وقتی آرشیو JSON فعال باشد یک بسته tgz شامل تمام فایل‌های .json منتشرشده را دانلود می‌کند.",
   "api_example_archive_link": "دانلود آرشیو هفتگی",
   "api_example_archive_note": "اگر آرشیو غیرفعال باشد، سرور خطای HTTP 404 Not Found برمی‌گرداند.",

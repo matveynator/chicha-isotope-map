@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "Әуеде",
   "api_example_archive_desc": "Сервер JSON мұрағатын қосқанда, жарияланған барлық .json файлдары бар tgz бумасын жүктейді.",
   "api_example_archive_link": "Апталық мұрағатты жүктеу",
   "api_example_archive_note": "Мұрағаттар өшірулі болса, сервер HTTP 404 Not Found қайтарады.",

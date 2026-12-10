@@ -59,6 +59,11 @@ type terrainReply struct {
 
 func Start(stop <-chan struct{}, db *database.Database, cfg Config) <-chan struct{} {
 	done := make(chan struct{})
+	aircraftDone := make(chan struct{})
+	go func() {
+		defer close(aircraftDone)
+		runAircraftSweep(stop, db, cfg.Log)
+	}()
 	weatherJobs := make(chan weatherJob, 1)
 	terrainJobs := make(chan terrainJob, 1)
 	go func() {
@@ -103,6 +108,7 @@ func Start(stop <-chan struct{}, db *database.Database, cfg Config) <-chan struc
 	}()
 	go func() {
 		defer close(done)
+		defer func() { <-aircraftDone }()
 		state := readCursor(db)
 		if !state.TailSet {
 			latest, err := db.LatestEnvironmentMarkerID(context.Background())

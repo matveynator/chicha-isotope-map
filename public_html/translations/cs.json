@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "Ve vzduchu",
   "api_example_archive_desc": "Stáhne archiv tgz se všemi zveřejněnými soubory .json, pokud je JSON archiv zapnutý.",
   "api_example_archive_link": "Stáhnout týdenní archiv",
   "api_example_archive_note": "Pokud je archiv vypnutý, server vrátí chybu HTTP 404 Nenalezeno.",

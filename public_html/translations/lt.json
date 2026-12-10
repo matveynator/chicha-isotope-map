@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "Ore",
   "api_example_archive_desc": "Atsisiunčia tgz paketą su visais paskelbtais .json failais, kai serveryje įjungtas JSON archyvas.",
   "api_example_archive_link": "Atsisiųsti savaitinį archyvą",
   "api_example_archive_note": "Jei archyvai išjungti, serveris grąžina HTTP 404 Not Found.",

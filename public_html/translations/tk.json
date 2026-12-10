@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "Howada",
   "api_example_archive_desc": "Serwer JSON arhiwini işledeninde çap edilen ähli .json faýllary bolan tgz bukjasyny ýükläp alýar.",
   "api_example_archive_link": "Hepdelik arhiwi ýükläp al",
   "api_example_archive_note": "Arhiwler öçürilen bolsa, serwer HTTP 404 Not Found gaýtarýar.",

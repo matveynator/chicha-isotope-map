@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "Vo vzduchu",
   "api_example_archive_desc": "Stiahne balík tgz so všetkými publikovanými súbormi .json, keď je na serveri povolený archív JSON.",
   "api_example_archive_link": "Stiahnuť týždenný archív",
   "api_example_archive_note": "Ak sú archívy vypnuté, server vráti HTTP 404 Not Found.",

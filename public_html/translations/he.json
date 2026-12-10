@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "באוויר",
   "api_example_archive_desc": "מורידה חבילת tgz עם כל קבצי .json שפורסמו כאשר ארכיון ה-JSON מופעל.",
   "api_example_archive_link": "הורידו ארכיון שבועי",
   "api_example_archive_note": "אם הארכיון כבוי השרת מחזיר HTTP 404 Not Found.",

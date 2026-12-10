@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "În aer",
   "api_example_archive_desc": "Descarcă un pachet tgz cu toate fișierele .json publicate atunci când serverul are activată arhiva JSON.",
   "api_example_archive_link": "Descarcă arhiva săptămânală",
   "api_example_archive_note": "Dacă arhivele sunt dezactivate, serverul returnează HTTP 404 Not Found.",

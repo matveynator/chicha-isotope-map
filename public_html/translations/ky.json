@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "Абада",
   "api_example_archive_desc": "Сервер JSON архивин иштеткенде жарыяланган бардык .json файлдары камтылган tgz топтомун жүктөйт.",
   "api_example_archive_link": "Апталык архивди жүктөө",
   "api_example_archive_note": "Архивдер өчүрүлгөн болсо, сервер HTTP 404 Not Found кайтарат.",

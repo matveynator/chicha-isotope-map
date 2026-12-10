@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "Gaisā",
   "api_example_archive_desc": "Lejupielādē tgz pakotni ar visiem publicētajiem .json failiem, ja serverī ir iespējots JSON arhīvs.",
   "api_example_archive_link": "Lejupielādēt nedēļas arhīvu",
   "api_example_archive_note": "Ja arhīvi ir atspējoti, serveris atgriež HTTP 404 Not Found.",

@@ -4,18 +4,21 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/matveynator/chicha-isotope-map/pkg/environment"
+	"errors"
 	"image/color"
 	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/matveynator/chicha-isotope-map/pkg/database"
-	"path"
+	"github.com/matveynator/chicha-isotope-map/pkg/environment"
+	"golang.org/x/net/websocket"
 )
 
 func TestAPIDocsHandlerRejectsHostHeaderMarkup(t *testing.T) {
@@ -735,5 +738,201 @@ func TestEnvironmentNetworkDatabase(t *testing.T) {
 				t.Fatalf("airborne lookup %v: %v", airborne, err)
 			}
 		})
+	}
+}
+
+func TestAtomFastArchiveResumesAfterPageShift(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "import.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	catalog := []archiveTrack{
+		{ID: "4", Updated: now},
+		{ID: "3", Updated: now.Add(-time.Hour)},
+		{ID: "2", Updated: now.Add(-2 * time.Hour)},
+		{ID: "1", Updated: now.Add(-3 * time.Hour)},
+	}
+	stop := make(chan struct{})
+	failPage, failAttach := true, true
+	downloads := make(map[string]int)
+	feed := archiveFeed{
+		source: "AtomFast", db: store, overlap: true,
+		fetch: func(_ context.Context, offset int) ([]archiveTrack, error) {
+			if failPage && offset != 0 {
+				return nil, errors.New("page temporarily unavailable")
+			}
+			return catalog[offset:min(offset+2, len(catalog))], nil
+		},
+		load: func(_ context.Context, track archiveTrack) ([]database.Marker, error) {
+			downloads[track.ID]++
+			return []database.Marker{{Date: track.Updated.Unix(), Lat: 45, Lon: 10, DoseRate: .1, CountRate: 3}}, nil
+		},
+		attach: func(_ context.Context, track archiveTrack, _ string) error {
+			if failAttach && track.ID == "3" {
+				return errors.New("track saved before author association failed")
+			}
+			return nil
+		},
+	}
+	if err := feed.sync(stop); err == nil {
+		t.Fatal("catalog interruption was lost")
+	}
+	records, err := store.EnvironmentRecords(t.Context(), "archive-import", []string{feed.source}, database.WorkloadArchive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var progress archiveFeedProgress
+	if err := json.Unmarshal(records[feed.source], &progress); err != nil {
+		t.Fatal(err)
+	}
+	if len(progress.Retry) != 1 || progress.Retry[0].Track.ID != "3" {
+		t.Fatalf("retry was not saved: %+v", progress.Retry)
+	}
+	progress.Retry[0].After = time.Time{}
+	if err := feed.saveProgress(t.Context(), progress); err != nil {
+		t.Fatal(err)
+	}
+	failPage, failAttach = false, false
+	catalog = append([]archiveTrack{{ID: "5", Updated: now.Add(time.Hour)}}, catalog...)
+	if err := feed.sync(stop); err != nil {
+		t.Fatal(err)
+	}
+	if err := feed.sync(stop); err != nil {
+		t.Fatal(err)
+	}
+	if err := feed.sync(stop); err != nil {
+		t.Fatal(err)
+	}
+	for _, track := range catalog {
+		want := 1
+		if track.ID == "3" {
+			want = 2
+		}
+		if downloads[track.ID] != want {
+			t.Fatalf("track %s downloaded %d times, want %d", track.ID, downloads[track.ID], want)
+		}
+		count, err := store.GetTrackSummary(t.Context(), "atomfast-"+track.ID, store.Driver)
+		if err != nil || count.MarkerCount != 1 {
+			t.Fatalf("track %s markers: %+v, %v", track.ID, count, err)
+		}
+	}
+}
+
+func TestSafecastLegacyInstrumentLabels(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "instruments.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	boundary := t.Context()
+	for _, instrument := range []struct {
+		track, source, format, previous, label string
+	}{
+		{"legacy-safecast", "", "BMRDD", "Safecast", "bGeigie"},
+		{"legacy-czech", "74649", "CZRDD", "bGeigie", "CzechRad"},
+	} {
+		raw := database.Marker{
+			TrackID: instrument.track, Date: 1400000000, Lat: 45, Lon: 10, DoseRate: .1, CountRate: 3,
+			DeviceName: instrument.previous, Original: &environment.Original{Format: instrument.format},
+		}
+		display := raw
+		display.Zoom = 10
+		if err := store.InsertMarkersBulk(boundary, nil, []database.Marker{raw, display}, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+			t.Fatal(err)
+		}
+		if instrument.source != "" {
+			if err := store.EnsureImportHistory(boundary, "safecast", instrument.source, instrument.track, "imported", "", store.Driver); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	candidates, err := store.SafecastDeviceCandidates(boundary, "", 10)
+	if err != nil || len(candidates) != 2 {
+		t.Fatalf("Safecast candidates: %+v, %v", candidates, err)
+	}
+	for index, candidate := range candidates {
+		want := []string{"CzechRad", "bGeigie"}[index]
+		if err := recoverSafecastDevice(make(chan struct{}), boundary, store, nil, candidate); err != nil {
+			t.Fatal(err)
+		}
+		for _, zoom := range []int{0, 10} {
+			markers, err := store.GetMarkersByTrackIDZoomAndBounds(boundary, candidate.TrackID, zoom, 44, 9, 46, 11, store.Driver)
+			if err != nil || len(markers) != 1 || markers[0].DeviceName != want {
+				t.Fatalf("track %s zoom %d: %+v, want %s, error %v", candidate.TrackID, zoom, markers, want, err)
+			}
+		}
+	}
+}
+
+func TestAircraftWebSocketMapAndPlayback(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "map-aircraft.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	markers := []database.Marker{
+		{TrackID: "slow-aircraft", Date: 1700000000, Lat: 45, Lon: 10, Zoom: 15, Speed: 3, DoseRate: .1},
+		{TrackID: "fast-aircraft", Date: 1700000001, Lat: 45, Lon: 11, Zoom: 15, Speed: 90, DoseRate: .1},
+		{TrackID: "walking", Date: 1700000002, Lat: 45, Lon: 12, Zoom: 15, Speed: 3, DoseRate: .1},
+	}
+	if err := store.InsertMarkersBulk(t.Context(), nil, markers, store.Driver, 100, nil, database.WorkloadUserUpload); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveEnvironmentRecords(t.Context(), "plane-agl", []database.EnvironmentRecord{{Key: "slow-aircraft", Payload: true}}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(websocketEnvironmentHandler(store))
+	defer server.Close()
+	for _, playback := range []bool{false, true} {
+		endpoint := "ws" + strings.TrimPrefix(server.URL, "http") +
+			"?speeds=plane&zoom=15&minLat=44&maxLat=46&minLon=9&maxLon=13"
+		if playback {
+			endpoint += "&playback=1&dateFrom=1700000000&dateTo=1700000000"
+		}
+		connection, err := websocket.Dial(endpoint, "", server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := connection.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		tracks := make(map[string]bool)
+		var message environmentMessage
+		for {
+			message = environmentMessage{}
+			if err := websocket.JSON.Receive(connection, &message); err != nil {
+				t.Fatal(err)
+			}
+			if message.Event == "error" {
+				t.Fatal(message.Error)
+			}
+			if message.Event == "done" {
+				break
+			}
+			if message.Marker != nil {
+				tracks[message.Marker.TrackID] = true
+			}
+		}
+		if err := connection.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if !tracks["slow-aircraft"] || tracks["fast-aircraft"] == playback || tracks["walking"] {
+			t.Fatalf("playback=%t: unexpected markers %v", playback, tracks)
+		}
 	}
 }

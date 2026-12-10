@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "In der Luft",
   "api_example_archive_desc": "Lädt ein tgz-Paket mit allen veröffentlichten .json-Dateien, sofern das JSON-Archiv aktiv ist.",
   "api_example_archive_link": "Wöchentliches Archiv herunterladen",
   "api_example_archive_note": "Ist das Archiv deaktiviert, liefert der Server HTTP 404 Not Found.",

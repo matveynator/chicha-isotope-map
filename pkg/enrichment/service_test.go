@@ -82,3 +82,76 @@ func TestTerrainBatchAssociatesAndCachesSamples(t *testing.T) {
 	}
 	assertSamples(cached)
 }
+
+func TestAircraftTrackAltitudeProjection(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "aircraft.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	boundary := t.Context()
+	stop := make(chan struct{})
+	const track = "slow-aircraft"
+	var raw []database.Marker
+	for index := range 10 {
+		raw = append(raw, database.Marker{
+			TrackID: track, Date: 1700000000 + int64(index), Lat: 45, Lon: 10,
+			Speed: 3, DoseRate: .1, CountRate: 3,
+		})
+	}
+	raw = append(raw,
+		database.Marker{TrackID: "speed-aircraft", Date: 1700000000, Lat: 45, Lon: 11, Speed: 90, DoseRate: .1},
+		database.Marker{TrackID: "walking", Date: 1700000000, Lat: 45, Lon: 12, Speed: 3, DoseRate: .1},
+	)
+	if err := store.InsertMarkersBulk(boundary, nil, raw, store.Driver, 100, nil, database.WorkloadUserUpload); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := store.EnvironmentMarkers(boundary, track, 0, 100)
+	if err != nil || len(stored) != 10 {
+		t.Fatalf("raw markers: %d, %v", len(stored), err)
+	}
+	markHeight := func(index int, height string) {
+		t.Helper()
+		details := environment.Details{Environment: &environment.Result{Terrain: environment.Terrain{Relative: environment.Number(height)}}}
+		if err := store.SaveEnvironmentRecords(boundary, "measurement", []database.EnvironmentRecord{{Key: key(stored[index]), Payload: details}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for index := range 9 {
+		markHeight(index, "10.1")
+	}
+	assertPlane := func(want int) {
+		t.Helper()
+		if err := classifyAircraftTrack(stop, store, boundary, track); err != nil {
+			t.Fatal(err)
+		}
+		for _, mode := range []struct {
+			selection database.AircraftSelection
+			speeds    []database.SpeedRange
+			count     int
+		}{
+			{database.AircraftInclude, []database.SpeedRange{{Min: 70, Max: 1000}}, 1 + want},
+			{database.AircraftExclude, []database.SpeedRange{{Min: 0, Max: 7}}, 11 - want},
+		} {
+			markers, err := store.GetMarkersByZoomBoundsSpeed(boundary, 0, 44, 9, 46, 13, 0, 0, mode.speeds, store.Driver, mode.selection)
+			if err != nil || len(markers) != mode.count {
+				t.Fatalf("aircraft selection %v: got %d markers, want %d, error %v", mode.selection, len(markers), mode.count, err)
+			}
+			stream, failures := store.StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(boundary, 0, 44, 9, 46, 13, 0, 0, mode.speeds, store.Driver, mode.selection)
+			count := 0
+			for range stream {
+				count++
+			}
+			if err := <-failures; err != nil || count != mode.count {
+				t.Fatalf("playback selection %v: got %d markers, want %d, error %v", mode.selection, count, mode.count, err)
+			}
+		}
+	}
+	assertPlane(10)
+	markHeight(8, "10")
+	assertPlane(0)
+}

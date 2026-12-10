@@ -211,3 +211,72 @@ WHERE NOT EXISTS (SELECT 1 FROM import_history WHERE source = %s AND source_id =
 		return nil
 	})
 }
+
+func (db *Database) TrackHasRawMarkers(ctx context.Context, track string) (bool, error) {
+	if track == "" {
+		return false, nil
+	}
+	query := "SELECT 1 FROM markers WHERE trackID = " + placeholder(db.Driver, 1) + " AND zoom = 0 LIMIT 1"
+	found := false
+	err := db.withSerializedConnectionFor(ctx, WorkloadArchive, func(boundary context.Context, conn *sql.DB) error {
+		var one int
+		err := conn.QueryRowContext(boundary, query, track).Scan(&one)
+		if err == sql.ErrNoRows {
+			return nil
+		}
+		found = err == nil
+		return err
+	})
+	return found, err
+}
+
+type SafecastDeviceCandidate struct {
+	TrackID  string
+	SourceID string
+}
+
+func (db *Database) SafecastDeviceCandidates(ctx context.Context, after string, limit int) ([]SafecastDeviceCandidate, error) {
+	next := newPlaceholderGenerator(db.Driver)
+	query := formatSQL(`SELECT track_name, MAX(source_id) FROM (
+SELECT trackID AS track_name, '' AS source_id FROM tracks WHERE trackID > %s AND trackID LIKE 'safecast-%%'
+UNION ALL
+SELECT track_id AS track_name, source_id FROM import_history WHERE source='safecast' AND track_id > %s AND status='imported'
+UNION ALL
+SELECT track_name, '' AS source_id FROM (
+	SELECT DISTINCT trackID AS track_name FROM markers
+	WHERE trackID > %s AND zoom = 0 AND (device_name IN ('Safecast', 'SAFECAST', 'safecast') OR detector IN ('Safecast', 'SAFECAST', 'safecast'))
+	ORDER BY track_name LIMIT %s
+) AS legacy
+) AS candidates GROUP BY track_name ORDER BY track_name LIMIT %s`, next(), next(), next(), next(), next())
+	var candidates []SafecastDeviceCandidate
+	err := db.withSerializedConnectionFor(ctx, WorkloadArchive, func(boundary context.Context, conn *sql.DB) error {
+		rows, err := conn.QueryContext(boundary, query, after, after, after, limit, limit)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var candidate SafecastDeviceCandidate
+			if err := rows.Scan(&candidate.TrackID, &candidate.SourceID); err != nil {
+				return err
+			}
+			candidates = append(candidates, candidate)
+		}
+		return rows.Err()
+	})
+	return candidates, err
+}
+
+func (db *Database) LabelSafecastDevice(ctx context.Context, track, device string) error {
+	next := newPlaceholderGenerator(db.Driver)
+	legacyLabel := ""
+	if device == "CzechRad" {
+		legacyLabel = "bgeigie"
+	}
+	query := formatSQL(`UPDATE markers SET device_name = %s WHERE trackID = %s
+AND LOWER(TRIM(COALESCE(device_name, ''))) IN ('', 'safecast', 'unknown', 'unknown device', %s)`, next(), next(), next())
+	return db.withSerializedConnectionFor(ctx, WorkloadArchive, func(boundary context.Context, conn *sql.DB) error {
+		_, err := conn.ExecContext(boundary, query, device, track, legacyLabel)
+		return err
+	})
+}

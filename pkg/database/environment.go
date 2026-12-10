@@ -432,3 +432,34 @@ func (db *Database) LatestEnvironmentMarkerID(ctx context.Context) (int64, error
 	})
 	return position.Int64, err
 }
+
+func (db *Database) EnvironmentTrackIDs(ctx context.Context, after string, limit int) ([]string, error) {
+	next := newPlaceholderGenerator(db.Driver)
+	query := formatSQL("SELECT DISTINCT trackID FROM tracks WHERE trackID > %s ORDER BY trackID LIMIT %s", next(), next())
+	var tracks []string
+	err := db.withSerializedConnectionFor(ctx, WorkloadEnvironment, func(boundary context.Context, connection *sql.DB) error {
+		rows, err := connection.QueryContext(boundary, query, after, limit)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var track string
+			if err := rows.Scan(&track); err != nil {
+				return err
+			}
+			tracks = append(tracks, track)
+		}
+		return rows.Err()
+	})
+	return tracks, err
+}
+
+func (db *Database) EnvironmentTrackMarkerCount(ctx context.Context, track string) (int64, error) {
+	query := formatSQL("SELECT COUNT(*) FROM markers WHERE zoom=0 AND trackID=%s", placeholder(db.Driver, 1))
+	var count int64
+	err := db.withSerializedConnectionFor(ctx, WorkloadEnvironment, func(boundary context.Context, connection *sql.DB) error {
+		return connection.QueryRowContext(boundary, query, track).Scan(&count)
+	})
+	return count, err
+}

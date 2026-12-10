@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "A levegőben",
   "api_example_archive_desc": "Letölt egy tgz csomagot az összes közzétett .json fájllal, ha a JSON archívum engedélyezett.",
   "api_example_archive_link": "Heti archívum letöltése",
   "api_example_archive_note": "Ha az archívum ki van kapcsolva, a szerver HTTP 404 Not Found hibát ad.",
