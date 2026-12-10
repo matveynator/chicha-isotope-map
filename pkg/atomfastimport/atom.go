@@ -174,7 +174,7 @@ func parseAtomRecord(record []byte, version byte) (database.Marker, error) {
 			original.Pressure = atomNumber(pressureMMHg * 1.33322387415)
 		}
 	}
-	deviceName := atomDeviceName(deviceType)
+	deviceName := atomDeviceName(int(deviceType))
 	return database.Marker{
 		Original:   original,
 		DoseRate:   dose,
@@ -199,9 +199,9 @@ func atomNumber(number float64) *float64 {
 	return &number
 }
 
-func atomDeviceName(deviceType byte) string {
+func atomDeviceName(deviceType int) string {
 	names := [...]string{"", "AtomTag", "AtomSwift", "AtomFast", "AtomStart", "AtomGamma", "RadiaCode", "AtomSpectra", "RADEX Obsidian"}
-	if int(deviceType) >= len(names) {
+	if deviceType < 0 || deviceType >= len(names) {
 		return ""
 	}
 	return names[deviceType]

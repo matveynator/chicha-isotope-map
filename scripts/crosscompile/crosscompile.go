@@ -27,11 +27,9 @@ var targetOSFlag = flag.String("os", "all", "Target GOOS to build, or comma-sepa
 var targetArchFlag = flag.String("arch", "all", "Target GOARCH to build, or comma-separated list. Use all for every supported architecture.")
 
 // buildJob describes a single compilation task.
-// When DuckDB is true we compile with CGO and the duckdb tag.
 type buildJob struct {
 	osName  string
 	arch    string
-	duckdb  bool
 	desktop bool
 }
 
@@ -124,13 +122,10 @@ func main() {
 
 	for _, osName := range selectedOSList {
 		for _, arch := range selectedArchList {
-			// Build the vanilla binary and, when possible, the DuckDB variant in parallel.
-			jobs := []buildJob{{osName: osName, arch: arch, duckdb: false, desktop: false}}
-			if supportsDuckDB(osName, arch) {
-				jobs = append(jobs, buildJob{osName: osName, arch: arch, duckdb: true, desktop: false})
-			}
+			// Build the vanilla binary and, when possible, the desktop variant in parallel.
+			jobs := []buildJob{{osName: osName, arch: arch, desktop: false}}
 			if supportsDesktopWebview(osName, arch) {
-				jobs = append(jobs, buildJob{osName: osName, arch: arch, duckdb: false, desktop: true})
+				jobs = append(jobs, buildJob{osName: osName, arch: arch, desktop: true})
 			}
 
 			results := make(chan buildResult, len(jobs))
@@ -143,11 +138,11 @@ func main() {
 
 			for completed := 0; completed < len(jobs); {
 				select {
-				case _ = <-results:
+				case result := <-results:
 					completed++
-					//if res.err != nil {
-					//	log.Printf("Error building %s/%s (duckdb=%v): %v", res.job.osName, res.job.arch, res.job.duckdb, res.err)
-					//}
+					if result.err != nil {
+						log.Printf("Build %s/%s (desktop=%v): %v", result.job.osName, result.job.arch, result.job.desktop, result.err)
+					}
 				}
 			}
 		}
@@ -259,7 +254,6 @@ func runCommand(name string, args ...string) error {
 }
 
 // buildBinary compiles a single target and writes it into a variant-specific directory.
-// When job.duckdb is true, we enable CGO and build with the "duckdb" tag.
 func buildBinary(job buildJob, goSourceFile, executionFile, binariesPath, version string) error {
 	targetOSName := job.osName
 	execFileName := executionFile
@@ -273,8 +267,6 @@ func buildBinary(job buildJob, goSourceFile, executionFile, binariesPath, versio
 	variantDir := "no-gui"
 	if job.desktop {
 		variantDir = "desktop-webview"
-	} else if job.duckdb {
-		variantDir = "no-gui-duckdb"
 	}
 
 	outputDir := filepath.Join(binariesPath, variantDir, targetOSName, job.arch)
@@ -292,15 +284,13 @@ func buildBinary(job buildJob, goSourceFile, executionFile, binariesPath, versio
 	args := []string{"build", "-ldflags", ldflags}
 	if job.desktop {
 		args = append(args, "-tags", "desktop")
-	} else if job.duckdb {
-		args = append(args, "-tags", "duckdb")
 	}
 	args = append(args, "-o", outputPath, goSourceFile)
 	// #nosec G204 -- go is a fixed executable and target values come from explicit GOOS/GOARCH allowlists.
 	buildCmd := exec.Command("go", args...)
 
 	env := append(os.Environ(), "GOOS="+job.osName, "GOARCH="+job.arch)
-	if job.desktop || job.duckdb {
+	if job.desktop && job.osName != "windows" {
 		env = append(env, "CGO_ENABLED=1")
 	} else {
 		env = append(env, "CGO_ENABLED=0")
@@ -318,7 +308,7 @@ func buildBinary(job buildJob, goSourceFile, executionFile, binariesPath, versio
 		return fmt.Errorf("chmod failed on %s: %w", outputPath, err)
 	}
 
-	fmt.Printf("Successfully built %s for %s/%s (duckdb=%v, desktop=%v)\n", execFileName, job.osName, job.arch, job.duckdb, job.desktop)
+	fmt.Printf("Successfully built %s for %s/%s (desktop=%v)\n", execFileName, job.osName, job.arch, job.desktop)
 	return nil
 }
 
@@ -343,8 +333,6 @@ func createReleaseArtifacts(binariesPath, executionFile string) error {
 		{sourcePath: "no-gui/netbsd/amd64/" + executionFile, fileName: executionFile + "_netbsd_amd64"},
 		{sourcePath: "no-gui/windows/amd64/" + executionFile + ".exe", fileName: executionFile + "_windows_amd64.exe"},
 		{sourcePath: "no-gui/windows/arm64/" + executionFile + ".exe", fileName: executionFile + "_windows_arm64.exe"},
-		{sourcePath: "no-gui-duckdb/mac/amd64/" + executionFile, fileName: executionFile + "_darwin_amd64_duckdb"},
-		{sourcePath: "no-gui-duckdb/mac/arm64/" + executionFile, fileName: executionFile + "_darwin_arm64_duckdb"},
 		{sourcePath: "desktop-webview/mac/amd64/" + executionFile, fileName: executionFile + "_darwin_amd64_desktop"},
 		{sourcePath: "desktop-webview/mac/arm64/" + executionFile, fileName: executionFile + "_darwin_arm64_desktop"},
 		{sourcePath: "desktop-webview/windows/amd64/" + executionFile + ".exe", fileName: executionFile + "_windows_amd64_desktop.exe"},
@@ -459,21 +447,6 @@ func makeArtifactsPubliclyReadable(binariesRoot string) error {
 		}
 		return os.Chmod(path, 0o755)
 	})
-}
-
-// supportsDuckDB reports whether the given OS and architecture combination can build with DuckDB.
-// DuckDB driver is available on Linux/amd64, macOS/amd64, macOS/arm64, and Windows/amd64.
-func supportsDuckDB(osName, arch string) bool {
-	switch osName {
-	case "linux":
-		return arch == "amd64"
-	case "darwin":
-		return arch == "amd64" || arch == "arm64"
-	case "windows":
-		return arch == "amd64"
-	default:
-		return false
-	}
 }
 
 // supportsDesktopWebview reports where the desktop build is expected to work.

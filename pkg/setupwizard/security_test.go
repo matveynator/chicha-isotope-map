@@ -39,3 +39,11 @@ func TestQuoteSystemdArgumentEscapesQuotesAndBackslashes(t *testing.T) {
 		t.Fatalf("inner quotes were not escaped: %q", quoted)
 	}
 }
+
+func TestPostgresURIPreservesConnectionOptions(t *testing.T) {
+	got := buildPostgresURI("postgres://db.example/radiation?sslmode=verify-full", "::1", "5432", "operator", "p@ss", "radiation")
+	want := "postgres://operator:p%40ss@[::1]:5432/radiation?sslmode=verify-full"
+	if got != want {
+		t.Fatalf("connection URI = %q, want %q", got, want)
+	}
+}

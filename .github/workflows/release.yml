@@ -19,7 +19,6 @@ permissions:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
 
-# ---------- PORTABLE: всё без CGO и без DuckDB ----------
 jobs:
   verify_release:
     name: verify release request
@@ -168,7 +167,7 @@ jobs:
           - { goos: linux, goarch: arm64, goversion: "1.26.12", runner: "ubuntu-22.04-arm", desktop_variant: "gtk40" }
           - { goos: linux, goarch: arm64, goversion: "1.26.12", runner: "ubuntu-24.04-arm", desktop_variant: "gtk41" }
           # Build both macOS desktop targets on macos-15 to avoid queue stalls on scarce macos-13 runners.
-          # amd64 output is cross-compiled with explicit x86_64 toolchain flags and old deployment target.
+          # AMD64 output is cross-compiled with explicit x86_64 toolchain flags.
           - { goos: darwin, goarch: amd64, goversion: "1.26.12", runner: "macos-15", desktop_variant: "default" }
           - { goos: darwin, goarch: arm64, goversion: "1.26.12", runner: "macos-15", desktop_variant: "default" }
           - { goos: windows, goarch: amd64, goversion: "1.26.12", runner: "windows-latest", desktop_variant: "default" }
@@ -186,42 +185,45 @@ jobs:
           go-version: "${{ matrix.goversion }}"
           cache: false
 
-      - name: Install desktop libs (Linux)
+      - name: Build Linux desktop in Docker
         if: runner.os == 'Linux'
         shell: bash
+        env:
+          GOARCH: ${{ matrix.goarch }}
+          DESKTOP_VARIANT: ${{ matrix.desktop_variant }}
+          VERSION: ${{ github.run_number }}
         run: |
           set -euo pipefail
-          sudo apt-get update
-          WEBKIT_DEV_PACKAGE="libwebkit2gtk-4.0-dev"
-          if ! apt-cache show "${WEBKIT_DEV_PACKAGE}" >/dev/null 2>&1; then
-            WEBKIT_DEV_PACKAGE="libwebkit2gtk-4.1-dev"
+          case "$DESKTOP_VARIANT" in
+            gtk40) image=ubuntu:22.04; webkit=4.0 ;;
+            gtk41) image=ubuntu:24.04; webkit=4.1 ;;
+            *) exit 1 ;;
+          esac
+          mkdir -p dist
+          docker run --rm -i --user 0:0 \
+            -e GOARCH -e DESKTOP_VARIANT -e VERSION -e WEBKIT="$webkit" \
+            -v "$PWD:/src" -v "$(go env GOROOT):/toolchain:ro" -w /src "$image" bash -se <<'BUILD'
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates pkg-config libgtk-3-dev "libwebkit2gtk-${WEBKIT}-dev"
+          if [ "$WEBKIT" = 4.1 ]; then
+            # The webview library looks up the older pkg-config name.
+            mkdir -p /usr/local/lib/pkgconfig
+            cat > /usr/local/lib/pkgconfig/webkit2gtk-4.0.pc <<'PC'
+          Name: webkit2gtk-4.0
+          Description: Compatibility shim for webkit2gtk-4.1
+          Version: 4.0
+          Requires: webkit2gtk-4.1
+          PC
           fi
-          sudo apt-get install -y build-essential pkg-config libgtk-3-dev "${WEBKIT_DEV_PACKAGE}"
-
-          if ! pkg-config --exists webkit2gtk-4.0 && pkg-config --exists webkit2gtk-4.1; then
-            # go-webview-selector currently asks pkg-config for webkit2gtk-4.0.
-            # This compatibility shim maps that lookup to webkit2gtk-4.1 on newer distros.
-            sudo install -d /usr/local/lib/pkgconfig
-            printf '%s\n' \
-              'prefix=/usr' \
-              'exec_prefix=${prefix}' \
-              'libdir=${exec_prefix}/lib' \
-              'includedir=${prefix}/include' \
-              '' \
-              'Name: webkit2gtk-4.0' \
-              'Description: Compatibility shim for webkit2gtk-4.1' \
-              'Version: 4.0' \
-              'Requires: webkit2gtk-4.1' \
-              'Libs:' \
-              'Cflags:' \
-              | sudo tee /usr/local/lib/pkgconfig/webkit2gtk-4.0.pc >/dev/null
-            echo "PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
-          fi
-
-          pkg-config --exists webkit2gtk-4.0
+          mkdir -p dist
+          CGO_ENABLED=1 GOOS=linux GOFLAGS="-mod=readonly -trimpath -buildvcs=false" \
+            /toolchain/bin/go build -tags desktop -ldflags "-s -w -X main.CompileVersion=$VERSION" \
+            -o "dist/chicha-isotope-map_linux_${GOARCH}_desktop_${DESKTOP_VARIANT}"
+          BUILD
 
       - name: go mod tidy (POSIX)
-        if: runner.os != 'Windows'
+        if: runner.os == 'macOS'
         shell: bash
         run: go mod tidy
 
@@ -230,38 +232,34 @@ jobs:
         shell: pwsh
         run: go mod tidy
 
-      - name: Build desktop (POSIX)
-        if: runner.os != 'Windows'
+      - name: Build desktop (macOS)
+        if: runner.os == 'macOS'
         shell: bash
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
-          DESKTOP_VARIANT: ${{ matrix.desktop_variant }}
           CGO_ENABLED: 1
         run: |
           set -euo pipefail
           VERSION=${{ github.run_number }}
           mkdir -p dist
           BIN="chicha-isotope-map_${GOOS}_${GOARCH}_desktop"
-          if [ "${GOOS}" = "linux" ]; then
-            BIN="${BIN}_${DESKTOP_VARIANT}"
-          fi
           if [ "${GOOS}" = "darwin" ] && [ "${GOARCH}" = "amd64" ]; then
-            # Keep Intel builds launchable on older macOS releases even when built on Apple Silicon runners.
-            export MACOSX_DEPLOYMENT_TARGET=10.13
+            # Build Intel output on Apple Silicon with the same minimum OS as Go.
+            export MACOSX_DEPLOYMENT_TARGET=12.0
             export CC="clang -arch x86_64"
             export CXX="clang++ -arch x86_64"
-            export CGO_CFLAGS="-arch x86_64 -mmacosx-version-min=10.13"
-            export CGO_CXXFLAGS="-arch x86_64 -mmacosx-version-min=10.13"
-            export CGO_LDFLAGS="-arch x86_64 -mmacosx-version-min=10.13"
+            export CGO_CFLAGS="-arch x86_64 -mmacosx-version-min=12.0"
+            export CGO_CXXFLAGS="-arch x86_64 -mmacosx-version-min=12.0"
+            export CGO_LDFLAGS="-arch x86_64 -mmacosx-version-min=12.0"
           elif [ "${GOOS}" = "darwin" ] && [ "${GOARCH}" = "arm64" ]; then
-            # Apple Silicon binaries require macOS 11+.
-            export MACOSX_DEPLOYMENT_TARGET=11.0
+            # Go 1.26 requires macOS 12 or later.
+            export MACOSX_DEPLOYMENT_TARGET=12.0
             export CC="clang -arch arm64"
             export CXX="clang++ -arch arm64"
-            export CGO_CFLAGS="-arch arm64 -mmacosx-version-min=11.0"
-            export CGO_CXXFLAGS="-arch arm64 -mmacosx-version-min=11.0"
-            export CGO_LDFLAGS="-arch arm64 -mmacosx-version-min=11.0"
+            export CGO_CFLAGS="-arch arm64 -mmacosx-version-min=12.0"
+            export CGO_CXXFLAGS="-arch arm64 -mmacosx-version-min=12.0"
+            export CGO_LDFLAGS="-arch arm64 -mmacosx-version-min=12.0"
           fi
           GOFLAGS="-trimpath -buildvcs=false" \
           go build -tags "desktop" \
@@ -278,8 +276,6 @@ jobs:
         run: |
           set -euo pipefail
           BIN="chicha-isotope-map_${GOOS}_${GOARCH}_desktop_${DESKTOP_VARIANT}"
-          chmod +x "dist/${BIN}"
-
           # Keep a direct binary and a download-friendly archive for Linux desktop releases.
           # zip stores Unix mode bits, so extraction tools that honor them keep the executable bit.
           (
@@ -349,7 +345,7 @@ jobs:
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
-          CGO_ENABLED: 1
+          CGO_ENABLED: 0
         run: |
           $ErrorActionPreference = "Stop"
           $version = "${{ github.run_number }}"
@@ -383,7 +379,7 @@ jobs:
 
   build_macos_universal:
     needs: [verify_release, build_portable, build_desktop]
-    if: needs.verify_release.outputs.publish == 'true'
+    if: ${{ !cancelled() && needs.verify_release.outputs.publish == 'true' }}
     runs-on: macos-15
     steps:
       - name: Checkout
@@ -413,16 +409,31 @@ jobs:
             AMD64_BIN="dist/chicha-isotope-map_darwin_amd64${suffix}"
             ARM64_BIN="dist/chicha-isotope-map_darwin_arm64${suffix}"
             UNIVERSAL_BIN="dist/chicha-isotope-map_darwin_universal${suffix}"
+            if [[ ! -f "${AMD64_BIN}" || ! -f "${ARM64_BIN}" ]]; then
+              echo "::warning::Skipping universal macOS ${suffix:-server} build because an architecture is unavailable"
+              continue
+            fi
             lipo -create "${AMD64_BIN}" "${ARM64_BIN}" -output "${UNIVERSAL_BIN}"
             lipo "${UNIVERSAL_BIN}" -verify_arch x86_64 arm64
             chmod +x "${UNIVERSAL_BIN}"
           done
+
+      - name: Upload macOS universal binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bin-darwin-universal
+          path: |
+            dist/chicha-isotope-map_darwin_universal
+            dist/chicha-isotope-map_darwin_universal_desktop
 
       - name: Package universal desktop app (macOS DMG)
         shell: bash
         run: |
           set -euo pipefail
           BIN="chicha-isotope-map_darwin_universal_desktop"
+          if [[ ! -f "dist/${BIN}" ]]; then
+            exit 0
+          fi
           APP_NAME="Chicha Isotope Map"
           APP_DIR="dist/${APP_NAME}.app"
           DMG_STAGING_DIR="dist/dmg-staging"
@@ -468,7 +479,7 @@ jobs:
             <key>CFBundleIconFile</key>
             <string>AppIcon.icns</string>
             <key>LSMinimumSystemVersion</key>
-            <string>10.13</string>
+            <string>12.0</string>
           </dict>
           </plist>
           PLIST
@@ -493,18 +504,16 @@ jobs:
             -format UDZO \
             "${DMG_PATH}"
 
-      - name: Upload macOS universal artifacts
+      - name: Upload macOS universal desktop disk image
+        if: hashFiles('dist/chicha-isotope-map_darwin_universal_desktop.dmg') != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bin-darwin-universal
-          path: |
-            dist/chicha-isotope-map_darwin_universal
-            dist/chicha-isotope-map_darwin_universal_desktop
-            dist/chicha-isotope-map_darwin_universal_desktop.dmg
+          name: bin-darwin-universal-dmg
+          path: dist/chicha-isotope-map_darwin_universal_desktop.dmg
 
   release:
-    needs: [verify_release, build_portable, build_duckdb, build_desktop, build_macos_universal]
-    if: needs.verify_release.outputs.publish == 'true'
+    needs: [verify_release, build_portable, build_desktop, build_macos_universal]
+    if: ${{ !cancelled() && needs.verify_release.outputs.publish == 'true' }}
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
@@ -512,10 +521,28 @@ jobs:
         with:
           ref: ${{ needs.verify_release.outputs.sha }}
 
-      - name: Download all artifacts
+      - name: Download successful build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: dist-raw/
+          pattern: bin-*
+          merge-multiple: true
+          path: dist/
+
+      - name: Prepare release installers and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          binaries=(dist/chicha-isotope-map_*)
+          if (( ${#binaries[@]} == 0 )); then
+            echo "Every platform build failed" >&2
+            exit 1
+          fi
+          cp scripts/install/install.sh scripts/install/install.ps1 dist/
+          (
+            cd dist
+            sha256sum -- chicha-isotope-map_* install.sh install.ps1 > SHA256SUMS
+          )
 
       - name: Validate semantic version
         id: version
@@ -544,7 +571,8 @@ jobs:
           name: "Chicha Isotope Map ${{ steps.version.outputs.version }}"
           generate_release_notes: true
           prerelease: false
-          files: dist-raw/**/*
+          files: dist/*
+          fail_on_unmatched_files: true
 
       - name: Publish GitHub Release (stable tag)
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
@@ -557,4 +585,22 @@ jobs:
           make_latest: true
           prerelease: false
           overwrite_files: true
-          files: dist-raw/**/*
+          files: dist/*
+          fail_on_unmatched_files: true
+
+      - name: Remove stale binaries from the stable release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release view stable-release --json assets --jq '.assets[].name' > stable-assets.txt
+          while IFS= read -r asset; do
+            case "$asset" in
+              chicha-isotope-map_*|windows-desktop-icon.ico)
+                if [[ ! -f "dist/${asset}" ]]; then
+                  gh release delete-asset stable-release "$asset" --yes
+                fi
+                ;;
+            esac
+          done < stable-assets.txt

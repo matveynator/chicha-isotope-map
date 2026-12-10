@@ -129,7 +129,7 @@ func (db *Database) ResolveShortLink(ctx context.Context, code string) (string, 
 	query := ""
 	var arg any
 	switch strings.ToLower(db.Driver) {
-	case "pgx", "duckdb":
+	case "pgx":
 		query = "SELECT target FROM short_links WHERE code = $1 LIMIT 1"
 		arg = trimmed
 	default:
@@ -155,7 +155,7 @@ func (db *Database) lookupShortLinkByTarget(ctx context.Context, target string) 
 	query := ""
 	arg := any(target)
 	switch strings.ToLower(db.Driver) {
-	case "pgx", "duckdb":
+	case "pgx":
 		query = "SELECT code FROM short_links WHERE target = $1 ORDER BY id LIMIT 1"
 	default:
 		query = "SELECT code FROM short_links WHERE target = ? ORDER BY id LIMIT 1"
@@ -185,7 +185,7 @@ func (db *Database) shortCodeExists(ctx context.Context, code string) (bool, err
 	query := ""
 	var arg any
 	switch strings.ToLower(db.Driver) {
-	case "pgx", "duckdb":
+	case "pgx":
 		query = "SELECT 1 FROM short_links WHERE code = $1 LIMIT 1"
 		arg = trimmed
 	default:
@@ -282,11 +282,6 @@ func (db *Database) insertShortLink(ctx context.Context, code, target string, no
 	return db.withSerializedConnectionFor(ctx, WorkloadUserUpload, func(ctx context.Context, conn *sql.DB) error {
 		switch strings.ToLower(db.Driver) {
 		case "pgx":
-			_, err := conn.ExecContext(ctx,
-				"INSERT INTO short_links (code,target,created_at) VALUES ($1,$2,$3)",
-				code, target, now.UTC())
-			return err
-		case "duckdb":
 			_, err := conn.ExecContext(ctx,
 				"INSERT INTO short_links (code,target,created_at) VALUES ($1,$2,$3)",
 				code, target, now.UTC())
