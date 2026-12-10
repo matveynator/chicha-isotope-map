@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/matveynator/chicha-isotope-map/pkg/database"
+	"github.com/matveynator/chicha-isotope-map/pkg/environment"
 	"github.com/matveynator/chicha-isotope-map/pkg/trackjson"
 )
 
@@ -37,22 +38,25 @@ type File struct {
 // We keep the struct local so future changes in the archive schema remain isolated
 // here without forcing the rest of the codebase to update immediately.
 type markerPayload struct {
-	ID                 int64    `json:"id"`
-	TimeUnix           int64    `json:"timeUnix"`
-	TimeUTC            string   `json:"timeUTC"`
-	Lat                float64  `json:"lat"`
-	Lon                float64  `json:"lon"`
-	AltitudeM          *float64 `json:"altitudeM"`
-	DoseMicroSvH       float64  `json:"doseRateMicroSvH"`
-	DoseMicroRoentgenH float64  `json:"doseRateMicroRh"`
-	CountRateCPS       float64  `json:"countRateCPS"`
-	SpeedMS            float64  `json:"speedMS"`
-	SpeedKMH           float64  `json:"speedKMH"`
-	TemperatureC       *float64 `json:"temperatureC"`
-	HumidityPercent    *float64 `json:"humidityPercent"`
-	DetectorName       string   `json:"detectorName"`
-	DetectorType       string   `json:"detectorType"`
-	RadiationTypes     []string `json:"radiationTypes"`
+	environment.ArchivedDetails
+	Archived           *environment.ArchivedDetails `json:"archived"`
+	Original           *environment.Original        `json:"original"`
+	ID                 int64                        `json:"id"`
+	TimeUnix           int64                        `json:"timeUnix"`
+	TimeUTC            string                       `json:"timeUTC"`
+	Lat                float64                      `json:"lat"`
+	Lon                float64                      `json:"lon"`
+	AltitudeM          *float64                     `json:"altitudeM"`
+	DoseMicroSvH       float64                      `json:"doseRateMicroSvH"`
+	DoseMicroRoentgenH float64                      `json:"doseRateMicroRh"`
+	CountRateCPS       *float64                     `json:"countRateCPS"`
+	SpeedMS            float64                      `json:"speedMS"`
+	SpeedKMH           float64                      `json:"speedKMH"`
+	TemperatureC       *float64                     `json:"temperatureC"`
+	HumidityPercent    *float64                     `json:"humidityPercent"`
+	DetectorName       string                       `json:"detectorName"`
+	DetectorType       string                       `json:"detectorType"`
+	RadiationTypes     []string                     `json:"radiationTypes"`
 }
 
 // ErrInvalidExportFormat marks inputs that are not JSON exports produced by
@@ -162,12 +166,29 @@ func convertMarker(raw markerPayload) database.Marker {
 
 	radiation := strings.Join(normaliseRadiation(raw.RadiationTypes), ",")
 
+	original := raw.Original
+	if original != nil {
+		imported := *original
+		imported.PublicDeviceID = false
+		original = &imported
+	}
+	if original == nil {
+		original = &environment.Original{Format: "chicha-export", Altitude: raw.AltitudeM, Temperature: raw.TemperatureC, Humidity: raw.HumidityPercent, CountRate: raw.CountRateCPS}
+	}
+	var imported *environment.Details
+	if raw.Environment != nil || raw.Airborne != nil || raw.Snow != nil {
+		imported = &environment.Details{Archived: &raw.ArchivedDetails}
+	} else if raw.Archived != nil {
+		imported = &environment.Details{Archived: raw.Archived}
+	}
 	return database.Marker{
+		Environmental:    imported,
+		Original:         original,
 		DoseRate:         dose,
 		Date:             normaliseUnix(raw.TimeUnix, raw.TimeUTC),
 		Lon:              raw.Lon,
 		Lat:              raw.Lat,
-		CountRate:        raw.CountRateCPS,
+		CountRate:        environment.Value(raw.CountRateCPS),
 		Speed:            speed,
 		Altitude:         altitude,
 		Temperature:      temperature,

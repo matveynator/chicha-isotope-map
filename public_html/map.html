@@ -5630,8 +5630,9 @@ function renderLiveExtras(extra) {
 
 function buildDeviceMeta(marker) {
   const rows = [];
-  if (marker.deviceName) {
-    rows.push('<div><strong>' + translate('live_marker_device_label') + ':</strong> ' + escapeHtml(marker.deviceName) + '</div>');
+  const deviceName = markerDetectorName(marker);
+  if (deviceName) {
+    rows.push('<div><strong>' + translate('live_marker_device_label') + ':</strong> ' + renderDetectorName(deviceName, marker.trackID, true) + '</div>');
   }
   if (marker.deviceID) {
     rows.push('<div><strong>' + translate('live_marker_device_id') + ':</strong> ' + escapeHtml(marker.deviceID) + '</div>');
@@ -5689,7 +5690,51 @@ function buildRealtimeIcon(marker, zoomLevel, nowSec) {
  * should be displayed according to current speed-filter state.
  * In single-track view there is no filtering — show everything.
  */
+let airborneOnly = new URLSearchParams(location.search).get('airborne') === '1';
+
+function openAirborneMarkerStream(query) {
+  const events = new EventTarget();
+  const endpoint = new URL('/ws/environment', window.location.href);
+  endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';
+  endpoint.search = new URLSearchParams(query);
+  const connection = new WebSocket(endpoint);
+  let settled = false;
+  events.addEventListener('message', function(event) { if (events.onmessage) events.onmessage(event); });
+  events.addEventListener('error', function(event) { if (events.onerror) events.onerror(event); });
+  events.close = function() {
+    settled = true;
+    connection.close();
+  };
+  connection.addEventListener('message', function(message) {
+    let packet;
+    try {
+      packet = JSON.parse(message.data);
+    } catch (error) {
+      console.warn('Invalid airborne stream message', error);
+      events.dispatchEvent(new Event('error'));
+      return;
+    }
+    if (packet.event === 'marker') {
+      events.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(packet.marker) }));
+    } else if (packet.event === 'done') {
+      settled = true;
+      events.dispatchEvent(new MessageEvent('done', { data: 'end' }));
+      connection.close();
+    } else if (packet.event === 'error') {
+      console.warn(packet.error);
+      events.dispatchEvent(new Event('error'));
+    }
+  });
+  connection.addEventListener('close', function() {
+    if (!settled) {
+      events.dispatchEvent(new Event('error'));
+    }
+  });
+  return events;
+}
+
 function shouldDisplayBySpeed(speed) {
+  if (airborneOnly) return speed >= 0;
   /* Key line */
   if (isTrackView) return true;        // filter disabled in track view
 
@@ -6226,6 +6271,7 @@ function buildMapStateParams() {
   params.set('maxLon', maxLon);
   params.set('zoom', zoom);
   params.set('layer', layer);
+  if (airborneOnly) params.set('airborne', '1');
 
   const theme = getThemePreference();
   if (theme) {
@@ -6712,6 +6758,7 @@ function parseMarkerStreamQueryParams(params, layerName) {
   }
   return {
     layerName: layerName || '',
+    airborne: params.get('airborne') || '',
     zoom: zoom,
     minLat: minLat,
     minLon: minLon,
@@ -6747,6 +6794,7 @@ function markerStreamRequestCompatible(cachedQuery, requestedQuery) {
   }
   return (cachedQuery.layerName || '') === (requestedQuery.layerName || '') &&
     (cachedQuery.trackID || '') === (requestedQuery.trackID || '') &&
+    (cachedQuery.airborne || '') === (requestedQuery.airborne || '') &&
     (cachedQuery.speeds || '') === (requestedQuery.speeds || '') &&
     (cachedQuery.dateFrom || '') === (requestedQuery.dateFrom || '') &&
     (cachedQuery.dateTo || '') === (requestedQuery.dateTo || '') &&
@@ -9312,6 +9360,8 @@ document.addEventListener('DOMContentLoaded', function () {
           row('sfCar', 'car', state.car, transportCarTitle),
           row('sfPlane', 'airplane', state.plane, transportPlaneTitle)
         );
+        pieces.push('<label class="speed-filter-row"><input id="sfAirborne" type="checkbox"' +
+          (airborneOnly ? ' checked' : '') + '> ' + escapeHtml(translate('filter_airborne')) + '</label>');
         div.innerHTML = pieces.join('');
         refreshThemedNewIcons();
 
@@ -9335,6 +9385,12 @@ document.addEventListener('DOMContentLoaded', function () {
         // attach change-handlers
         checkboxes.forEach(cb => {
           cb.addEventListener('change', () => {
+            if (cb.id === 'sfAirborne') {
+              airborneOnly = cb.checked;
+              updateMarkers(true);
+              updateUrl();
+              return;
+            }
             const prevState = cloneMarkerFilterState(state);
             if (window.safecastRealtimeEnabled) {
               state.live = div.querySelector('#sfLive').checked;
@@ -9707,6 +9763,36 @@ function createDateRangeSlider(){
       params.set('speeds', speedTags.join(','));
     }
 
+    if (airborneOnly) {
+      params.set('playback', '1');
+      params.delete('speeds');
+      return new Promise(function(resolve, reject) {
+        const stream = openAirborneMarkerStream(params);
+        const tracks = new Map();
+        const abort = function() {
+          stream.close();
+          reject(new DOMException('Playback cancelled', 'AbortError'));
+        };
+        signal.addEventListener('abort', abort, { once: true });
+        stream.onmessage = function(message) {
+          const marker = JSON.parse(message.data);
+          if (!tracks.has(marker.trackID)) tracks.set(marker.trackID, { trackID: marker.trackID, points: [] });
+          tracks.get(marker.trackID).points.push(marker);
+        };
+        stream.addEventListener('done', function() {
+          signal.removeEventListener('abort', abort);
+          tracks.forEach(onTrackReady);
+          onDone();
+          resolve();
+        });
+        stream.onerror = function() {
+          signal.removeEventListener('abort', abort);
+          stream.close();
+          reject(new Error('airborne_playback_failed'));
+        };
+        if (signal.aborted) abort();
+      });
+    }
     const resp = await fetch('/stream_playback?' + params.toString(), { signal: signal });
     if (!resp.ok) {
       throw new Error('playback_fetch_failed');
@@ -10263,6 +10349,92 @@ function createDateRangeSlider(){
 // Function definitions
 
 // ---------- Marker popups and tooltips ----------
+function atomDetectorStoreURL(detectorName, trackID) {
+  const detector = detectorName.toLowerCase().replace(/[\s_-]+/g, '');
+  const fromAtomFast = String(trackID || '').startsWith('atomfast-');
+  const russianMap = /^ru(?:[-_]|$)/i.test(currentLang);
+  const atomFastFallback = russianMap
+    ? '/dosimeters/atom-fast-8850-for-android/'
+    : '/products/atom-fast?variant=50395906015387';
+  let productPath;
+  if (detector.startsWith('atomfast') || (fromAtomFast && /^(?:77100|8816|8850|4735)(?:new2?|old)?$/.test(detector))) {
+    const fastModel = detector.match(/^(?:atomfast[^0-9]*)?(77100|8816|4735)(?:\D|$)/);
+    const fast40 = /^atomfast[^0-9]*(?:40[×xх*]40|4040)(?:\D|$)/.test(detector);
+    if (!russianMap) {
+      productPath = fastModel || fast40 ? '/products/atom-fast' : atomFastFallback;
+    } else if (fast40) {
+      productPath = '/dosimeters/atom-fast-40-40-pro-дозиметр-радиации-на-сцинтилляторе-для-смартфона-copy-0/';
+    } else if (fastModel && fastModel[1] !== '4735') {
+      productPath = '/dosimeters/atom-fast-' + fastModel[1] + '-for-android/';
+    } else {
+      productPath = atomFastFallback;
+    }
+  } else if (detector.startsWith('atomswift')) {
+    const swiftPath = /^atomswift[^0-9]*4730(?:\D|$)/.test(detector)
+      ? '/dosimeters/atom-swift-4730-for-android/'
+      : '/dosimeters/atom-swift-5530-for-android/';
+    productPath = russianMap ? swiftPath : '/products/atom-swift';
+  } else if (detector.startsWith('atomtag')) {
+    productPath = russianMap ? '/dosimeters/atom-tag-for-android/' : '/products/atom-tag';
+  } else if (detector.startsWith('atomsimple')) {
+    productPath = russianMap ? '/dosimeters/atom-simple-smb20-for-android/' : '/';
+  } else if (detector.startsWith('atommini2')) {
+    productPath = russianMap ? '/dosimeters/atom-mini2-smb10-1/' : '/';
+  } else if (detector.startsWith('atomgamma')) {
+    productPath = russianMap ? '/dosimeters/atom-gamma-look-speedy/' : '/';
+  } else if (detector.startsWith('atomspectra')) {
+    productPath = russianMap ? '/gamma-ray-spectrometers-atom-spectra/' : '/collections/all';
+  } else if (detector.startsWith('atomstart')) {
+    productPath = russianMap ? atomFastFallback : '/';
+  } else if (fromAtomFast && (!detector || /^(?:unknown(?:device)?|atom)$/.test(detector))) {
+    productPath = atomFastFallback;
+  } else {
+    return null;
+  }
+  return new URL(productPath, russianMap ? 'https://kbradar.org' : 'https://atomspectra.com');
+}
+
+function detectorStoreURL(detectorName, trackID) {
+  const detector = detectorName.trim();
+  const radiacode = detector.match(/^(?:radia[\s_-]*code|rc(?=[\s_-]*(?:\d{3}g?|zero)(?:$|[^a-z0-9])))[\s_-]*(?:(102|103g?|110|zero)(?:$|[^a-z0-9]))?/i);
+  let storeURL;
+  if (radiacode) {
+    const model = radiacode[1] ? radiacode[1].toLowerCase() : '110';
+    storeURL = new URL('/products/radiacode-' + model, 'https://radiacode.com');
+  } else if (isCzechRadLabel(detector)) {
+    storeURL = new URL('https://github.com/juhele/CzechRad');
+  } else if (/^(?:b[\s_-]*geigie|safecast\b)/i.test(detector)) {
+    storeURL = new URL('https://bgeigiezen.safecast.jp/store-2/');
+  } else if (/^(?:radex|радэкс|obsidian)/i.test(detector)) {
+    storeURL = new URL('https://quarta-rad.ru/catalog');
+  } else {
+    storeURL = atomDetectorStoreURL(detector, trackID);
+  }
+  if (!storeURL) {
+    return '';
+  }
+  storeURL.searchParams.set('utm_source', 'chicha-isotope-map');
+  return storeURL.href;
+}
+
+function isCzechRadLabel(detectorName) {
+  return /\b(?:czech[\s_-]*rad|s[uú]ro)\b/i.test(detectorName || '');
+}
+
+function markerDetectorName(marker) {
+  // Safecast is also an import source and can accompany a more specific CzechRad label.
+  return isCzechRadLabel(marker.detector) ? marker.detector : marker.deviceName || marker.detector || '';
+}
+
+function renderDetectorName(detectorName, trackID, clickable) {
+  const storeURL = detectorStoreURL(detectorName, trackID);
+  const label = escapeHtml(detectorName || (storeURL ? 'AtomFast' : ''));
+  if (clickable && storeURL) {
+    return `<a href="${escapeHtml(storeURL)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+  }
+  return label;
+}
+
 // Build HTML once so popups and tooltips share identical content.
   function buildLiveMarkerPopup(marker) {
     const doseRate = marker.doseRate || 0;
@@ -10372,10 +10544,11 @@ function createDateRangeSlider(){
     const statusLabel = translate(doseCategory(doseRate));
     const trackID = marker.trackID ? String(marker.trackID) : '';
     const fixedClass = fixed ? ' is-fixed' : '';
-    const detectorType = marker.detector || marker.deviceName || marker.tube || '';
-    const detectorBlock = detectorType
+    const detectorName = markerDetectorName(marker) || marker.tube || '';
+    const detectorLabel = renderDetectorName(detectorName, trackID, fixed);
+    const detectorBlock = detectorLabel
       ? `<span class="track-marker-row-icon" aria-hidden="true">${buildTrackBubbleIcon('filters_settings')}</span>
-          <div class="track-marker-row-text">${translate('live_marker_detector')}: ${escapeHtml(detectorType)}</div>`
+          <div class="track-marker-row-text">${translate('live_marker_detector')}: ${detectorLabel}</div>`
       : '';
     const markerMonthYear = formatMarkerMonthYear(marker.date);
     const markerDateBlock = markerMonthYear
@@ -10468,6 +10641,7 @@ function buildMarkerViewKey() {
   const zoom = map.getZoom();
   // Round to fixed precision so minor float drift doesn't thrash reloads.
   return [
+    airborneOnly,
     zoom,
     bounds.getSouthWest().lat.toFixed(5),
     bounds.getSouthWest().lng.toFixed(5),
@@ -10591,6 +10765,7 @@ function buildIncrementalBoundsRegions(previousBounds, nextBounds) {
 }
 
 function markerLayerEnabled(name, state) {
+  if (airborneOnly) return name === 'plane';
   if (!state) {
     return false;
   }
@@ -10898,7 +11073,7 @@ function startMarkerLayerStream(layerName, params, viewKey, handlers) {
     return;
   }
 
-  const es = new EventSource('/stream_markers?' + params.toString());
+  const es = airborneOnly ? openAirborneMarkerStream(params) : new EventSource('/stream_markers?' + params.toString());
   if (!state.source || typeof state.source.add !== 'function') {
     state.source = new Set();
   }
@@ -11336,7 +11511,9 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
       maxLat: requestBounds.maxLat,
       maxLon: requestBounds.maxLon,
     });
-    if (speedTag) {
+    if (airborneOnly) {
+      params.set('airborne', '1');
+    } else if (speedTag) {
       params.set('speeds', speedTag);
     }
     if (includeRealtime) {
@@ -11528,6 +11705,7 @@ function updateMarkers(forceReload){
     maxLat: prefetchBounds.maxLat,
     maxLon: prefetchBounds.maxLon
   };
+  if (airborneOnly) params.airborne = '1';
   if (currentTrackID) {
     params.trackID = currentTrackID; // focus on a single track when set
     params.realtime = 0;
@@ -11640,7 +11818,7 @@ function updateMarkers(forceReload){
     }
   }
 
-  const es = new EventSource('/stream_markers?' + new URLSearchParams(params));
+  const es = airborneOnly ? openAirborneMarkerStream(params) : new EventSource('/stream_markers?' + new URLSearchParams(params));
   markerStreamSource = es;
   let streamSummary = null;
 

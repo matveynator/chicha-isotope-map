@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "באוויר",
   "api_example_archive_desc": "מורידה חבילת tgz עם כל קבצי .json שפורסמו כאשר ארכיון ה-JSON מופעל.",
   "api_example_archive_link": "הורידו ארכיון שבועי",
   "api_example_archive_note": "אם הארכיון כבוי השרת מחזיר HTTP 404 Not Found.",
@@ -133,7 +134,7 @@
   "title": "מפת קרינה עולמית אונליין: [[domain]]",
   "track_id": "מזהה מסלול",
   "upload_button": "העלה",
-  "upload_button_tooltip": "הוסיפו את מסלול המדידות שלכם למפה. נתמכים ‎.kml, .kmz, .gpx, .csv, .rctrk, .json, .log‎, וגם דוזימטרים RadiaCode, AtomFast ו-SafeCast.\nאם יש לכם דוזימטר אחר או פורמט לוג משלכם, כתבו לנו ב-GitHub של פרויקט Chicha Isotope Map — נוסיף תמיכה כדי שאפשר יהיה להעלות את המדידות שלכם למפה.",
+  "upload_button_tooltip": "הוסיפו את מסלול המדידות שלכם למפה. נתמכים ‎.kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log‎, וגם דוזימטרים RadiaCode, AtomFast ו-SafeCast.\nאם יש לכם דוזימטר אחר או פורמט לוג משלכם, כתבו לנו ב-GitHub של פרויקט Chicha Isotope Map — נוסיף תמיכה כדי שאפשר יהיה להעלות את המדידות שלכם למפה.",
   "upload_error": "שגיאה",
   "waiting_for_server": "ממתין לשרת...",
   "your_location": "המיקום שלך",

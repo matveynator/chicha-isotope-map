@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "Агаарт",
   "api_example_archive_desc": "Сервер JSON архивыг идэвхжүүлсэн үед нийтлэгдсэн бүх .json файлыг агуулсан tgz багцыг татна.",
   "api_example_archive_link": "Долоо хоногийн архив татах",
   "api_example_archive_note": "Архив идэвхгүй бол сервер HTTP 404 Not Found буцаана.",
@@ -137,7 +138,7 @@
   "title": "Цацрагийн онлайн газрын зураг: [[domain]]",
   "track_id": "Замын ID",
   "upload_button": "Байршуулах",
-  "upload_button_tooltip": "Хэмжилтийн замаа газрын зурагт нэмнэ үү. Бид .kml, .kmz, .gpx, .csv, .rctrk, .json, .log болон RadiaCode, AtomFast, SafeCast дозиметрийг дэмждэг.\nХэрэв танд өөр дозиметр эсвэл өөрийн лог формат байвал Chicha Isotope Map төслийн GitHub-д бичээрэй — хэмжилтээ газрын зурагт оруулах боломжийг нэмнэ.",
+  "upload_button_tooltip": "Хэмжилтийн замаа газрын зурагт нэмнэ үү. Бид .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log болон RadiaCode, AtomFast, SafeCast дозиметрийг дэмждэг.\nХэрэв танд өөр дозиметр эсвэл өөрийн лог формат байвал Chicha Isotope Map төслийн GitHub-д бичээрэй — хэмжилтээ газрын зурагт оруулах боломжийг нэмнэ.",
   "upload_error": "Алдаа",
   "waiting_for_server": "Серверийг хүлээж байна...",
   "your_location": "Таны байршил",

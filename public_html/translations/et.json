@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "Õhus",
   "api_example_archive_desc": "Laadib alla tgz-paketi kõigi avaldatud .json-failidega, kui serveris on JSON-arhiiv lubatud.",
   "api_example_archive_link": "Laadi nädalaarhiiv alla",
   "api_example_archive_note": "Kui arhiivid on keelatud, tagastab server HTTP 404 Not Found.",
@@ -137,7 +138,7 @@
   "title": "Kiirguskaart veebis: [[domain]]",
   "track_id": "Raja ID",
   "upload_button": "Laadi üles",
-  "upload_button_tooltip": "Lisa oma mõõterada kaardile. Toetame .kml, .kmz, .gpx, .csv, .rctrk, .json, .log ning RadiaCode, AtomFast ja SafeCast dosimeetreid.\nKui sul on muu dosimeeter või oma logivorming, kirjuta meile Chicha Isotope Map projekti GitHubis — lisame toe, et sinu mõõtmisi saaks kaardile laadida.",
+  "upload_button_tooltip": "Lisa oma mõõterada kaardile. Toetame .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log ning RadiaCode, AtomFast ja SafeCast dosimeetreid.\nKui sul on muu dosimeeter või oma logivorming, kirjuta meile Chicha Isotope Map projekti GitHubis — lisame toe, et sinu mõõtmisi saaks kaardile laadida.",
   "upload_error": "Viga",
   "waiting_for_server": "Serveri ootamine...",
   "your_location": "Sinu asukoht",

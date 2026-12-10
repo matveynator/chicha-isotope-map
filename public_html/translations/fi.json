@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "Ilmassa",
   "api_example_archive_desc": "Lataa tgz-paketin, jossa on kaikki julkaistut .json-tiedostot, kun JSON-arkisto on käytössä.",
   "api_example_archive_link": "Lataa viikkoarkisto",
   "api_example_archive_note": "Jos arkisto on pois päältä, palvelin palauttaa HTTP 404 Not Found.",
@@ -133,7 +134,7 @@
   "title": "Online-säteilykartta: [[domain]]",
   "track_id": "Reitin tunnus",
   "upload_button": "Lähetä",
-  "upload_button_tooltip": "Lisää mittausjälkesi kartalle. Tuemme tiedostoja .kml, .kmz, .gpx, .csv, .rctrk, .json ja .log sekä RadiaCode-, AtomFast- ja SafeCast-dosimetrejä.\nJos sinulla on toinen dosimetri tai oma lokimuoto, kirjoita meille Chicha Isotope Map -projektin GitHubissa — lisäämme tuen, jotta mittauksesi voidaan ladata kartalle.",
+  "upload_button_tooltip": "Lisää mittausjälkesi kartalle. Tuemme tiedostoja .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json ja .log sekä RadiaCode-, AtomFast- ja SafeCast-dosimetrejä.\nJos sinulla on toinen dosimetri tai oma lokimuoto, kirjoita meille Chicha Isotope Map -projektin GitHubissa — lisäämme tuen, jotta mittauksesi voidaan ladata kartalle.",
   "upload_error": "Virhe",
   "waiting_for_server": "Odotetaan palvelinta...",
   "your_location": "Sijaintisi",

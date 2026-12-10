@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "Eny amin’ny habakabaka",
   "api_example_archive_desc": "Misintona fonosana tgz misy ny rakitra .json rehetra navoaka rehefa alefan'ny lohamilina ny tahiry JSON.",
   "api_example_archive_link": "Misintona tahiry isan-kerinandro",
   "api_example_archive_note": "Raha tsy alefa ny tahiry dia mamerina HTTP 404 Not Found ny lohamilina.",
@@ -137,7 +138,7 @@
   "title": "Sarintanin'ny taratra an-tserasera: [[domain]]",
   "track_id": "ID lalana",
   "upload_button": "Ampakarina",
-  "upload_button_tooltip": "Ampio amin'ny sarintany ny lalan'ny fandrefesanao. Manohana .kml, .kmz, .gpx, .csv, .rctrk, .json, .log ary dosimeter RadiaCode, AtomFast sy SafeCast izahay.\nRaha manana dosimeter hafa na endrika log anao manokana ianao, manorata aminay ao amin'ny GitHub an'ny Chicha Isotope Map — hampiditra fanohanana izahay mba hahafahana mampakatra ny fandrefesanao.",
+  "upload_button_tooltip": "Ampio amin'ny sarintany ny lalan'ny fandrefesanao. Manohana .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log ary dosimeter RadiaCode, AtomFast sy SafeCast izahay.\nRaha manana dosimeter hafa na endrika log anao manokana ianao, manorata aminay ao amin'ny GitHub an'ny Chicha Isotope Map — hampiditra fanohanana izahay mba hahafahana mampakatra ny fandrefesanao.",
   "upload_error": "Hadisoana",
   "waiting_for_server": "Miandry lohamilina...",
   "your_location": "Toerana misy anao",

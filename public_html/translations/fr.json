@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "En vol",
   "api_example_archive_desc": "Télécharge une archive tgz avec tous les fichiers .json publiés lorsque l’archive JSON est activée.",
   "api_example_archive_link": "Télécharger l’archive hebdomadaire",
   "api_example_archive_note": "Si l’archive est désactivée, le serveur renvoie HTTP 404 Not Found.",
@@ -133,7 +134,7 @@
   "title": "Carte de la radioactivité en ligne : [[domain]]",
   "track_id": "ID de piste",
   "upload_button": "Téléverser",
-  "upload_button_tooltip": "Ajoutez votre trace de mesures à la carte. Les formats .kml, .kmz, .gpx, .csv, .rctrk, .json, .log sont pris en charge, ainsi que les dosimètres RadiaCode, AtomFast et SafeCast.\nSi vous avez un autre dosimètre ou votre propre format de journal, écrivez-nous sur le GitHub du projet Chicha Isotope Map — nous ajouterons la prise en charge afin que vos mesures puissent être chargées sur la carte.",
+  "upload_button_tooltip": "Ajoutez votre trace de mesures à la carte. Les formats .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log sont pris en charge, ainsi que les dosimètres RadiaCode, AtomFast et SafeCast.\nSi vous avez un autre dosimètre ou votre propre format de journal, écrivez-nous sur le GitHub du projet Chicha Isotope Map — nous ajouterons la prise en charge afin que vos mesures puissent être chargées sur la carte.",
   "upload_error": "Erreur",
   "waiting_for_server": "En attente du serveur...",
   "your_location": "Votre position",

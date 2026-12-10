@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "فضا میں",
   "api_example_archive_desc": "جب سرور JSON آرکائیو فعال کرے تو تمام شائع شدہ .json فائلوں پر مشتمل tgz پیکیج ڈاؤن لوڈ کرتا ہے.",
   "api_example_archive_link": "ہفتہ وار آرکائیو ڈاؤن لوڈ کریں",
   "api_example_archive_note": "اگر آرکائیو غیر فعال ہو تو سرور HTTP 404 Not Found واپس کرتا ہے.",
@@ -137,7 +138,7 @@
   "title": "آن لائن تابکاری نقشہ: [[domain]]",
   "track_id": "ٹریک ID",
   "upload_button": "اپ لوڈ",
-  "upload_button_tooltip": "اپنی پیمائش کا ٹریک نقشے میں شامل کریں۔ ہم .kml, .kmz, .gpx, .csv, .rctrk, .json, .log کے ساتھ RadiaCode, AtomFast اور SafeCast ڈوزیمیٹرز کی حمایت کرتے ہیں۔\nاگر آپ کے پاس کوئی دوسرا ڈوزیمیٹر یا اپنا log format ہے تو Chicha Isotope Map کے GitHub پر لکھیں — ہم اپ لوڈ کی حمایت شامل کریں گے.",
+  "upload_button_tooltip": "اپنی پیمائش کا ٹریک نقشے میں شامل کریں۔ ہم .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log کے ساتھ RadiaCode, AtomFast اور SafeCast ڈوزیمیٹرز کی حمایت کرتے ہیں۔\nاگر آپ کے پاس کوئی دوسرا ڈوزیمیٹر یا اپنا log format ہے تو Chicha Isotope Map کے GitHub پر لکھیں — ہم اپ لوڈ کی حمایت شامل کریں گے.",
   "upload_error": "خرابی",
   "waiting_for_server": "سرور کا انتظار...",
   "your_location": "آپ کا مقام",

@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "في الجو",
   "api_example_archive_desc": "تنزّل حزمة tgz تضم كل ملفات .json المنشورة عندما يكون أرشيف JSON مفعلاً.",
   "api_example_archive_link": "تنزيل الأرشيف الأسبوعي",
   "api_example_archive_note": "إذا كان الأرشيف معطلاً سيُرجع الخادم الخطأ HTTP 404 غير موجود.",
@@ -133,7 +134,7 @@
   "title": "خريطة الإشعاع العالمية عبر الإنترنت: [[domain]]",
   "track_id": "معرّف المسار",
   "upload_button": "رفع",
-  "upload_button_tooltip": "أضف مسار قياساتك إلى الخريطة. تُدعم .kml و.kmz و.gpx و.csv و.rctrk و.json و.log، وكذلك أجهزة قياس الجرعات RadiaCode وAtomFast وSafeCast.\nإذا كان لديك جهاز قياس جرعات آخر أو تنسيق سجل خاص بك، فاكتب لنا في GitHub الخاص بمشروع Chicha Isotope Map — سنضيف الدعم حتى يمكن تحميل قياساتك إلى الخريطة.",
+  "upload_button_tooltip": "أضف مسار قياساتك إلى الخريطة. تُدعم .kml و.kmz و.gpx و.atom و.csv و.rctrk و.json و.log، وكذلك أجهزة قياس الجرعات RadiaCode وAtomFast وSafeCast.\nإذا كان لديك جهاز قياس جرعات آخر أو تنسيق سجل خاص بك، فاكتب لنا في GitHub الخاص بمشروع Chicha Isotope Map — سنضيف الدعم حتى يمكن تحميل قياساتك إلى الخريطة.",
   "upload_error": "خطأ",
   "waiting_for_server": "بانتظار الخادم...",
   "your_location": "موقعك",

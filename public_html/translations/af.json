@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "In die lug",
   "api_example_archive_desc": "Laai 'n tgz-pakket af met elke gepubliseerde .json-lêer wanneer die bediener die JSON-argief aktiveer.",
   "api_example_archive_link": "Laai weeklikse argief af",
   "api_example_archive_note": "As argiewe gedeaktiveer is, gee die bediener HTTP 404 Not Found terug.",
@@ -137,7 +138,7 @@
   "title": "Stralingskaart aanlyn: [[domain]]",
   "track_id": "Spoor-ID",
   "upload_button": "Laai op",
-  "upload_button_tooltip": "Voeg jou meetspoor by die kaart. Ons ondersteun .kml, .kmz, .gpx, .csv, .rctrk, .json, .log, asook RadiaCode-, AtomFast- en SafeCast-dosimeters.\nAs jy 'n ander dosimeter of jou eie logformaat het, skryf vir ons op die Chicha Isotope Map-projek se GitHub — ons sal ondersteuning byvoeg sodat jou metings na die kaart opgelaai kan word.",
+  "upload_button_tooltip": "Voeg jou meetspoor by die kaart. Ons ondersteun .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log, asook RadiaCode-, AtomFast- en SafeCast-dosimeters.\nAs jy 'n ander dosimeter of jou eie logformaat het, skryf vir ons op die Chicha Isotope Map-projek se GitHub — ons sal ondersteuning byvoeg sodat jou metings na die kaart opgelaai kan word.",
   "upload_error": "Fout",
   "waiting_for_server": "Wag vir bediener...",
   "your_location": "Jou ligging",

@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "空中",
   "api_example_archive_desc": "在启用 JSON 归档时，下载包含所有已发布 .json 文件的 tgz 包。",
   "api_example_archive_link": "下载每周归档",
   "api_example_archive_note": "如果归档被禁用，服务器将返回 HTTP 404 Not Found。",
@@ -133,7 +134,7 @@
   "title": "世界辐射地图在线：[[domain]]",
   "track_id": "轨迹 ID",
   "upload_button": "上传",
-  "upload_button_tooltip": "将您的测量轨迹添加到地图。支持 .kml、.kmz、.gpx、.csv、.rctrk、.json、.log，以及 RadiaCode、AtomFast 和 SafeCast 剂量仪。\n如果您使用其他剂量仪或自己的日志格式，请在 Chicha Isotope Map 项目的 GitHub 上告诉我们——我们会添加支持，让您的测量数据可以上传到地图。",
+  "upload_button_tooltip": "将您的测量轨迹添加到地图。支持 .kml、.kmz、.gpx、.atom、.csv、.rctrk、.json、.log，以及 RadiaCode、AtomFast 和 SafeCast 剂量仪。\n如果您使用其他剂量仪或自己的日志格式，请在 Chicha Isotope Map 项目的 GitHub 上告诉我们——我们会添加支持，让您的测量数据可以上传到地图。",
   "upload_error": "错误",
   "waiting_for_server": "正在等待服务器...",
   "your_location": "您的位置",

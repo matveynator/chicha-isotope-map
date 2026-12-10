@@ -74,21 +74,21 @@ jobs:
       matrix:
         include:
           # Linux
-          - { goos: linux,  goarch: amd64, goversion: "1.26.6", runner: "ubuntu-22.04" }
-          - { goos: linux,  goarch: arm64, goversion: "1.26.6", runner: "ubuntu-22.04" }
-          - { goos: linux,  goarch: 386,   goversion: "1.26.6", runner: "ubuntu-22.04" }
+          - { goos: linux,  goarch: amd64, goversion: "1.26.12", runner: "ubuntu-22.04" }
+          - { goos: linux,  goarch: arm64, goversion: "1.26.12", runner: "ubuntu-22.04" }
+          - { goos: linux,  goarch: 386,   goversion: "1.26.12", runner: "ubuntu-22.04" }
           # macOS
-          - { goos: darwin, goarch: amd64, goversion: "1.26.6", runner: "macos-14" }
-          - { goos: darwin, goarch: arm64, goversion: "1.26.6", runner: "macos-14" }
+          - { goos: darwin, goarch: amd64, goversion: "1.26.12", runner: "macos-14" }
+          - { goos: darwin, goarch: arm64, goversion: "1.26.12", runner: "macos-14" }
           # *BSD
-          - { goos: freebsd, goarch: amd64, goversion: "1.26.6", runner: "ubuntu-22.04" }
-          - { goos: freebsd, goarch: arm64, goversion: "1.26.6", runner: "ubuntu-22.04" }
-          - { goos: openbsd, goarch: amd64, goversion: "1.26.6", runner: "ubuntu-22.04" }
-          - { goos: openbsd, goarch: arm64, goversion: "1.26.6", runner: "ubuntu-22.04" }
-          - { goos: netbsd,  goarch: amd64, goversion: "1.26.6", runner: "ubuntu-22.04" }
+          - { goos: freebsd, goarch: amd64, goversion: "1.26.12", runner: "ubuntu-22.04" }
+          - { goos: freebsd, goarch: arm64, goversion: "1.26.12", runner: "ubuntu-22.04" }
+          - { goos: openbsd, goarch: amd64, goversion: "1.26.12", runner: "ubuntu-22.04" }
+          - { goos: openbsd, goarch: arm64, goversion: "1.26.12", runner: "ubuntu-22.04" }
+          - { goos: netbsd,  goarch: amd64, goversion: "1.26.12", runner: "ubuntu-22.04" }
           # Windows
-          - { goos: windows, goarch: amd64, goversion: "1.26.6", runner: "windows-latest" }
-          - { goos: windows, goarch: arm64, goversion: "1.26.6", runner: "windows-latest" }
+          - { goos: windows, goarch: amd64, goversion: "1.26.12", runner: "windows-latest" }
+          - { goos: windows, goarch: arm64, goversion: "1.26.12", runner: "windows-latest" }
 
     steps:
       - name: Checkout
@@ -145,7 +145,7 @@ jobs:
                    -o "dist/$bin"
 
       - name: Upload portable artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bin-${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/
@@ -160,8 +160,8 @@ jobs:
       matrix:
         include:
           # macOS amd64/arm64: нативно
-          - { target: darwin_amd64_duckdb, goos: darwin, goarch: amd64, goversion: "1.26.6", runner: "macos-14", in_container: false }
-          - { target: darwin_arm64_duckdb, goos: darwin, goarch: arm64, goversion: "1.26.6", runner: "macos-14", in_container: false }
+          - { target: darwin_amd64_duckdb, goos: darwin, goarch: amd64, goversion: "1.26.12", runner: "macos-14", in_container: false }
+          - { target: darwin_arm64_duckdb, goos: darwin, goarch: arm64, goversion: "1.26.12", runner: "macos-14", in_container: false }
 
     steps:
       - name: Checkout
@@ -200,7 +200,7 @@ jobs:
                    -o "dist/${BIN}"
 
       - name: Upload duckdb artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bin-${{ matrix.target }}
           path: dist/
@@ -216,16 +216,16 @@ jobs:
         include:
           # go-webview-selector resolves webkit2gtk via pkg-config name "webkit2gtk-4.0",
           # so Linux desktop builds provide a webkit2gtk-4.0 pkg-config target.
-          - { goos: linux, goarch: amd64, goversion: "1.26.6", runner: "ubuntu-22.04", desktop_variant: "gtk40" }
-          - { goos: linux, goarch: amd64, goversion: "1.26.6", runner: "ubuntu-24.04", desktop_variant: "gtk41" }
-          - { goos: linux, goarch: arm64, goversion: "1.26.6", runner: "ubuntu-22.04-arm", desktop_variant: "gtk40" }
-          - { goos: linux, goarch: arm64, goversion: "1.26.6", runner: "ubuntu-24.04-arm", desktop_variant: "gtk41" }
+          - { goos: linux, goarch: amd64, goversion: "1.26.12", runner: "ubuntu-22.04", desktop_variant: "gtk40" }
+          - { goos: linux, goarch: amd64, goversion: "1.26.12", runner: "ubuntu-24.04", desktop_variant: "gtk41" }
+          - { goos: linux, goarch: arm64, goversion: "1.26.12", runner: "ubuntu-22.04-arm", desktop_variant: "gtk40" }
+          - { goos: linux, goarch: arm64, goversion: "1.26.12", runner: "ubuntu-24.04-arm", desktop_variant: "gtk41" }
           # Build both macOS desktop targets on macos-14 to avoid queue stalls on scarce macos-13 runners.
           # amd64 output is cross-compiled with explicit x86_64 toolchain flags and old deployment target.
-          - { goos: darwin, goarch: amd64, goversion: "1.26.6", runner: "macos-14", desktop_variant: "default" }
-          - { goos: darwin, goarch: arm64, goversion: "1.26.6", runner: "macos-14", desktop_variant: "default" }
-          - { goos: windows, goarch: amd64, goversion: "1.26.6", runner: "windows-latest", desktop_variant: "default" }
-          - { goos: windows, goarch: arm64, goversion: "1.26.6", runner: "windows-latest", desktop_variant: "default" }
+          - { goos: darwin, goarch: amd64, goversion: "1.26.12", runner: "macos-14", desktop_variant: "default" }
+          - { goos: darwin, goarch: arm64, goversion: "1.26.12", runner: "macos-14", desktop_variant: "default" }
+          - { goos: windows, goarch: amd64, goversion: "1.26.12", runner: "windows-latest", desktop_variant: "default" }
+          - { goos: windows, goarch: arm64, goversion: "1.26.12", runner: "windows-latest", desktop_variant: "default" }
 
     steps:
       - name: Checkout
@@ -421,7 +421,7 @@ jobs:
           Compress-Archive -Path "dist/$bin" -DestinationPath "dist/chicha-isotope-map_${{ matrix.goos }}_${{ matrix.goarch }}_desktop.zip" -Force
 
       - name: Upload desktop artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bin-desktop-${{ matrix.goos }}-${{ matrix.goarch }}-${{ matrix.desktop_variant }}
           path: |
@@ -429,7 +429,7 @@ jobs:
 
       - name: Upload desktop icon artifact (single copy for release assets)
         if: runner.os == 'Windows' && matrix.goarch == 'amd64'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bin-desktop-icon-windows
           path: dist/windows-desktop-icon.ico
@@ -445,14 +445,14 @@ jobs:
           ref: ${{ needs.verify_release.outputs.sha }}
 
       - name: Download macOS desktop artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: bin-desktop-darwin-*
           merge-multiple: true
           path: dist/
 
       - name: Download macOS server artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: bin-darwin-*
           merge-multiple: true
@@ -547,7 +547,7 @@ jobs:
             "${DMG_PATH}"
 
       - name: Upload macOS universal artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bin-darwin-universal
           path: |
@@ -566,7 +566,7 @@ jobs:
           ref: ${{ needs.verify_release.outputs.sha }}
 
       - name: Download all artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist-raw/
 

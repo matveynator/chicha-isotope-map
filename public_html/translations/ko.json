@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "비행 중",
   "api_example_archive_desc": "JSON 아카이브가 활성화된 경우 게시된 모든 .json 파일이 포함된 tgz 번들을 다운로드합니다.",
   "api_example_archive_link": "주간 아카이브 다운로드",
   "api_example_archive_note": "아카이브가 비활성화되어 있으면 서버가 HTTP 404 Not Found를 반환합니다.",
@@ -133,7 +134,7 @@
   "title": "세계 방さ능 지도 온라인: [[domain]]",
   "track_id": "트랙 ID",
   "upload_button": "업로드",
-  "upload_button_tooltip": "측정 트랙을 지도에 추가하세요. .kml, .kmz, .gpx, .csv, .rctrk, .json, .log와 RadiaCode, AtomFast, SafeCast 선량계를 지원합니다.\n다른 선량계나 자체 로그 형식이 있다면 Chicha Isotope Map 프로젝트 GitHub에 알려 주세요. 측정값을 지도에 업로드할 수 있도록 지원을 추가하겠습니다.",
+  "upload_button_tooltip": "측정 트랙을 지도에 추가하세요. .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log와 RadiaCode, AtomFast, SafeCast 선량계를 지원합니다.\n다른 선량계나 자체 로그 형식이 있다면 Chicha Isotope Map 프로젝트 GitHub에 알려 주세요. 측정값을 지도에 업로드할 수 있도록 지원을 추가하겠습니다.",
   "upload_error": "오류",
   "waiting_for_server": "서버 대기 중...",
   "your_location": "내 위치",

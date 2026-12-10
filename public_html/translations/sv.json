@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "I luften",
   "api_example_archive_desc": "Hämtar ett tgz-paket med alla publicerade .json-filer när JSON-arkivet är aktiverat.",
   "api_example_archive_link": "Ladda ner veckans arkiv",
   "api_example_archive_note": "Om arkivet är avstängt returnerar servern HTTP 404 Not Found.",
@@ -133,7 +134,7 @@
   "title": "Online strålningskarta: [[domain]]",
   "track_id": "Spår-ID",
   "upload_button": "Ladda upp",
-  "upload_button_tooltip": "Lägg till ditt mätspår på kartan. Vi stöder .kml, .kmz, .gpx, .csv, .rctrk, .json, .log samt dosimetrarna RadiaCode, AtomFast och SafeCast.\nOm du har en annan dosimeter eller ett eget loggformat, skriv till oss på GitHub för projektet Chicha Isotope Map — vi lägger till stöd så att dina mätningar kan laddas upp till kartan.",
+  "upload_button_tooltip": "Lägg till ditt mätspår på kartan. Vi stöder .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log samt dosimetrarna RadiaCode, AtomFast och SafeCast.\nOm du har en annan dosimeter eller ett eget loggformat, skriv till oss på GitHub för projektet Chicha Isotope Map — vi lägger till stöd så att dina mätningar kan laddas upp till kartan.",
   "upload_error": "Fel",
   "waiting_for_server": "Väntar på servern...",
   "your_location": "Din plats",

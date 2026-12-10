@@ -240,16 +240,14 @@ func (db *Database) GetTrackSummary(ctx context.Context, trackID, dbType string)
 	summary := TrackSummary{TrackID: trackID}
 	query := `SELECT MIN(id) AS first_id, MAX(id) AS last_id, COUNT(*) AS marker_count
 FROM markers
-WHERE trackID = %s;`
+WHERE trackID = %s GROUP BY zoom ORDER BY zoom LIMIT 1;`
 
 	placeholder := "?"
 	if strings.ToLower(dbType) == "pgx" {
 		placeholder = "$1"
 	}
 
-	// Keeping the SQL free of zoom filters ensures exports cover every
-	// marker tied to the track, even when ingestion recorded different zoom
-	// levels. We still rely on placeholders to stay portable across engines.
+	// The lowest stored layer is the raw track where raw data are available.
 	query = formatSQL(query, placeholder)
 
 	ctx, cancel := queueFriendlyContext(ctx, serializedWaitFloor)
@@ -378,9 +376,10 @@ func (db *Database) StreamMarkersByTrackRange(
 		trackPlaceholder := nextPlaceholder()
 		fromPlaceholder := nextPlaceholder()
 		toPlaceholder := nextPlaceholder()
+		zoomTrackPlaceholder := nextPlaceholder()
 
 		limitClause := ""
-		args := []any{trackID, fromID, toID}
+		args := []any{trackID, fromID, toID, trackID}
 		if limit > 0 {
 			limitClause = formatSQL(" LIMIT %s", nextPlaceholder())
 			args = append(args, limit)
@@ -391,10 +390,12 @@ func (db *Database) StreamMarkersByTrackRange(
        COALESCE(detector, '') AS detector,
        COALESCE(radiation, '') AS radiation,
        temperature,
-       humidity
+       humidity,
+       COALESCE(original_metadata, '')
 FROM markers
 WHERE trackID = %s AND id >= %s AND id <= %s
-ORDER BY id%s;`, trackPlaceholder, fromPlaceholder, toPlaceholder, limitClause)
+AND zoom = (SELECT MIN(zoom) FROM markers WHERE trackID = %s)
+ORDER BY id%s;`, trackPlaceholder, fromPlaceholder, toPlaceholder, zoomTrackPlaceholder, limitClause)
 
 		var batch []Marker
 		err := db.withSerializedConnectionFor(ctx, WorkloadWebRead, func(ctx context.Context, conn *sql.DB) error {
@@ -409,8 +410,9 @@ ORDER BY id%s;`, trackPlaceholder, fromPlaceholder, toPlaceholder, limitClause)
 				var altitude sql.NullFloat64
 				var temperature sql.NullFloat64
 				var humidity sql.NullFloat64
+				var rawOriginal string
 				if err := rows.Scan(&m.ID, &m.DoseRate, &m.Date, &m.Lon, &m.Lat, &m.CountRate, &m.Zoom, &m.Speed, &m.TrackID,
-					&altitude, &m.Detector, &m.Radiation, &temperature, &humidity); err != nil {
+					&altitude, &m.Detector, &m.Radiation, &temperature, &humidity, &rawOriginal); err != nil {
 					return fmt.Errorf("scan marker: %w", err)
 				}
 				if altitude.Valid {
@@ -425,6 +427,9 @@ ORDER BY id%s;`, trackPlaceholder, fromPlaceholder, toPlaceholder, limitClause)
 					m.Humidity = humidity.Float64
 					m.HumidityValid = true
 				}
+				if err := decodeOriginal(&m, rawOriginal, dbType); err != nil {
+					return err
+				}
 				batch = append(batch, m)
 			}
 
@@ -436,6 +441,13 @@ ORDER BY id%s;`, trackPlaceholder, fromPlaceholder, toPlaceholder, limitClause)
 		if err != nil {
 			errs <- err
 			return
+		}
+
+		for start := 0; start < len(batch); start += 100 {
+			if err := db.HydrateEnvironment(ctx, batch[start:min(len(batch), start+100)]); err != nil {
+				errs <- err
+				return
+			}
 		}
 
 		for _, m := range batch {
@@ -483,7 +495,8 @@ func (db *Database) StreamRawMarkersByTrackID(
        COALESCE(transport, '') AS transport,
        COALESCE(device_name, '') AS device_name,
        COALESCE(tube, '') AS tube,
-       COALESCE(country, '') AS country
+       COALESCE(country, '') AS country,
+       COALESCE(original_metadata, '')
 FROM markers
 WHERE trackID = %s AND zoom = %s
 ORDER BY date, id;`, trackPlaceholder, zoomPlaceholder)
@@ -501,9 +514,10 @@ ORDER BY date, id;`, trackPlaceholder, zoomPlaceholder)
 				var altitude sql.NullFloat64
 				var temperature sql.NullFloat64
 				var humidity sql.NullFloat64
+				var rawOriginal string
 				if err := rows.Scan(&m.ID, &m.DoseRate, &m.Date, &m.Lon, &m.Lat, &m.CountRate, &m.Zoom, &m.Speed, &m.TrackID,
 					&altitude, &m.Detector, &m.Radiation, &temperature, &humidity,
-					&m.DeviceID, &m.Transport, &m.DeviceName, &m.Tube, &m.Country); err != nil {
+					&m.DeviceID, &m.Transport, &m.DeviceName, &m.Tube, &m.Country, &rawOriginal); err != nil {
 					return fmt.Errorf("scan raw marker: %w", err)
 				}
 				if altitude.Valid {
@@ -517,6 +531,9 @@ ORDER BY date, id;`, trackPlaceholder, zoomPlaceholder)
 				if humidity.Valid {
 					m.Humidity = humidity.Float64
 					m.HumidityValid = true
+				}
+				if err := decodeOriginal(&m, rawOriginal, dbType); err != nil {
+					return err
 				}
 				batch = append(batch, m)
 			}

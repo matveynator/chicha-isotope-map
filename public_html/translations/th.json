@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "อยู่ในอากาศ",
   "api_example_archive_desc": "ดาวน์โหลดแพ็กเกจ tgz ที่มีไฟล์ .json ทั้งหมดเมื่อเปิดใช้งานคลัง JSON",
   "api_example_archive_link": "ดาวน์โหลดคลังรายสัปดาห์",
   "api_example_archive_note": "หากปิดคลัง เซิร์ฟเวอร์จะส่งกลับ HTTP 404 Not Found",
@@ -133,7 +134,7 @@
   "title": "แผนที่รังสีโลกออนไลน์: [[domain]]",
   "track_id": "รหัสเส้นทาง",
   "upload_button": "อัปโหลด",
-  "upload_button_tooltip": "เพิ่มแทร็กการวัดของคุณลงในแผนที่ รองรับ .kml, .kmz, .gpx, .csv, .rctrk, .json, .log รวมถึงเครื่องวัดปริมาณรังสี RadiaCode, AtomFast และ SafeCast\nหากคุณมีเครื่องวัดปริมาณรังสีรุ่นอื่นหรือรูปแบบล็อกของคุณเอง โปรดเขียนถึงเราบน GitHub ของโปรเจกต์ Chicha Isotope Map — เราจะเพิ่มการรองรับเพื่อให้สามารถอัปโหลดค่าการวัดของคุณลงบนแผนที่ได้",
+  "upload_button_tooltip": "เพิ่มแทร็กการวัดของคุณลงในแผนที่ รองรับ .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log รวมถึงเครื่องวัดปริมาณรังสี RadiaCode, AtomFast และ SafeCast\nหากคุณมีเครื่องวัดปริมาณรังสีรุ่นอื่นหรือรูปแบบล็อกของคุณเอง โปรดเขียนถึงเราบน GitHub ของโปรเจกต์ Chicha Isotope Map — เราจะเพิ่มการรองรับเพื่อให้สามารถอัปโหลดค่าการวัดของคุณลงบนแผนที่ได้",
   "upload_error": "ข้อผิดพลาด",
   "waiting_for_server": "กำลังรอเซิร์ฟเวอร์...",
   "your_location": "ตำแหน่งของคุณ",

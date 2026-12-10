@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "У повітрі",
   "api_example_archive_desc": "Завантажує tgz-пакет з усіма опублікованими файлами .json, коли JSON-архів увімкнено.",
   "api_example_archive_link": "Завантажити тижневий архів",
   "api_example_archive_note": "Якщо архів вимкнено, сервер поверне HTTP 404 Not Found.",
@@ -133,7 +134,7 @@
   "title": "Карта радіації світу онлайн: [[domain]]",
   "track_id": "ID треку",
   "upload_button": "Завантажити",
-  "upload_button_tooltip": "Додайте свій трек вимірювань на карту. Підтримуються .kml, .kmz, .gpx, .csv, .rctrk, .json, .log, а також дозиметри RadiaCode, AtomFast і SafeCast.\nЯкщо у вас інший дозиметр або власний формат лога, напишіть нам у GitHub проєкту Chicha Isotope Map — ми додамо підтримку, щоб ваші вимірювання можна було завантажити на карту.",
+  "upload_button_tooltip": "Додайте свій трек вимірювань на карту. Підтримуються .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log, а також дозиметри RadiaCode, AtomFast і SafeCast.\nЯкщо у вас інший дозиметр або власний формат лога, напишіть нам у GitHub проєкту Chicha Isotope Map — ми додамо підтримку, щоб ваші вимірювання можна було завантажити на карту.",
   "upload_error": "Помилка",
   "waiting_for_server": "Очікування сервера...",
   "your_location": "Ваше розташування",

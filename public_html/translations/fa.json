@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "در هوا",
   "api_example_archive_desc": "وقتی آرشیو JSON فعال باشد یک بسته tgz شامل تمام فایل‌های .json منتشرشده را دانلود می‌کند.",
   "api_example_archive_link": "دانلود آرشیو هفتگی",
   "api_example_archive_note": "اگر آرشیو غیرفعال باشد، سرور خطای HTTP 404 Not Found برمی‌گرداند.",
@@ -133,7 +134,7 @@
   "title": "نقشه جهانی تشعشع آنلاین: [[domain]]",
   "track_id": "شناسهٔ مسیر",
   "upload_button": "بارگذاری",
-  "upload_button_tooltip": "مسیر اندازه‌گیری خود را به نقشه اضافه کنید. از ‎.kml, .kmz, .gpx, .csv, .rctrk, .json, .log‎ و همچنین دزیمترهای RadiaCode، AtomFast و SafeCast پشتیبانی می‌شود.\nاگر دزیمتر دیگری دارید یا قالب لاگ مخصوص خودتان را استفاده می‌کنید، در GitHub پروژه Chicha Isotope Map برای ما بنویسید — پشتیبانی را اضافه می‌کنیم تا اندازه‌گیری‌های شما روی نقشه بارگذاری شود.",
+  "upload_button_tooltip": "مسیر اندازه‌گیری خود را به نقشه اضافه کنید. از ‎.kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log‎ و همچنین دزیمترهای RadiaCode، AtomFast و SafeCast پشتیبانی می‌شود.\nاگر دزیمتر دیگری دارید یا قالب لاگ مخصوص خودتان را استفاده می‌کنید، در GitHub پروژه Chicha Isotope Map برای ما بنویسید — پشتیبانی را اضافه می‌کنیم تا اندازه‌گیری‌های شما روی نقشه بارگذاری شود.",
   "upload_error": "خطا",
   "waiting_for_server": "در انتظار سرور...",
   "your_location": "موقعیت شما",

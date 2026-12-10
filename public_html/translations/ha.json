@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "A cikin iska",
   "api_example_archive_desc": "Yana sauke kunshin tgz mai ɗauke da duk fayilolin .json da aka wallafa idan an kunna ma'ajiyar JSON a sabar.",
   "api_example_archive_link": "Sauke ma'ajiyar mako-mako",
   "api_example_archive_note": "Idan an kashe ma'ajiyoyi, sabar za ta dawo da HTTP 404 Not Found.",
@@ -137,7 +138,7 @@
   "title": "Taswirar radiation online: [[domain]]",
   "track_id": "Track ID",
   "upload_button": "Upload",
-  "upload_button_tooltip": "Ƙara track na ma'aunanka zuwa taswira. Muna goyon bayan .kml, .kmz, .gpx, .csv, .rctrk, .json, .log da dosimeters na RadiaCode, AtomFast da SafeCast.\nIdan kana da wani dosimeter ko log format naka, rubuta mana a GitHub na Chicha Isotope Map — za mu ƙara support domin a iya ɗora ma'aunanka.",
+  "upload_button_tooltip": "Ƙara track na ma'aunanka zuwa taswira. Muna goyon bayan .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log da dosimeters na RadiaCode, AtomFast da SafeCast.\nIdan kana da wani dosimeter ko log format naka, rubuta mana a GitHub na Chicha Isotope Map — za mu ƙara support domin a iya ɗora ma'aunanka.",
   "upload_error": "Kuskure",
   "waiting_for_server": "Ana jiran sabar...",
   "your_location": "Wurinka",

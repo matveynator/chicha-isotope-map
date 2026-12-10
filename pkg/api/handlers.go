@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/matveynator/chicha-isotope-map/pkg/database"
+	"github.com/matveynator/chicha-isotope-map/pkg/environment"
 	"github.com/matveynator/chicha-isotope-map/pkg/jsonarchive"
 	"github.com/matveynator/chicha-isotope-map/pkg/trackjson"
 )
@@ -434,15 +435,9 @@ func (h *Handler) handleLatestNearby(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	markersCh, errCh := h.DB.StreamLatestMarkersNear(ctx, lat, lon, radiusMeters, limit, h.DBType)
-	markers := make([]trackjson.MarkerPayload, 0, limit)
-	var newest time.Time
-
+	rows := make([]database.Marker, 0, limit)
 	for marker := range markersCh {
-		payload, ts := trackjson.MakeMarkerPayload(marker)
-		markers = append(markers, payload)
-		if newest.IsZero() || ts.After(newest) {
-			newest = ts
-		}
+		rows = append(rows, marker)
 	}
 
 	if err := <-errCh; err != nil {
@@ -455,6 +450,22 @@ func (h *Handler) handleLatestNearby(w http.ResponseWriter, r *http.Request) {
 			h.Logf("latest nearby error: %v", err)
 		}
 		return
+	}
+
+	if query.Get("include") == "environment" {
+		if err := h.DB.HydrateEnvironment(ctx, rows); err != nil {
+			http.Error(w, "environment lookup failed", http.StatusInternalServerError)
+			return
+		}
+	}
+	markers := make([]trackjson.MarkerPayload, 0, len(rows))
+	var newest time.Time
+	for _, marker := range rows {
+		payload, timestamp := trackjson.MakeMarkerPayload(marker)
+		markers = append(markers, payload)
+		if newest.IsZero() || timestamp.After(newest) {
+			newest = timestamp
+		}
 	}
 
 	resp := struct {
@@ -686,7 +697,7 @@ func (h *Handler) handleTracksByMonth(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) serveTrackData(w http.ResponseWriter, r *http.Request, trackID string) {
 	ctx := r.Context()
 
-	data, err := h.cachedJSON(ctx, "track:data:"+trackID, func(ctx context.Context) ([]byte, error) {
+	data, err := h.cachedJSONWithTTL(ctx, "track:data:"+trackID, 30*time.Second, func(ctx context.Context) ([]byte, error) {
 		return h.buildTrackDataJSON(ctx, trackID)
 	})
 	if err != nil {
@@ -989,11 +1000,15 @@ func (h *Handler) buildTrackDataJSON(ctx context.Context, trackID string) ([]byt
 		}
 	}
 	markers := make([]trackjson.MarkerPayload, 0, capHint)
+	var flights []environment.Flight
 
 	markersCh, errCh := h.DB.StreamMarkersByTrackRange(ctx, trackID, summary.FirstID, summary.LastID, 0, h.DBType)
 	for marker := range markersCh {
 		payload, _ := trackjson.MakeMarkerPayload(marker)
 		markers = append(markers, payload)
+		if payload.Airborne != nil {
+			flights = append(flights, *payload.Airborne)
+		}
 	}
 
 	if err := <-errCh; err != nil {
@@ -1004,6 +1019,7 @@ func (h *Handler) buildTrackDataJSON(ctx context.Context, trackID string) ([]byt
 	}
 
 	resp := struct {
+		Flight      environment.TrackFlight   `json:"flight"`
 		TrackID     string                    `json:"trackID"`
 		TrackIndex  int64                     `json:"trackIndex"`
 		APIURL      string                    `json:"apiURL"`
@@ -1014,6 +1030,7 @@ func (h *Handler) buildTrackDataJSON(ctx context.Context, trackID string) ([]byt
 		Markers     []trackjson.MarkerPayload `json:"markers"`
 		Disclaimers map[string]string         `json:"disclaimers"`
 	}{
+		Flight:      environment.SummarizeFlight(flights),
 		TrackID:     trackID,
 		TrackIndex:  trackIndex,
 		APIURL:      trackjson.TrackAPIPath(trackID),

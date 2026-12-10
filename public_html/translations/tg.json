@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "Дар ҳаво",
   "api_example_archive_desc": "Агар сервер бойгонии JSON-ро фаъол карда бошад, бастаи tgz-ро бо ҳамаи файлҳои нашршудаи .json зеркашӣ мекунад.",
   "api_example_archive_link": "Зеркашии бойгонии ҳафтаина",
   "api_example_archive_note": "Агар бойгонӣ ғайрифаъол бошад, сервер HTTP 404 Not Found бармегардонад.",
@@ -137,7 +138,7 @@
   "title": "Харитаи радиатсия онлайн: [[domain]]",
   "track_id": "ID-и роҳ",
   "upload_button": "Боргузорӣ",
-  "upload_button_tooltip": "Роҳи ченкунии худро ба харита илова кунед. Мо .kml, .kmz, .gpx, .csv, .rctrk, .json, .log ва дозиметрҳои RadiaCode, AtomFast, SafeCast-ро дастгирӣ мекунем.\nАгар дозиметри дигар ё формати журнали худ дошта бошед, дар GitHub-и Chicha Isotope Map ба мо нависед — дастгириро илова мекунем.",
+  "upload_button_tooltip": "Роҳи ченкунии худро ба харита илова кунед. Мо .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log ва дозиметрҳои RadiaCode, AtomFast, SafeCast-ро дастгирӣ мекунем.\nАгар дозиметри дигар ё формати журнали худ дошта бошед, дар GitHub-и Chicha Isotope Map ба мо нависед — дастгириро илова мекунем.",
   "upload_error": "Хато",
   "waiting_for_server": "Интизори сервер...",
   "your_location": "Ҷойи шумо",

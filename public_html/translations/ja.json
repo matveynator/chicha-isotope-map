@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "飛行中",
   "api_example_archive_desc": "JSON アーカイブが有効な場合、公開済みの .json ファイルをすべて含む tgz バンドルをダウンロードします。",
   "api_example_archive_link": "週間アーカイブをダウンロード",
   "api_example_archive_note": "アーカイブが無効なときは、サーバーは HTTP 404 Not Found を返します。",
@@ -133,7 +134,7 @@
   "title": "世界放射線マップオンライン: [[domain]]",
   "track_id": "トラック ID",
   "upload_button": "アップロード",
-  "upload_button_tooltip": "測定トラックを地図に追加します。.kml、.kmz、.gpx、.csv、.rctrk、.json、.log に加えて、RadiaCode、AtomFast、SafeCast の線量計に対応しています。\n別の線量計や独自のログ形式をお使いの場合は、Chicha Isotope Map プロジェクトの GitHub でお知らせください。測定データを地図にアップロードできるよう対応を追加します。",
+  "upload_button_tooltip": "測定トラックを地図に追加します。.kml、.kmz、.gpx、.atom、.csv、.rctrk、.json、.log に加えて、RadiaCode、AtomFast、SafeCast の線量計に対応しています。\n別の線量計や独自のログ形式をお使いの場合は、Chicha Isotope Map プロジェクトの GitHub でお知らせください。測定データを地図にアップロードできるよう対応を追加します。",
   "upload_error": "エラー",
   "waiting_for_server": "サーバーを待機中...",
   "your_location": "あなたの位置",

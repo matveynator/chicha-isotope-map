@@ -56,11 +56,12 @@ type serializedResult struct {
 type WorkloadKind int
 
 const (
-	WorkloadGeneral    WorkloadKind = iota // catch-all when callers do not care
-	WorkloadWebRead                        // API/UI fetches for map tiles and history
-	WorkloadUserUpload                     // single track uploads from the web form
-	WorkloadArchive                        // large TGZ imports and bulk archive loaders
-	WorkloadRealtime                       // live Safecast device updates
+	WorkloadGeneral     WorkloadKind = iota // catch-all when callers do not care
+	WorkloadWebRead                         // API/UI fetches for map tiles and history
+	WorkloadUserUpload                      // single track uploads from the web form
+	WorkloadArchive                         // large TGZ imports and bulk archive loaders
+	WorkloadRealtime                        // live Safecast device updates
+	WorkloadEnvironment                     // short background enrichment batches
 )
 
 // serializedPipeline owns per-workload channels and orchestrates fair selection so one busy
@@ -111,8 +112,9 @@ func startSerializedPipeline(db *sql.DB) *serializedPipeline {
 			make(chan serializedJob, 32),  // WorkloadUserUpload
 			make(chan serializedJob, 32),  // WorkloadArchive
 			make(chan serializedJob, 128), // WorkloadRealtime
+			make(chan serializedJob, 4),   // WorkloadEnvironment
 		},
-		order: []int{int(WorkloadRealtime), int(WorkloadArchive), int(WorkloadUserUpload), int(WorkloadWebRead), int(WorkloadGeneral)},
+		order: []int{int(WorkloadRealtime), int(WorkloadArchive), int(WorkloadUserUpload), int(WorkloadWebRead), int(WorkloadGeneral), int(WorkloadEnvironment)},
 	}
 
 	// getNextJob rotates over queues with a non-blocking pass before blocking so we keep
@@ -140,6 +142,8 @@ func startSerializedPipeline(db *sql.DB) *serializedPipeline {
 		case job := <-p.lanes[p.order[3]]:
 			return job
 		case job := <-p.lanes[p.order[4]]:
+			return job
+		case job := <-p.lanes[p.order[5]]:
 			return job
 		}
 	}
@@ -1162,6 +1166,7 @@ func desiredIndexesPortable(dbType string) []struct{ name, sql string } {
 	case "pgx":
 		// PostgreSQL: primary composite indexes that accelerate map/bounds queries.
 		return []struct{ name, sql string }{
+			{"idx_markers_environment_id", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_markers_environment_id ON markers (zoom,id)`},
 			// 1) Composite first — biggest wins for rendering/bounds
 			{"idx_markers_zoom_bounds",
 				`CREATE INDEX IF NOT EXISTS idx_markers_zoom_bounds ON markers (zoom, lat, lon)`},
@@ -1216,6 +1221,7 @@ func desiredIndexesPortable(dbType string) []struct{ name, sql string } {
 		// DuckDB: same useful composite/single indexes as for PostgreSQL.
 		// Do NOT create an extra UNIQUE index — we already have table-level UNIQUE constraint in schema.
 		return []struct{ name, sql string }{
+			{"idx_markers_environment_id", `CREATE INDEX IF NOT EXISTS idx_markers_environment_id ON markers (zoom,id)`},
 			{"idx_markers_zoom_bounds",
 				`CREATE INDEX IF NOT EXISTS idx_markers_zoom_bounds ON markers (zoom, lat, lon)`},
 			// /get_markers with date filters + wide bounds benefits from keeping date in the same scan prefix.
@@ -1264,6 +1270,7 @@ func desiredIndexesPortable(dbType string) []struct{ name, sql string } {
 	case "sqlite", "chai":
 		// SQLite/Chai: keep a UNIQUE index (no table-level UNIQUE constraint there).
 		return []struct{ name, sql string }{
+			{"idx_markers_environment_id", `CREATE INDEX IF NOT EXISTS idx_markers_environment_id ON markers (zoom,id)`},
 			{"idx_markers_unique",
 				`CREATE UNIQUE INDEX IF NOT EXISTS idx_markers_unique ON markers (doseRate, date, lon, lat, countRate, zoom, speed, trackID)`},
 			{"idx_markers_zoom_bounds",
@@ -1868,11 +1875,11 @@ CREATE INDEX IF NOT EXISTS idx_analytics_events_kind
   zoom        Int32,
   speed       Float64,
   trackID     String,
-  altitude    Float64,
+  altitude    Nullable(Float64),
   detector    String,
   radiation   String,
-  temperature Float64,
-  humidity    Float64,
+  temperature Nullable(Float64),
+  humidity    Nullable(Float64),
   device_id   String,
   transport   String,
   device_name String,
@@ -1999,6 +2006,9 @@ ORDER BY (occurred_at, session_id);`,
 	}
 	if err := db.ensureAnalyticsSessionColumns(cfg.DBType, logf); err != nil {
 		return fmt.Errorf("add analytics session column: %w", err)
+	}
+	if err := db.initEnvironmentSchema(cfg.DBType); err != nil {
+		return fmt.Errorf("environment schema: %w", err)
 	}
 
 	return nil
@@ -2657,7 +2667,7 @@ func (db *Database) InsertMarkersBulk(ctx context.Context, tx *sql.Tx, markers [
 	// keep the familiar progress reporting while avoiding per-chunk schema churn. If
 	// the server rejects COPY we gracefully fall back to the multi-row VALUES path
 	// below so archive imports continue instead of stalling.
-	if driver == "pgx" && tx == nil {
+	if driver == "pgx" && tx == nil && legacyCopyEligible(markers) {
 		copyErr := db.insertMarkersPostgreSQLCopyBatched(ctx, markers, batch, progress)
 		if copyErr == nil {
 			return nil
@@ -2691,9 +2701,9 @@ func (db *Database) InsertMarkersBulk(ctx context.Context, tx *sql.Tx, markers [
 		switch driver {
 		case "pgx":
 			// PostgreSQL: BIGSERIAL fills id, so we only ship the payload columns.
-			sb.WriteString("INSERT INTO markers (doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country) VALUES ")
+			sb.WriteString("INSERT INTO markers (doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country,original_metadata) VALUES ")
 			argn := 0
-			const cols = 18
+			const cols = 19
 			for j, m := range chunk {
 				if j > 0 {
 					sb.WriteString(",")
@@ -2714,7 +2724,7 @@ func (db *Database) InsertMarkersBulk(ctx context.Context, tx *sql.Tx, markers [
 					m.Detector, m.Radiation,
 					nullableFloat64(m.TemperatureValid, m.Temperature),
 					nullableFloat64(m.HumidityValid, m.Humidity),
-					m.DeviceID, m.Transport, m.DeviceName, m.Tube, m.Country,
+					m.DeviceID, m.Transport, m.DeviceName, m.Tube, m.Country, originalMetadata(m),
 				)
 			}
 			sb.WriteString(" ON CONFLICT ON CONSTRAINT markers_unique DO NOTHING")
@@ -2729,9 +2739,9 @@ func (db *Database) InsertMarkersBulk(ctx context.Context, tx *sql.Tx, markers [
 				continue
 			}
 
-			sb.WriteString("INSERT INTO markers (id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country) VALUES ")
+			sb.WriteString("INSERT INTO markers (id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country,original_metadata) VALUES ")
 			argn := 0
-			const cols = 19
+			const cols = 20
 			for j, m := range usable {
 				if j > 0 {
 					sb.WriteString(",")
@@ -2752,15 +2762,15 @@ func (db *Database) InsertMarkersBulk(ctx context.Context, tx *sql.Tx, markers [
 					m.Detector, m.Radiation,
 					nullableFloat64(m.TemperatureValid, m.Temperature),
 					nullableFloat64(m.HumidityValid, m.Humidity),
-					m.DeviceID, m.Transport, m.DeviceName, m.Tube, m.Country,
+					m.DeviceID, m.Transport, m.DeviceName, m.Tube, m.Country, originalMetadata(m),
 				)
 			}
 
 		default:
 			// SQLite / Chai: keep explicit ids to avoid PRIMARY KEY clashes when aggregating zooms.
-			sb.WriteString("INSERT INTO markers (id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country) VALUES ")
+			sb.WriteString("INSERT INTO markers (id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country,original_metadata) VALUES ")
 			argn := 0
-			const cols = 19
+			const cols = 20
 			for j, m := range chunk {
 				if j > 0 {
 					sb.WriteString(",")
@@ -2785,7 +2795,7 @@ func (db *Database) InsertMarkersBulk(ctx context.Context, tx *sql.Tx, markers [
 					m.Detector, m.Radiation,
 					nullableFloat64(m.TemperatureValid, m.Temperature),
 					nullableFloat64(m.HumidityValid, m.Humidity),
-					m.DeviceID, m.Transport, m.DeviceName, m.Tube, m.Country,
+					m.DeviceID, m.Transport, m.DeviceName, m.Tube, m.Country, originalMetadata(m),
 				)
 			}
 			sb.WriteString(" ON CONFLICT DO NOTHING")
@@ -3008,7 +3018,7 @@ func (db *Database) insertMarkersSingleStatement(ctx context.Context, exec sqlEx
 
 	switch driver {
 	case "duckdb":
-		sb.WriteString("INSERT INTO markers (id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country) VALUES ")
+		sb.WriteString("INSERT INTO markers (id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country,original_metadata) VALUES ")
 		for i, m := range markers {
 			if i > 0 {
 				sb.WriteString(",")
@@ -3018,7 +3028,7 @@ func (db *Database) insertMarkersSingleStatement(ctx context.Context, exec sqlEx
 				markers[i].ID = m.ID
 			}
 			sb.WriteString("(")
-			for k := 0; k < 19; k++ {
+			for k := 0; k < 20; k++ {
 				if k > 0 {
 					sb.WriteString(",")
 				}
@@ -3032,12 +3042,12 @@ func (db *Database) insertMarkersSingleStatement(ctx context.Context, exec sqlEx
 				m.Detector, m.Radiation,
 				nullableFloat64(m.TemperatureValid, m.Temperature),
 				nullableFloat64(m.HumidityValid, m.Humidity),
-				m.DeviceID, m.Transport, m.DeviceName, m.Tube, m.Country,
+				m.DeviceID, m.Transport, m.DeviceName, m.Tube, m.Country, originalMetadata(m),
 			)
 		}
 		sb.WriteString(" ON CONFLICT DO NOTHING")
 	case "clickhouse":
-		sb.WriteString("INSERT INTO markers (id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country) VALUES ")
+		sb.WriteString("INSERT INTO markers (id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country,original_metadata) VALUES ")
 		for i, m := range markers {
 			if i > 0 {
 				sb.WriteString(",")
@@ -3047,7 +3057,7 @@ func (db *Database) insertMarkersSingleStatement(ctx context.Context, exec sqlEx
 				markers[i].ID = m.ID
 			}
 			sb.WriteString("(")
-			for k := 0; k < 19; k++ {
+			for k := 0; k < 20; k++ {
 				if k > 0 {
 					sb.WriteString(",")
 				}
@@ -3061,7 +3071,7 @@ func (db *Database) insertMarkersSingleStatement(ctx context.Context, exec sqlEx
 				m.Detector, m.Radiation,
 				nullableFloat64(m.TemperatureValid, m.Temperature),
 				nullableFloat64(m.HumidityValid, m.Humidity),
-				m.DeviceID, m.Transport, m.DeviceName, m.Tube, m.Country,
+				m.DeviceID, m.Transport, m.DeviceName, m.Tube, m.Country, originalMetadata(m),
 			)
 		}
 	default:
@@ -3202,8 +3212,8 @@ func (db *Database) SaveMarkerAtomic(
 	case "pgx":
 		_, err := exec.ExecContext(ctx, `
 INSERT INTO markers
-      (doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+      (doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country,original_metadata)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
 ON CONFLICT ON CONSTRAINT markers_unique DO NOTHING`,
 			m.DoseRate, m.Date, m.Lon, m.Lat,
 			m.CountRate, m.Zoom, m.Speed, m.TrackID,
@@ -3211,7 +3221,7 @@ ON CONFLICT ON CONSTRAINT markers_unique DO NOTHING`,
 			m.Detector, m.Radiation,
 			nullableFloat64(m.TemperatureValid, m.Temperature),
 			nullableFloat64(m.HumidityValid, m.Humidity),
-			m.DeviceID, m.Transport, m.DeviceName, m.Tube, m.Country)
+			m.DeviceID, m.Transport, m.DeviceName, m.Tube, m.Country, originalMetadata(m))
 		return err
 
 	case "clickhouse":
@@ -3227,15 +3237,15 @@ ON CONFLICT ON CONSTRAINT markers_unique DO NOTHING`,
 		}
 		_, err = exec.ExecContext(ctx, `
 INSERT INTO markers
-      (id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      (id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country,original_metadata)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			m.ID, m.DoseRate, m.Date, m.Lon, m.Lat,
 			m.CountRate, m.Zoom, m.Speed, m.TrackID,
 			nullableFloat64(m.AltitudeValid, m.Altitude),
 			m.Detector, m.Radiation,
 			nullableFloat64(m.TemperatureValid, m.Temperature),
 			nullableFloat64(m.HumidityValid, m.Humidity),
-			m.DeviceID, m.Transport, m.DeviceName, m.Tube, m.Country)
+			m.DeviceID, m.Transport, m.DeviceName, m.Tube, m.Country, originalMetadata(m))
 		return err
 
 		// ─────────────────────── SQLite / Chai / другие ─────────
@@ -3246,8 +3256,8 @@ VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		}
 		_, err := exec.ExecContext(ctx, `
 INSERT INTO markers
-      (id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      (id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country,original_metadata)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT DO NOTHING`,
 			m.ID, m.DoseRate, m.Date, m.Lon, m.Lat,
 			m.CountRate, m.Zoom, m.Speed, m.TrackID,
@@ -3255,7 +3265,7 @@ ON CONFLICT DO NOTHING`,
 			m.Detector, m.Radiation,
 			nullableFloat64(m.TemperatureValid, m.Temperature),
 			nullableFloat64(m.HumidityValid, m.Humidity),
-			m.DeviceID, m.Transport, m.DeviceName, m.Tube, m.Country)
+			m.DeviceID, m.Transport, m.DeviceName, m.Tube, m.Country, originalMetadata(m))
 		if driver == "duckdb" && duckDBIsConflict(err) {
 			// DuckDB occasionally reports constraint violations even when ON CONFLICT is
 			// present. We treat those as benign so imports do not halt on duplicates.
@@ -3510,21 +3520,23 @@ ORDER BY device_id,fetched_at DESC;`
 
 			seen[id] = true
 			marker := Marker{
-				ID:         rowID,
-				DoseRate:   doseRate,
-				Date:       measured,
-				Lon:        lon,
-				Lat:        lat,
-				CountRate:  0,
-				Zoom:       0,
-				Speed:      -1,
-				TrackID:    "live:" + id,
-				DeviceID:   id,
-				DeviceName: name,
-				Transport:  transport,
-				Tube:       tube,
-				Country:    country,
-				LiveExtra:  extras,
+				ID:             rowID,
+				RealtimeSource: true,
+				Original:       originalRealtime(RealtimeMeasurement{DeviceID: id, Value: val, Unit: unit, Extra: extraRaw}),
+				DoseRate:       doseRate,
+				Date:           measured,
+				Lon:            lon,
+				Lat:            lat,
+				CountRate:      0,
+				Zoom:           0,
+				Speed:          -1,
+				TrackID:        "live:" + id,
+				DeviceID:       id,
+				DeviceName:     name,
+				Transport:      transport,
+				Tube:           tube,
+				Country:        country,
+				LiveExtra:      extras,
 			}
 			out = append(out, marker)
 		}
@@ -3645,15 +3657,15 @@ func (db *Database) PromoteStaleRealtime(cutoff int64, dbType string) error {
 	// sprinkling switch statements through the loop.
 	var staleMarkerInsert string
 	{
-		// Keep the placeholder count aligned with the 19 insert columns so drivers
+		// Keep the placeholder count aligned with the 20 insert columns so drivers
 		// never see mismatched argument errors when reusing the rendered statement.
-		ph := make([]string, 19)
+		ph := make([]string, 20)
 		for i := range ph {
 			ph[i] = placeholder(db.Driver, i+1)
 		}
 		staleMarkerInsert = fmt.Sprintf(`
 INSERT INTO markers
-      (id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country)
+      (id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country,original_metadata)
 VALUES (%s)`, strings.Join(ph, ","))
 	}
 	for _, id := range ids {
@@ -3698,7 +3710,7 @@ VALUES (%s)`, strings.Join(ph, ","))
 					markerID, doseRate, m.MeasuredAt, m.Lon, m.Lat,
 					0, 0, -1, trackID,
 					nil, "", "", nil, nil,
-					m.DeviceID, m.Transport, m.DeviceName, m.Tube, m.Country,
+					m.DeviceID, m.Transport, m.DeviceName, m.Tube, m.Country, originalMetadata(Marker{Original: originalRealtime(m)}),
 				); err != nil {
 					if tx != nil {
 						_ = tx.Rollback()
@@ -3735,9 +3747,9 @@ func (db *Database) fetchRealtimeByDevice(id, dbType string) ([]RealtimeMeasurem
 	var q string
 	switch strings.ToLower(dbType) {
 	case "pgx", "duckdb":
-		q = `SELECT device_id,transport,value,unit,lat,lon,measured_at,fetched_at FROM realtime_measurements WHERE device_id=$1`
+		q = `SELECT device_id,transport,value,unit,lat,lon,measured_at,fetched_at,extra FROM realtime_measurements WHERE device_id=$1`
 	default:
-		q = `SELECT device_id,transport,value,unit,lat,lon,measured_at,fetched_at FROM realtime_measurements WHERE device_id=?`
+		q = `SELECT device_id,transport,value,unit,lat,lon,measured_at,fetched_at,extra FROM realtime_measurements WHERE device_id=?`
 	}
 	var out []RealtimeMeasurement
 	err := db.withSerializedConnectionFor(context.Background(), WorkloadRealtime, func(ctx context.Context, conn *sql.DB) error {
@@ -3749,7 +3761,7 @@ func (db *Database) fetchRealtimeByDevice(id, dbType string) ([]RealtimeMeasurem
 
 		for rows.Next() {
 			var m RealtimeMeasurement
-			if err := rows.Scan(&m.DeviceID, &m.Transport, &m.Value, &m.Unit, &m.Lat, &m.Lon, &m.MeasuredAt, &m.FetchedAt); err != nil {
+			if err := rows.Scan(&m.DeviceID, &m.Transport, &m.Value, &m.Unit, &m.Lat, &m.Lon, &m.MeasuredAt, &m.FetchedAt, &m.Extra); err != nil {
 				return fmt.Errorf("scan realtime row: %w", err)
 			}
 			out = append(out, m)

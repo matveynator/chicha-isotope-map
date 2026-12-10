@@ -1,4 +1,5 @@
 {
+  "filter_airborne": "Di udara",
   "api_example_archive_desc": "Memuat turun pakej tgz dengan semua fail .json yang diterbitkan apabila arkib JSON diaktifkan.",
   "api_example_archive_link": "Muat turun arkib mingguan",
   "api_example_archive_note": "Jika arkib dilumpuhkan, pelayan memulangkan HTTP 404 Not Found.",
@@ -133,7 +134,7 @@
   "title": "Peta Radiasi Atas Talian: [[domain]]",
   "track_id": "ID jejak",
   "upload_button": "Muat naik",
-  "upload_button_tooltip": "Tambahkan jejak pengukuran anda pada peta. Kami menyokong .kml, .kmz, .gpx, .csv, .rctrk, .json, .log serta dosimeter RadiaCode, AtomFast dan SafeCast.\nJika anda mempunyai dosimeter lain atau format log sendiri, tulis kepada kami di GitHub projek Chicha Isotope Map — kami akan menambah sokongan supaya pengukuran anda boleh dimuat naik ke peta.",
+  "upload_button_tooltip": "Tambahkan jejak pengukuran anda pada peta. Kami menyokong .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log serta dosimeter RadiaCode, AtomFast dan SafeCast.\nJika anda mempunyai dosimeter lain atau format log sendiri, tulis kepada kami di GitHub projek Chicha Isotope Map — kami akan menambah sokongan supaya pengukuran anda boleh dimuat naik ke peta.",
   "upload_error": "Ralat",
   "waiting_for_server": "Menunggu pelayan...",
   "your_location": "Lokasi anda",

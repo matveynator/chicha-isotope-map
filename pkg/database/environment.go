@@ -1,0 +1,434 @@
+package database
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/matveynator/chicha-isotope-map/pkg/environment"
+)
+
+// Legacy COPY omits extended metadata. Use database/sql inserts for rows
+// containing fields that the existing COPY implementation cannot preserve.
+func legacyCopyEligible(markers []Marker) bool {
+	for _, marker := range markers {
+		if marker.Zoom == 0 && (marker.Original != nil || marker.Environmental != nil) ||
+			marker.DeviceID != "" || marker.Transport != "" || marker.DeviceName != "" ||
+			marker.Tube != "" || marker.Country != "" {
+			return false
+		}
+	}
+	return true
+}
+
+type storedOriginal struct {
+	*environment.Original
+	Archived *environment.ArchivedDetails `json:"archived,omitempty"`
+}
+
+func originalMetadata(marker Marker) string {
+	if marker.Zoom != 0 {
+		return ""
+	}
+	metadata := storedOriginal{Original: marker.Original}
+	if marker.Environmental != nil {
+		metadata.Archived = marker.Environmental.Archived
+	}
+	if metadata.Original == nil && metadata.Archived == nil {
+		return ""
+	}
+	encoded, err := json.Marshal(metadata)
+	if err != nil {
+		return ""
+	}
+	return string(encoded)
+}
+
+func (db *Database) initEnvironmentSchema(dbType string) error {
+	dbType = normalizeDBType(dbType)
+	if dbType == "clickhouse" {
+		if _, err := db.DB.Exec("ALTER TABLE markers ADD COLUMN IF NOT EXISTS original_metadata String DEFAULT ''"); err != nil {
+			return err
+		}
+		var required int
+		if err := db.DB.QueryRow("SELECT count() FROM system.columns WHERE database=currentDatabase() AND table='markers' AND name IN ('altitude','temperature','humidity') AND type='Float64'").Scan(&required); err != nil {
+			return err
+		}
+		if required > 0 {
+			if _, err := db.DB.Exec("ALTER TABLE markers MODIFY COLUMN altitude Nullable(Float64), MODIFY COLUMN temperature Nullable(Float64), MODIFY COLUMN humidity Nullable(Float64)"); err != nil {
+				return err
+			}
+		}
+		return execStatements(db.DB, []string{
+			`CREATE TABLE IF NOT EXISTS environment_records (
+kind String, record_key String, payload String, version Int64
+) ENGINE = ReplacingMergeTree(version) ORDER BY (kind, record_key)`,
+		})
+	}
+	present, err := db.loadColumnPresence(context.Background(), dbType, "markers")
+	if err != nil {
+		return err
+	}
+	if !present["original_metadata"] {
+		if _, err := db.DB.Exec("ALTER TABLE markers ADD COLUMN original_metadata TEXT"); err != nil && !isSchemaAlreadyExistsError(err) {
+			return err
+		}
+	}
+	_, err = db.DB.Exec(`CREATE TABLE IF NOT EXISTS environment_records (
+kind VARCHAR NOT NULL, record_key VARCHAR NOT NULL, payload TEXT NOT NULL, version BIGINT NOT NULL,
+PRIMARY KEY (kind, record_key))`)
+	return err
+}
+
+// EnvironmentRecords fetches a bounded set of current records with one database job.
+func (db *Database) EnvironmentRecords(ctx context.Context, kind string, keys []string, lane WorkloadKind) (map[string]json.RawMessage, error) {
+	out := make(map[string]json.RawMessage, len(keys))
+	if len(keys) == 0 {
+		return out, nil
+	}
+	next := newPlaceholderGenerator(db.Driver)
+	kindPlaceholder := next()
+	args := []any{kind}
+	var keyPlaceholders []string
+	for _, key := range keys {
+		args = append(args, key)
+		keyPlaceholders = append(keyPlaceholders, next())
+	}
+	query := formatSQL(
+		"SELECT record_key,payload FROM environment_records WHERE kind = %s AND record_key IN (%s) ORDER BY version DESC",
+		kindPlaceholder, strings.Join(keyPlaceholders, ","),
+	)
+
+	err := db.withSerializedConnectionFor(ctx, lane, func(boundary context.Context, connection *sql.DB) error {
+		rows, err := connection.QueryContext(boundary, query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var key, payload string
+			if err := rows.Scan(&key, &payload); err != nil {
+				return err
+			}
+			if _, found := out[key]; !found {
+				out[key] = json.RawMessage(payload)
+			}
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+type EnvironmentRecord struct {
+	Key     string
+	Payload any
+}
+
+// SaveEnvironmentRecords keeps provider I/O outside the serialized database lane.
+func (db *Database) SaveEnvironmentRecords(ctx context.Context, kind string, records []EnvironmentRecord) error {
+	if len(records) == 0 {
+		return nil
+	}
+	next := newPlaceholderGenerator(db.Driver)
+	groups := make([]string, 0, len(records))
+	args := make([]any, 0, 4*len(records))
+	version := time.Now().UnixNano()
+	for _, record := range records {
+		payload, err := json.Marshal(record.Payload)
+		if err != nil {
+			return err
+		}
+		groups = append(groups, "("+next()+","+next()+","+next()+","+next()+")")
+		args = append(args, kind, record.Key, string(payload), version)
+	}
+	query := formatSQL("INSERT INTO environment_records (kind,record_key,payload,version) VALUES %s", strings.Join(groups, ","))
+	if db.Driver != "clickhouse" {
+		query += " ON CONFLICT (kind,record_key) DO UPDATE SET payload=excluded.payload,version=excluded.version WHERE environment_records.version <= excluded.version"
+	}
+	return db.withSerializedConnectionFor(ctx, WorkloadEnvironment, func(boundary context.Context, connection *sql.DB) error {
+		_, err := connection.ExecContext(boundary, query, args...)
+		return err
+	})
+}
+
+func (db *Database) EnvironmentMarkers(ctx context.Context, track string, afterID int64, limit int) ([]Marker, error) {
+	next := newPlaceholderGenerator(db.Driver)
+	query := "SELECT id,date,lat,lon,speed,trackID,COALESCE(device_name,''),COALESCE(detector,''),COALESCE(transport,''),altitude,temperature,humidity,COALESCE(original_metadata,'') FROM markers WHERE zoom=0 AND id > " + next()
+	args := []any{afterID}
+	if track != "" {
+		query += " AND trackID=" + next()
+		args = append(args, track)
+	}
+	query += " ORDER BY id LIMIT " + next()
+	args = append(args, limit)
+	return db.queryEnvironmentMarkers(ctx, query, args)
+}
+
+func (db *Database) EnvironmentNeighbors(ctx context.Context, marker Marker, radius float64, limit int) ([]Marker, error) {
+	// Longitude expands towards the poles and wraps at the date line.
+	latitudeDelta := radius / 110000
+	longitudeDelta := environment.LongitudeDelta(marker.Lat, radius)
+	next := newPlaceholderGenerator(db.Driver)
+	query := "SELECT id,date,lat,lon,speed,trackID,COALESCE(device_name,''),COALESCE(detector,''),COALESCE(transport,''),altitude,temperature,humidity,COALESCE(original_metadata,'') FROM markers WHERE zoom=0 AND lat BETWEEN " + next() + " AND " + next()
+	args := []any{marker.Lat - latitudeDelta, marker.Lat + latitudeDelta}
+	lower, upper := marker.Lon-longitudeDelta, marker.Lon+longitudeDelta
+	switch {
+	case longitudeDelta >= 180:
+	case lower < -180:
+		query += " AND (lon >= " + next() + " OR lon <= " + next() + ")"
+		args = append(args, lower+360, upper)
+	case upper > 180:
+		query += " AND (lon >= " + next() + " OR lon <= " + next() + ")"
+		args = append(args, lower, upper-360)
+	default:
+		query += " AND lon BETWEEN " + next() + " AND " + next()
+		args = append(args, lower, upper)
+	}
+	query += " ORDER BY date DESC,id DESC LIMIT " + next()
+	args = append(args, limit)
+	return db.queryEnvironmentMarkers(ctx, query, args)
+}
+
+func (db *Database) queryEnvironmentMarkers(ctx context.Context, query string, args []any) ([]Marker, error) {
+	var markers []Marker
+	err := db.withSerializedConnectionFor(ctx, WorkloadEnvironment, func(boundary context.Context, connection *sql.DB) error {
+		rows, err := connection.QueryContext(boundary, query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var marker Marker
+			var altitude, temperature, humidity sql.NullFloat64
+			var raw string
+			if err := rows.Scan(&marker.ID, &marker.Date, &marker.Lat, &marker.Lon, &marker.Speed, &marker.TrackID, &marker.DeviceName, &marker.Detector, &marker.Transport, &altitude, &temperature, &humidity, &raw); err != nil {
+				return err
+			}
+			marker.Altitude, marker.AltitudeValid = altitude.Float64, altitude.Valid
+			marker.Temperature, marker.TemperatureValid = temperature.Float64, temperature.Valid
+			marker.Humidity, marker.HumidityValid = humidity.Float64, humidity.Valid
+			if err := decodeOriginal(&marker, raw, db.Driver); err != nil {
+				return err
+			}
+			markers = append(markers, marker)
+		}
+		return rows.Err()
+	})
+	return markers, err
+}
+
+func decodeOriginal(marker *Marker, raw string, driver string) error {
+	if raw != "" {
+		var metadata storedOriginal
+		if err := json.Unmarshal([]byte(raw), &metadata); err != nil {
+			return fmt.Errorf("original metadata for marker %d: %w", marker.ID, err)
+		}
+		marker.Original = metadata.Original
+		if metadata.Archived != nil {
+			marker.Environmental = &environment.Details{Archived: metadata.Archived}
+		}
+	}
+	if marker.Original == nil {
+		if driver == "clickhouse" {
+			// Old ClickHouse columns used zero for absent telemetry.
+			marker.AltitudeValid = marker.AltitudeValid && marker.Altitude != 0
+			marker.TemperatureValid = marker.TemperatureValid && marker.Temperature != 0
+			marker.HumidityValid = marker.HumidityValid && marker.Humidity != 0
+		}
+		original := &environment.Original{Format: "legacy"}
+		if marker.AltitudeValid {
+			original.Altitude = &marker.Altitude
+		}
+		if marker.TemperatureValid {
+			original.Temperature = &marker.Temperature
+		}
+		if marker.HumidityValid {
+			original.Humidity = &marker.Humidity
+		}
+		marker.Original = original
+	}
+	return nil
+}
+
+func (db *Database) HydrateEnvironment(ctx context.Context, markers []Marker) error {
+	keys := make([]string, len(markers))
+	for index, marker := range markers {
+		keys[index] = EnvironmentMarkerKey(marker)
+	}
+	details, err := db.EnvironmentRecords(ctx, "measurement", keys, WorkloadWebRead)
+	if err != nil {
+		return err
+	}
+	recovered, err := db.EnvironmentRecords(ctx, "recovered-original", keys, WorkloadWebRead)
+	if err != nil {
+		return err
+	}
+
+	for index, marker := range markers {
+		existing := environment.Value(marker.Environmental)
+		output := &environment.Details{Original: marker.Original, Archived: existing.Archived}
+		if payload := details[keys[index]]; payload != nil {
+			if err := json.Unmarshal(payload, output); err != nil {
+				return err
+			}
+		}
+		if payload := recovered[keys[index]]; payload != nil {
+			var original environment.Original
+			if err := json.Unmarshal(payload, &original); err != nil {
+				return err
+			}
+			output.Original = &original
+		}
+		if output.Original != nil {
+			original := output.Original.Public()
+			output.Original = &original
+			if original.Altitude != nil {
+				markers[index].Altitude, markers[index].AltitudeValid = *original.Altitude, true
+			}
+			if original.Temperature != nil {
+				markers[index].Temperature, markers[index].TemperatureValid = *original.Temperature, true
+			}
+			if original.Humidity != nil {
+				markers[index].Humidity, markers[index].HumidityValid = *original.Humidity, true
+			}
+		}
+		markers[index].Environmental = output
+	}
+	return nil
+}
+
+func (db *Database) EnvironmentTrackWindow(ctx context.Context, marker Marker) ([]Marker, error) {
+	next := newPlaceholderGenerator(db.Driver)
+	query := "SELECT id,date,lat,lon,speed,trackID,COALESCE(device_name,''),COALESCE(detector,''),COALESCE(transport,''),altitude,temperature,humidity,COALESCE(original_metadata,'') FROM markers WHERE zoom=0 AND trackID=" + next() + " AND date BETWEEN " + next() + " AND " + next() + " ORDER BY date,id LIMIT 2048"
+	return db.queryEnvironmentMarkers(ctx, query, []any{marker.TrackID, marker.Date - 90, marker.Date + 90})
+}
+
+func (db *Database) EnvironmentAirborne(ctx context.Context, track string, bounds Bounds, from, to int64, limit int) ([]Marker, error) {
+	next := newPlaceholderGenerator(db.Driver)
+	latest := "(SELECT record_key,payload FROM environment_records WHERE kind='flight')"
+	id := "CAST(markers.id AS VARCHAR)"
+	if db.Driver == "clickhouse" {
+		latest = "(SELECT record_key,argMax(payload,version) AS payload FROM environment_records WHERE kind='flight' GROUP BY record_key)"
+		id = "toString(markers.id)"
+	}
+	latitudeFrom, latitudeTo, longitudeFrom, longitudeTo := next(), next(), next(), next()
+	query := formatSQL(`SELECT id,doseRate,date,lon,lat,countRate,speed,trackID
+FROM markers JOIN %s AS flights ON %s=flights.record_key
+WHERE zoom=0 AND flights.payload LIKE '%%"status":"airborne"%%'
+AND lat BETWEEN %s AND %s AND lon BETWEEN %s AND %s`,
+		latest, id, latitudeFrom, latitudeTo, longitudeFrom, longitudeTo)
+
+	args := []any{bounds.MinLat, bounds.MaxLat, bounds.MinLon, bounds.MaxLon}
+	if track != "" {
+		query += " AND trackID=" + next()
+		args = append(args, track)
+	}
+	if from > 0 {
+		query += " AND date >= " + next()
+		args = append(args, from)
+	}
+	if to > 0 {
+		query += " AND date <= " + next()
+		args = append(args, to)
+	}
+	query = formatSQL("%s ORDER BY date,id LIMIT %s", query, next())
+	args = append(args, limit)
+	var markers []Marker
+	err := db.withSerializedConnectionFor(ctx, WorkloadWebRead, func(boundary context.Context, connection *sql.DB) error {
+		rows, err := connection.QueryContext(boundary, query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var marker Marker
+			if err := rows.Scan(&marker.ID, &marker.DoseRate, &marker.Date, &marker.Lon, &marker.Lat, &marker.CountRate, &marker.Speed, &marker.TrackID); err != nil {
+				return err
+			}
+			markers = append(markers, marker)
+		}
+		return rows.Err()
+	})
+	return markers, err
+}
+
+func originalRealtime(measurement RealtimeMeasurement) *environment.Original {
+	original := &environment.Original{Format: "safecast-realtime", DeviceID: environment.Text(measurement.DeviceID), PublicDeviceID: true}
+	var observations map[string]float64
+	_ = json.Unmarshal([]byte(measurement.Extra), &observations)
+	for name, number := range observations {
+		switch name {
+		case "temperature_c":
+			original.Temperature = &number
+		case "temperature_f":
+			if _, celsius := observations["temperature_c"]; !celsius {
+				converted := (number - 32) * 5 / 9
+				original.Temperature = &converted
+			}
+		case "humidity_percent":
+			original.Humidity = &number
+		case "pressure_hpa":
+			original.Pressure = &number
+		case "altitude":
+			original.Altitude = &number
+		case "counts":
+			original.Counts = &number
+		case "integration_seconds":
+			original.Integration = &number
+		case "horizontal_accuracy":
+			original.HorizontalError = &number
+		case "vertical_accuracy":
+			original.VerticalError = &number
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(measurement.Unit)) {
+	case "cps", "count/s", "counts/s":
+		original.CountRate = &measurement.Value
+	case "cpm", "count/min", "counts/min":
+		rate := measurement.Value / 60
+		original.CountRate = &rate
+	}
+	return original
+}
+
+func (db *Database) EnvironmentLiveMarkers(ctx context.Context, afterID int64, limit int) ([]Marker, error) {
+	next := newPlaceholderGenerator(db.Driver)
+	query := formatSQL("SELECT id,measured_at,lat,lon,device_id,value,unit,COALESCE(extra,'') FROM realtime_measurements WHERE id > %s ORDER BY id LIMIT %s", next(), next())
+	var markers []Marker
+	err := db.withSerializedConnectionFor(ctx, WorkloadEnvironment, func(boundary context.Context, connection *sql.DB) error {
+		rows, err := connection.QueryContext(boundary, query, afterID, limit)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var measurement RealtimeMeasurement
+			if err := rows.Scan(&measurement.ID, &measurement.MeasuredAt, &measurement.Lat, &measurement.Lon, &measurement.DeviceID, &measurement.Value, &measurement.Unit, &measurement.Extra); err != nil {
+				return err
+			}
+			markers = append(markers, Marker{ID: measurement.ID, Date: measurement.MeasuredAt, Lat: measurement.Lat, Lon: measurement.Lon, TrackID: "live:" + measurement.DeviceID, Speed: -1, RealtimeSource: true, Original: originalRealtime(measurement)})
+		}
+		return rows.Err()
+	})
+	return markers, err
+}
+
+func EnvironmentMarkerKey(marker Marker) string {
+	id := strconv.FormatInt(marker.ID, 10)
+	if marker.Speed < 0 && strings.HasPrefix(marker.TrackID, "live:") && marker.RealtimeSource {
+		return "live:" + id
+	}
+	return id
+}
+
+func (db *Database) LatestEnvironmentMarkerID(ctx context.Context) (int64, error) {
+	var position sql.NullInt64
+	err := db.withSerializedConnectionFor(ctx, WorkloadEnvironment, func(boundary context.Context, connection *sql.DB) error {
+		return connection.QueryRowContext(boundary, "SELECT MAX(id) FROM markers WHERE zoom=0").Scan(&position)
+	})
+	return position.Int64, err
+}

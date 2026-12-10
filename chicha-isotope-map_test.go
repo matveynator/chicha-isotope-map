@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/matveynator/chicha-isotope-map/pkg/environment"
 	"image/color"
 	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -455,5 +458,214 @@ func TestTranslationsCoverAllSupportedLocales(t *testing.T) {
 		if strings.TrimSpace(dict["legend_full"]) == "" {
 			t.Errorf("locale %q is missing localized ALARA legend %q", lang, "legend_full")
 		}
+	}
+}
+
+func TestSafecastOriginalTelemetry(t *testing.T) {
+	const log = `$BNXRDD,0300,2012-12-16T17:58:31Z,30,1,116,A,4618.9612,N,00658.4831,E,0,A,1.28,1*1D
+$BNXSTS,0300,2012-12-16T17:58:31Z,4618.9612,N,00658.4831,E,5,v3.0.3,0,50,3987,,1,1,1*7F`
+	markers, err := parseBGeigieLog(strings.NewReader(log))
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := markers[0].Original
+	if original == nil || original.Altitude == nil || *original.Altitude != 0 || original.Temperature == nil || *original.Temperature != 0 ||
+		environment.Value(original.DeviceID) != "0300" || environment.Value(original.Counts) != 1 || environment.Value(original.Integration) != 5 ||
+		environment.Value(original.HDOP) != 1.28 || environment.Value(original.Humidity) != 50 {
+		t.Fatalf("unexpected original telemetry %+v", original)
+	}
+}
+
+func TestRCTRKDeviceLabels(t *testing.T) {
+	for _, test := range []struct {
+		devices []string
+		label   string
+	}{
+		{nil, "RadiaCode"},
+		{[]string{"RC-101-000027"}, "RC-101"},
+		{[]string{"RadiaCode 103g / serial-10002"}, "RC-103G"},
+		{[]string{"RC_102_001234", "RC-102-001235"}, "RC-102"},
+		{[]string{"RC-110-1000", "RC-103-1024"}, "RadiaCode"},
+		{[]string{"RadiaCode Zero"}, "RC-ZERO"},
+		{[]string{"serial-only-123456"}, "RadiaCode"},
+	} {
+		if got := rctrkDeviceLabel(test.devices); got != test.label {
+			t.Errorf("rctrkDeviceLabel(%q) = %q, want %q", test.devices, got, test.label)
+		}
+	}
+	markers, err := parseTextRCTRK("rctrk-example", []byte("Track: test\tRC-103G-000123\n1 2025-08-03 12:34:56 45 12 4 12 11\n"))
+	if err != nil || len(markers) != 1 {
+		t.Fatalf("read text RCTRK: %d markers, %v", len(markers), err)
+	}
+	marker := markers[0]
+	if marker.DeviceName != "RC-103G" || environment.Value(marker.Original.DeviceID) != "RC-103G-000123" ||
+		marker.Original.Public().DeviceID != nil {
+		t.Fatalf("unexpected text RCTRK metadata: %+v", marker)
+	}
+}
+
+func TestRadexMTrackFormats(t *testing.T) {
+	tests := []struct {
+		name   string
+		source string
+		format string
+		dose   float64
+		rate   float64
+		parse  func(*strings.Reader) ([]database.Marker, error)
+	}{
+		{
+			"Russian CSV", "\ufeffВремя;Широта;Долгота;мкЗв/ч;мкР/ч;имп/с;Комментарий\r\n" +
+				"01.07.2025 15:14;55.75;37.62;0,134;13;4,5;Stop;with semicolon\r\n",
+			"radexm-csv", 0.134, 4.5,
+			func(reader *strings.Reader) ([]database.Marker, error) { return parseTrackCSV("radexm", reader) },
+		},
+		{
+			"English CSV", "Time;Latitude;Longitude;µSv/h;µR/h;CPS;Comment\n01.07.2025 03:14 PM;55.75;37.62;0.134;13;4.5;\n",
+			"radexm-csv", 0.134, 4.5,
+			func(reader *strings.Reader) ([]database.Marker, error) { return parseTrackCSV("radexm", reader) },
+		},
+		{
+			"GPX", `<gpx version="1.1"><trk><name>Test</name><trkseg><trkpt lat="55.75" lon="37.62">
+<time>2025-07-01T15:14:00.123+03:00</time><ele>13</ele></trkpt></trkseg></trk></gpx>`,
+			"radexm-gpx", 0.13, 0,
+			func(reader *strings.Reader) ([]database.Marker, error) { return parseGPX("radexm", reader, true) },
+		},
+		{
+			"KML in KMZ", `<kml><Document><Placemark id="0"><styleUrl>#F0</styleUrl>
+<Point><coordinates>37.62,55.75,0</coordinates></Point><description>2025-07-01 15:14:00
+0.134 µSv/h
+13 µR/h
+4.5 CPS</description></Placemark></Document></kml>`,
+			"radexm-kml", 0.134, 4.5,
+			func(reader *strings.Reader) ([]database.Marker, error) { return parseKML("radexm", reader) },
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			markers, err := test.parse(strings.NewReader(test.source))
+			if err != nil || len(markers) != 1 {
+				t.Fatalf("read RADEX tracks: %d markers, %v", len(markers), err)
+			}
+			marker := markers[0]
+			if marker.Lat != 55.75 || marker.Lon != 37.62 || marker.Date != 1751372040 ||
+				marker.DeviceName != "RADEX" || marker.DoseRate != test.dose || marker.CountRate != test.rate ||
+				marker.Original.Format != test.format || marker.Original.Altitude != nil {
+				t.Fatalf("unexpected RADEX point: %+v, original %+v", marker, marker.Original)
+			}
+			if test.format == "radexm-gpx" &&
+				(environment.Value(marker.Original.TimestampMillis) != 1751372040123 || marker.Original.CountRate != nil) {
+				t.Fatalf("unexpected GPX telemetry: %+v", marker.Original)
+			}
+		})
+	}
+	if _, err := parseGPX("generic", strings.NewReader(tests[2].source), false); err == nil {
+		t.Fatal("ordinary GPX elevation was interpreted as radiation")
+	}
+}
+
+func TestCzechRadSafecastLog(t *testing.T) {
+	logfile := "# format=2.0.0CzechRad\n$CZRA1,0292,2025-07-01T12:14:23Z,59,9,59,A,4858.4233,N,01428.3254,E,447.43,A,3,1020*1c\n"
+	markers, err := parseBGeigieLog(strings.NewReader(logfile))
+	if err != nil || len(markers) != 1 || !isBGeigieSample(logfile) {
+		t.Fatalf("read CzechRad LOG: %d markers, %v", len(markers), err)
+	}
+	point := markers[0]
+	if point.DeviceName != "CzechRad" || point.DoseRate != 108.0/328.5 || point.CountRate != 1.8 ||
+		point.Original.Format != "CZRA1" || environment.Value(point.Original.DeviceID) != "0292" ||
+		environment.Value(point.Original.HDOP) != 10.2 || environment.Value(point.Original.Altitude) != 447.43 {
+		t.Fatalf("unexpected CzechRad point: %+v, original %+v", point, point.Original)
+	}
+}
+
+func TestMetadataRecoveryAndExport(t *testing.T) {
+	for _, driver := range []string{"sqlite", "chai"} {
+		t.Run(driver, func(t *testing.T) {
+			config := database.Config{DBType: driver, DBPath: filepath.Join(t.TempDir(), "observations.db")}
+			store, err := database.NewDatabase(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.DB.Close()
+			for attempt := 0; attempt < 2; attempt++ {
+				if err := store.InitSchema(config, t.Logf); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx := context.Background()
+			raw := database.Marker{Date: 1700000000, Lat: 45, Lon: 10, TrackID: "archive-example", DoseRate: .1, CountRate: 3}
+			display := raw
+			display.Zoom = 10
+			if err := store.InsertMarkersBulk(ctx, nil, []database.Marker{raw, display}, driver, 100, nil, database.WorkloadUserUpload); err != nil {
+				t.Fatal(err)
+			}
+			original := raw
+			original.Original = &environment.Original{Format: "test", Altitude: environment.Number("0"), Datum: "EGM96", DeviceID: environment.Text("private-serial")}
+			for attempt, want := range []int{1, 0} {
+				got, err := recoverOriginalMeasurements(ctx.Done(), store, raw.TrackID, "sample", []database.Marker{original})
+				if err != nil || got != want {
+					t.Fatalf("recovery %d returned %d, %v", attempt, got, err)
+				}
+			}
+			summary, err := store.GetTrackSummary(ctx, raw.TrackID, driver)
+			if err != nil || summary.MarkerCount != 1 {
+				t.Fatalf("unexpected summary %+v, %v", summary, err)
+			}
+			stream, failures := store.StreamMarkersByTrackRange(ctx, raw.TrackID, summary.FirstID, summary.LastID, 100, driver)
+			for row := range stream {
+				telemetry := row.Environmental.Original
+				if !row.AltitudeValid || row.Altitude != 0 {
+					t.Fatalf("recovered altitude missing from legacy fields: %+v", row)
+				}
+				if telemetry.Altitude == nil || *telemetry.Altitude != 0 || telemetry.DeviceID != nil || telemetry.Provenance["altitude"] != "sample" {
+					t.Fatalf("unexpected exported telemetry %+v", telemetry)
+				}
+			}
+			if err := <-failures; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestEnvironmentNetworkDatabase(t *testing.T) {
+	for name, dsn := range map[string]string{"pgx": os.Getenv("CHICHA_TEST_POSTGRES"), "clickhouse": os.Getenv("CHICHA_TEST_CLICKHOUSE")} {
+		t.Run(name, func(t *testing.T) {
+			if dsn == "" {
+				t.Skip("set the test DSN for a disposable database")
+			}
+			config := database.Config{DBType: name, DBConn: dsn}
+			store, err := database.NewDatabase(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.DB.Close()
+			for attempt := 0; attempt < 2; attempt++ {
+				if err := store.InitSchema(config, t.Logf); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx := context.Background()
+			raw := database.Marker{Date: 1700000000, Lat: 45, Lon: 10, TrackID: "environment-test-" + GenerateSerialNumber(), DoseRate: .1, CountRate: 3, Original: &environment.Original{Format: "test", Altitude: environment.Number("0"), Datum: "EGM96"}}
+			if err := store.InsertMarkersBulk(ctx, nil, []database.Marker{raw}, name, 100, nil, database.WorkloadUserUpload); err != nil {
+				t.Fatal(err)
+			}
+			markers, err := store.EnvironmentMarkers(ctx, raw.TrackID, 0, 10)
+			if err != nil || len(markers) != 1 {
+				t.Fatalf("load original measurement %v: %v", markers, err)
+			}
+			if altitude := markers[0].Original.Altitude; altitude == nil || *altitude != 0 {
+				t.Fatalf("lost original altitude: %+v", markers[0].Original)
+			}
+			for _, status := range []string{"unknown", "airborne"} {
+				err = store.SaveEnvironmentRecords(ctx, "flight", []database.EnvironmentRecord{{Key: database.EnvironmentMarkerKey(markers[0]), Payload: environment.Flight{Status: status}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			airborne, err := store.EnvironmentAirborne(ctx, raw.TrackID, database.Bounds{MinLat: 44, MaxLat: 46, MinLon: 9, MaxLon: 11}, 0, 0, 100)
+			if err != nil || len(airborne) != 1 {
+				t.Fatalf("airborne lookup %v: %v", airborne, err)
+			}
+		})
 	}
 }
