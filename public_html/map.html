@@ -5630,8 +5630,9 @@ function renderLiveExtras(extra) {
 
 function buildDeviceMeta(marker) {
   const rows = [];
-  if (marker.deviceName) {
-    rows.push('<div><strong>' + translate('live_marker_device_label') + ':</strong> ' + renderDetectorName(marker.deviceName, marker.trackID, true) + '</div>');
+  const deviceName = markerDetectorName(marker);
+  if (deviceName) {
+    rows.push('<div><strong>' + translate('live_marker_device_label') + ':</strong> ' + renderDetectorName(deviceName, marker.trackID, true) + '</div>');
   }
   if (marker.deviceID) {
     rows.push('<div><strong>' + translate('live_marker_device_id') + ':</strong> ' + escapeHtml(marker.deviceID) + '</div>');
@@ -10400,7 +10401,7 @@ function detectorStoreURL(detectorName, trackID) {
   if (radiacode) {
     const model = radiacode[1] ? radiacode[1].toLowerCase() : '110';
     storeURL = new URL('/products/radiacode-' + model, 'https://radiacode.com');
-  } else if (/\b(?:czech[\s_-]*rad|s[uú]ro)\b/i.test(detector)) {
+  } else if (isCzechRadLabel(detector)) {
     storeURL = new URL('https://github.com/juhele/CzechRad');
   } else if (/^(?:b[\s_-]*geigie|safecast\b)/i.test(detector)) {
     storeURL = new URL('https://bgeigiezen.safecast.jp/store-2/');
@@ -10414,6 +10415,15 @@ function detectorStoreURL(detectorName, trackID) {
   }
   storeURL.searchParams.set('utm_source', 'chicha-isotope-map');
   return storeURL.href;
+}
+
+function isCzechRadLabel(detectorName) {
+  return /\b(?:czech[\s_-]*rad|s[uú]ro)\b/i.test(detectorName || '');
+}
+
+function markerDetectorName(marker) {
+  // Safecast is also an import source and can accompany a more specific CzechRad label.
+  return isCzechRadLabel(marker.detector) ? marker.detector : marker.deviceName || marker.detector || '';
 }
 
 function renderDetectorName(detectorName, trackID, clickable) {
@@ -10534,7 +10544,7 @@ function renderDetectorName(detectorName, trackID, clickable) {
     const statusLabel = translate(doseCategory(doseRate));
     const trackID = marker.trackID ? String(marker.trackID) : '';
     const fixedClass = fixed ? ' is-fixed' : '';
-    const detectorName = marker.deviceName || marker.detector || marker.tube || '';
+    const detectorName = markerDetectorName(marker) || marker.tube || '';
     const detectorLabel = renderDetectorName(detectorName, trackID, fixed);
     const detectorBlock = detectorLabel
       ? `<span class="track-marker-row-icon" aria-hidden="true">${buildTrackBubbleIcon('filters_settings')}</span>
