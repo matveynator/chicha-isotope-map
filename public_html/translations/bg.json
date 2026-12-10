@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "Във въздуха",
   "api_example_archive_desc": "Изтегля tgz пакет с всички публикувани .json файлове, когато сървърът е активирал JSON архива.",
   "api_example_archive_link": "Изтегляне на седмичния архив",
   "api_example_archive_note": "Ако архивите са изключени, сървърът връща HTTP 404 Not Found.",

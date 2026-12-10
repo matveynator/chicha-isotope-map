@@ -2946,6 +2946,7 @@ func (db *Database) GetMarkersByZoomBoundsSpeed(
 	dateFrom, dateTo int64,
 	speedRanges []SpeedRange,
 	dbType string,
+	aircraft ...AircraftSelection,
 ) ([]Marker, error) {
 
 	var (
@@ -2973,24 +2974,7 @@ func (db *Database) GetMarkersByZoomBoundsSpeed(
 		args = append(args, dateTo)
 	}
 
-	// ---- скорость: склейка смежных диапазонов в один BETWEEN ----
-	if len(speedRanges) > 0 {
-		if ok, lo, hi := mergeContinuousRanges(speedRanges); ok {
-			sb.WriteString(" AND speed BETWEEN " + placeholder(dbType, len(args)+1) + " AND " + placeholder(dbType, len(args)+2))
-			args = append(args, lo, hi)
-		} else {
-			// Непрерывной склейки нет → оставляем OR-цепочку (старое поведение).
-			sb.WriteString(" AND (")
-			for i, r := range speedRanges {
-				if i > 0 {
-					sb.WriteString(" OR ")
-				}
-				sb.WriteString("speed BETWEEN " + placeholder(dbType, len(args)+1) + " AND " + placeholder(dbType, len(args)+2))
-				args = append(args, r.Min, r.Max)
-			}
-			sb.WriteString(")")
-		}
-	}
+	appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft)
 
 	return db.queryMarkers(ctx, sb.String(), args, dbType, WorkloadWebRead)
 }
@@ -3009,6 +2993,7 @@ func (db *Database) StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 	dateFrom, dateTo int64,
 	speedRanges []SpeedRange,
 	dbType string,
+	aircraft ...AircraftSelection,
 ) (<-chan Marker, <-chan error) {
 	out := make(chan Marker)
 	errCh := make(chan error, 1)
@@ -3050,23 +3035,7 @@ func (db *Database) StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 			args = append(args, dateTo)
 		}
 
-		// ---- speed filters ---------------------------------------------------
-		if len(speedRanges) > 0 {
-			if ok, lo, hi := mergeContinuousRanges(speedRanges); ok {
-				sb.WriteString(" AND speed BETWEEN " + placeholder(dbType, len(args)+1) + " AND " + placeholder(dbType, len(args)+2))
-				args = append(args, lo, hi)
-			} else {
-				sb.WriteString(" AND (")
-				for i, r := range speedRanges {
-					if i > 0 {
-						sb.WriteString(" OR ")
-					}
-					sb.WriteString("speed BETWEEN " + placeholder(dbType, len(args)+1) + " AND " + placeholder(dbType, len(args)+2))
-					args = append(args, r.Min, r.Max)
-				}
-				sb.WriteString(")")
-			}
-		}
+		appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft)
 
 		err := db.withSerializedConnectionFor(jobCtx, WorkloadWebRead, func(runCtx context.Context, conn *sql.DB) error {
 			// Query track order first, then stream each track in date order to keep SQL flat and fast.
@@ -3175,6 +3144,7 @@ func (db *Database) GetMarkersByTrackIDZoomBoundsSpeed(
 	dateFrom, dateTo int64,
 	speedRanges []SpeedRange,
 	dbType string,
+	aircraft ...AircraftSelection,
 ) ([]Marker, error) {
 
 	var (
@@ -3203,22 +3173,7 @@ func (db *Database) GetMarkersByTrackIDZoomBoundsSpeed(
 		args = append(args, dateTo)
 	}
 
-	if len(speedRanges) > 0 {
-		if ok, lo, hi := mergeContinuousRanges(speedRanges); ok {
-			sb.WriteString(" AND speed BETWEEN " + placeholder(dbType, len(args)+1) + " AND " + placeholder(dbType, len(args)+2))
-			args = append(args, lo, hi)
-		} else {
-			sb.WriteString(" AND (")
-			for i, r := range speedRanges {
-				if i > 0 {
-					sb.WriteString(" OR ")
-				}
-				sb.WriteString("speed BETWEEN " + placeholder(dbType, len(args)+1) + " AND " + placeholder(dbType, len(args)+2))
-				args = append(args, r.Min, r.Max)
-			}
-			sb.WriteString(")")
-		}
-	}
+	appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft)
 
 	return db.queryMarkers(ctx, sb.String(), args, dbType, WorkloadWebRead)
 }

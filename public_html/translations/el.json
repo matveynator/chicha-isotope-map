@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "Στον αέρα",
   "api_example_archive_desc": "Κατεβάζει ένα αρχείο tgz με όλα τα δημοσιευμένα αρχεία .json όταν είναι ενεργό το JSON αρχείο.",
   "api_example_archive_link": "Λήψη εβδομαδιαίου αρχείου",
   "api_example_archive_note": "Αν το αρχείο είναι απενεργοποιημένο, ο διακομιστής επιστρέφει HTTP 404 Not Found.",

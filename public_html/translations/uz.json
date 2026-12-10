@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "Havoda",
   "api_example_archive_desc": "Server JSON arxivini yoqqanda barcha e’lon qilingan .json fayllar jamlangan tgz paketini yuklab oladi.",
   "api_example_archive_link": "Haftalik arxivni yuklab olish",
   "api_example_archive_note": "Arxivlar o‘chirilgan bo‘lsa, server HTTP 404 Not Found qaytaradi.",

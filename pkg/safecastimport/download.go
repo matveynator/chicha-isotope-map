@@ -28,7 +28,7 @@ func (c *Client) DownloadLogFile(ctx context.Context, sourceURL string) ([]byte,
 	if err != nil {
 		return nil, "", fmt.Errorf("create download request: %w", err)
 	}
-	c.applyRandomHeaders(req)
+	req.Header.Set("User-Agent", c.userAgent)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -46,7 +46,7 @@ func (c *Client) DownloadLogFile(ctx context.Context, sourceURL string) ([]byte,
 	}
 
 	filename := extractFilename(cleanURL)
-	if len(content) > 0 && !looksLikeBGeigie(content) {
+	if !looksLikeBGeigie(content) {
 		return nil, "", fmt.Errorf("invalid log file format")
 	}
 
@@ -69,17 +69,20 @@ func looksLikeBGeigie(content []byte) bool {
 	if len(content) == 0 {
 		return false
 	}
-	checkSize := 1024
-	if len(content) < checkSize {
-		checkSize = len(content)
-	}
-	header := string(content[:checkSize])
-	for _, sig := range []string{"$BNRDD", "$BMRDD", "$BNXRDD"} {
-		if strings.Contains(header, sig) {
+	for line := range bytes.SplitSeq(content, []byte{'\n'}) {
+		signature, _, found := bytes.Cut(bytes.TrimSpace(line), []byte{','})
+		if !found {
+			continue
+		}
+		switch string(signature) {
+		case "$BNRDD", "$BMRDD", "$BNXRDD", "$CZRA1":
+			return true
+		}
+		if bytes.HasPrefix(signature, []byte("$CZ")) && bytes.HasSuffix(signature, []byte("RDD")) {
 			return true
 		}
 	}
-	return true
+	return false
 }
 
 // BytesFile adapts byte slices to the multipart.File interface so we can reuse

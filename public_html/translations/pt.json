@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "Em voo",
   "api_example_archive_desc": "Baixa um pacote tgz com todos os arquivos .json publicados quando o arquivo JSON está ativado.",
   "api_example_archive_link": "Baixar arquivo semanal",
   "api_example_archive_note": "Se o arquivo estiver desativado o servidor retorna HTTP 404 Not Found.",

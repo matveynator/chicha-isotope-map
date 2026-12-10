@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "Eny amin’ny habakabaka",
   "api_example_archive_desc": "Misintona fonosana tgz misy ny rakitra .json rehetra navoaka rehefa alefan'ny lohamilina ny tahiry JSON.",
   "api_example_archive_link": "Misintona tahiry isan-kerinandro",
   "api_example_archive_note": "Raha tsy alefa ny tahiry dia mamerina HTTP 404 Not Found ny lohamilina.",

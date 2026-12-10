@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "V zraku",
   "api_example_archive_desc": "Prenese paket tgz z vsemi objavljenimi datotekami .json, ko je na strežniku omogočen arhiv JSON.",
   "api_example_archive_link": "Prenesi tedenski arhiv",
   "api_example_archive_note": "Če so arhivi onemogočeni, strežnik vrne HTTP 404 Not Found.",

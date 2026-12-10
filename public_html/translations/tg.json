@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "Дар ҳаво",
   "api_example_archive_desc": "Агар сервер бойгонии JSON-ро фаъол карда бошад, бастаи tgz-ро бо ҳамаи файлҳои нашршудаи .json зеркашӣ мекунад.",
   "api_example_archive_link": "Зеркашии бойгонии ҳафтаина",
   "api_example_archive_note": "Агар бойгонӣ ғайрифаъол бошад, сервер HTTP 404 Not Found бармегардонад.",

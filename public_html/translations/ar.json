@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "في الجو",
   "api_example_archive_desc": "تنزّل حزمة tgz تضم كل ملفات .json المنشورة عندما يكون أرشيف JSON مفعلاً.",
   "api_example_archive_link": "تنزيل الأرشيف الأسبوعي",
   "api_example_archive_note": "إذا كان الأرشيف معطلاً سيُرجع الخادم الخطأ HTTP 404 غير موجود.",

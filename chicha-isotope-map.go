@@ -33,7 +33,6 @@ import (
 	"io/fs"
 	"log"
 	"math"
-	"math/rand"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -60,6 +59,7 @@ import (
 	"github.com/matveynator/chicha-isotope-map/pkg/desktop"
 	"github.com/matveynator/chicha-isotope-map/pkg/enrichment"
 	"github.com/matveynator/chicha-isotope-map/pkg/environment"
+	"github.com/matveynator/chicha-isotope-map/pkg/importhttp"
 	"github.com/matveynator/chicha-isotope-map/pkg/jsonarchive"
 	"github.com/matveynator/chicha-isotope-map/pkg/logger"
 	"github.com/matveynator/chicha-isotope-map/pkg/qrlogoext"
@@ -3762,7 +3762,7 @@ func recoverMetadataFile(done <-chan struct{}, db *database.Database, trackID, p
 	return err
 }
 
-func recoverUpstream(db *database.Database, trackID string) error {
+func recoverUpstream(db *database.Database, trackID string, safecastClient *safecastimport.Client, atomFastClient *atomfastimport.Client) error {
 	source, sourceID, found := strings.Cut(trackID, "-")
 	if !found || (source != "safecast" && source != "atomfast") {
 		return nil
@@ -3780,12 +3780,11 @@ func recoverUpstream(db *database.Database, trackID string) error {
 		if err != nil || id <= 0 {
 			return nil
 		}
-		client := safecastimport.NewClient(safecastimport.Config{BaseURL: "https://api.safecast.org"})
-		entry, err := client.FetchImport(ctx, id)
+		entry, err := safecastClient.FetchImport(ctx, id)
 		if err != nil {
 			return err
 		}
-		body, _, err := client.DownloadLogFile(ctx, entry.SourceURL)
+		body, _, err := safecastClient.DownloadLogFile(ctx, entry.SourceURL)
 		if err != nil {
 			return err
 		}
@@ -3797,8 +3796,7 @@ func recoverUpstream(db *database.Database, trackID string) error {
 			markers[index].Original.PublicDeviceID = true
 		}
 	case "atomfast":
-		client := atomfastimport.NewClient(atomfastimport.Config{})
-		entry, err := client.FetchTrackPayload(ctx, sourceID)
+		entry, err := atomFastClient.FetchTrackPayload(ctx, sourceID)
 		if err != nil {
 			return err
 		}
@@ -4558,7 +4556,7 @@ func processAndStoreMarkersWithContext(
 	db *database.Database,
 	dbType string,
 ) (database.Bounds, string, error) {
-	return processAndStoreMarkersWithContextOptions(ctx, markers, initTrackID, db, dbType, true)
+	return processAndStoreMarkersWithContextOptions(ctx, markers, initTrackID, db, dbType, true, database.WorkloadUserUpload)
 }
 
 // processAndStoreMarkersWithContextFixedID stores markers without probing for
@@ -4570,7 +4568,7 @@ func processAndStoreMarkersWithContextFixedID(
 	db *database.Database,
 	dbType string,
 ) (database.Bounds, string, error) {
-	return processAndStoreMarkersWithContextOptions(ctx, markers, initTrackID, db, dbType, false)
+	return processAndStoreMarkersWithContextOptions(ctx, markers, initTrackID, db, dbType, false, database.WorkloadUserUpload)
 }
 
 func processAndStoreMarkersWithContextOptions(
@@ -4580,6 +4578,7 @@ func processAndStoreMarkersWithContextOptions(
 	db *database.Database,
 	dbType string,
 	probeExisting bool,
+	insertLane database.WorkloadKind,
 ) (database.Bounds, string, error) {
 
 	// ── step 0: bounding box (cheap) ────────────────────────────────
@@ -4692,7 +4691,7 @@ func processAndStoreMarkersWithContextOptions(
 		return bbox, trackID, err
 	}
 	if strings.EqualFold(dbType, "clickhouse") {
-		if err := db.InsertMarkersBulk(ctx, nil, allZoom, dbType, 1000, progressCh, database.WorkloadUserUpload); err != nil {
+		if err := db.InsertMarkersBulk(ctx, nil, allZoom, dbType, 1000, progressCh, insertLane); err != nil {
 			close(progressCh)
 			<-progressDone
 			return bbox, trackID, fmt.Errorf("bulk insert: %w", err)
@@ -4716,7 +4715,7 @@ func processAndStoreMarkersWithContextOptions(
 				return bbox, trackID, err
 			}
 		}
-		if err := db.InsertMarkersBulk(ctx, tx, allZoom, dbType, 1000, progressCh, database.WorkloadUserUpload); err != nil {
+		if err := db.InsertMarkersBulk(ctx, tx, allZoom, dbType, 1000, progressCh, insertLane); err != nil {
 			if tx != nil {
 				_ = tx.Rollback()
 			}
@@ -4741,896 +4740,598 @@ func processAndStoreMarkersWithContextOptions(
 }
 
 // =====================
-// AtomFast loader
+// Public archive importers
 // =====================
 
 const (
-	importHistorySourceAtomFast = "atomfast"
 	importHistorySourceSafecast = "safecast"
+	archivePollInterval         = 30 * time.Minute
 )
 
-// pollIntervalOrDefault keeps refresh schedules predictable even if callers
-// provide a non-positive duration.
-func pollIntervalOrDefault(interval time.Duration) time.Duration {
-	if interval <= 0 {
-		return 30 * time.Minute
-	}
-	return interval
+type archiveTrack struct {
+	ID        string
+	Updated   time.Time
+	Author    string
+	UserID    int64
+	SourceURL string
 }
 
-// nextPollAt formats the next refresh timestamp so logs explain when polling resumes.
-func nextPollAt(interval time.Duration) string {
-	next := time.Now().Add(pollIntervalOrDefault(interval)).UTC()
-	return next.Format(time.RFC3339)
+type archiveRetry struct {
+	Track    archiveTrack
+	After    time.Time
+	Attempts int
 }
 
-// formatImportHistorySummary reports how much data has been imported, the last
-// import time, and the freshest source identifier for operator visibility.
-func formatImportHistorySummary(count int64, last time.Time, latestSource string, latestAt time.Time) string {
-	if count <= 0 {
-		return "no history records"
-	}
-	if last.IsZero() {
-		return fmt.Sprintf("%d records, last import unknown (latest source %s at %s)", count, formatLatestSource(latestSource), formatLatestTime(latestAt))
-	}
-	return fmt.Sprintf("%d records, last import %s (latest source %s at %s)", count, last.UTC().Format(time.RFC3339), formatLatestSource(latestSource), formatLatestTime(latestAt))
+type archiveFeedProgress struct {
+	Watermark time.Time
+	Head      time.Time
+	Position  int
+	Anchor    string
+	LastSaved string
+	Retry     []archiveRetry
 }
 
-// formatLatestSource keeps empty identifiers explicit in logs so operators know
-// whether upstream data actually included IDs.
-func formatLatestSource(sourceID string) string {
-	if strings.TrimSpace(sourceID) == "" {
-		return "unknown"
-	}
-	return strings.TrimSpace(sourceID)
+type archiveFeed struct {
+	source  string
+	db      *database.Database
+	fetch   func(context.Context, int) ([]archiveTrack, error)
+	load    func(context.Context, archiveTrack) ([]database.Marker, error)
+	attach  func(context.Context, archiveTrack, string) error
+	overlap bool
 }
 
-// formatLatestTime keeps missing timestamps explicit in logs.
-func formatLatestTime(ts time.Time) string {
-	if ts.IsZero() {
-		return "unknown"
-	}
-	return ts.UTC().Format(time.RFC3339)
-}
-
-// atomfastLoader wires the AtomFast client into the existing ingestion pipeline
-// while keeping requests sequential and spaced out to mimic human browsing.
-type atomfastLoader struct {
-	client       *atomfastimport.Client
-	db           *database.Database
-	dbType       string
-	logf         func(string, ...any)
-	minDelay     time.Duration
-	maxDelay     time.Duration
-	pollInterval time.Duration
-	rng          *rand.Rand
-}
-
-type atomfastJobKind int
-
-const (
-	atomfastJobPage atomfastJobKind = iota
-	atomfastJobTrack
-)
-
-type atomfastJob struct {
-	kind    atomfastJobKind
-	page    int
-	trackID string
-	author  string
-}
-
-type atomfastResult struct {
-	job    atomfastJob
-	tracks []atomfastimport.RecentTrack
-	track  atomfastimport.TrackPayload
-	err    error
-}
-
-// atomfastStoredTrackID prefixes external IDs so AtomFast imports never collide
-// with user uploads or other provider namespaces.
-func atomfastStoredTrackID(sourceID string) string {
-	trimmed := strings.TrimSpace(sourceID)
-	if trimmed == "" {
-		return ""
-	}
-	return fmt.Sprintf("atomfast-%s", trimmed)
-}
-
-func startAtomFastLoader(ctx context.Context, db *database.Database, dbType string, logf func(string, ...any), enabled bool) {
-	if !enabled {
-		logf("atomfast loader disabled: set -import atomfast to enable")
-		setImportStatus("AtomFast", "disabled")
-		return
-	}
-	setImportStatus("AtomFast", "starting")
-
-	const (
-		defaultAtomFastDelayMin     = 500 * time.Millisecond
-		defaultAtomFastDelayMax     = 1500 * time.Millisecond
-		defaultAtomFastPollInterval = 30 * time.Minute
-	)
-
-	client := atomfastimport.NewClient(atomfastimport.Config{})
-
-	minDelay := defaultAtomFastDelayMin
-	maxDelay := defaultAtomFastDelayMax
-	if minDelay < 0 {
-		minDelay = 0
-	}
-	if maxDelay < minDelay {
-		maxDelay = minDelay
-	}
-
-	loader := &atomfastLoader{
-		client:       client,
-		db:           db,
-		dbType:       dbType,
-		logf:         logf,
-		minDelay:     minDelay,
-		maxDelay:     maxDelay,
-		pollInterval: defaultAtomFastPollInterval,
-		rng:          rand.New(rand.NewSource(time.Now().UnixNano())), // #nosec G404 -- retry jitter is not security-sensitive
-	}
-
-	go loader.run(ctx)
-}
-
-func (l *atomfastLoader) run(ctx context.Context) {
-	jobs := make(chan atomfastJob)
-	results := make(chan atomfastResult)
-
-	go l.worker(ctx, jobs, results)
-
-	if err := l.runInitial(ctx, jobs, results); err != nil {
-		l.logf("atomfast initial load stopped: %v", err)
-	}
-
-	interval := l.pollInterval
-	if interval <= 0 {
-		interval = 30 * time.Minute
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if err := l.runRefresh(ctx, jobs, results); err != nil {
-				l.logf("atomfast refresh stopped: %v", err)
+func startArchiveFeed(stop <-chan struct{}, feed archiveFeed) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			setImportStatus(feed.source, "refresh")
+			if err := feed.sync(stop); err != nil {
+				log.Printf("%s import: %v", feed.source, err)
+				setImportStatus(feed.source, "retry")
+			} else {
+				setImportStatus(feed.source, "idle")
+			}
+			select {
+			case <-stop:
+				return
+			case <-time.After(archivePollInterval):
 			}
 		}
+	}()
+	return done
+}
+
+func cancelOnSessionClose(stop, done <-chan struct{}, cancel func()) {
+	select {
+	case <-stop:
+		cancel()
+	case <-done:
 	}
 }
 
-func (l *atomfastLoader) worker(ctx context.Context, jobs <-chan atomfastJob, results chan<- atomfastResult) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case job := <-jobs:
-			switch job.kind {
-			case atomfastJobPage:
-				tracks, err := l.client.FetchRecentTracks(ctx, job.page)
-				results <- atomfastResult{job: job, tracks: tracks, err: err}
-			case atomfastJobTrack:
-				track, err := l.client.FetchTrackPayload(ctx, job.trackID)
-				if err == nil {
-					err = l.storeTrack(ctx, track, job.author)
-				}
-				results <- atomfastResult{job: job, track: track, err: err}
-			}
-		}
-	}
-}
-
-func (l *atomfastLoader) runInitial(ctx context.Context, jobs chan<- atomfastJob, results <-chan atomfastResult) error {
-	l.logf("atomfast initial load: start")
-	count, lastImport, err := l.db.ImportHistoryStats(ctx, importHistorySourceAtomFast, l.dbType)
+func (feed archiveFeed) sync(stop <-chan struct{}) error {
+	// Adapt the session channel to net/http and database/sql at their boundary.
+	boundary, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go cancelOnSessionClose(stop, boundary.Done(), cancel)
+	records, err := feed.db.EnvironmentRecords(boundary, "archive-import", []string{feed.source}, database.WorkloadArchive)
 	if err != nil {
 		return err
 	}
-	latestID, latestAt, latestErr := l.db.LatestImportHistory(ctx, importHistorySourceAtomFast, l.dbType)
-	if latestErr != nil {
-		l.logf("atomfast latest import check failed: %v", latestErr)
-	}
-	l.logf("atomfast import history: %s", formatImportHistorySummary(count, lastImport, latestID, latestAt))
-	if count > 0 {
-		// We already imported AtomFast data once, so we skip the expensive
-		// full-history scan and rely on refresh polling instead.
-		l.logf("atomfast initial load: skipped (history already present; next refresh at %s)", nextPollAt(l.pollInterval))
-		return nil
-	}
-	for page := 1; ; page++ {
-		tracks, err := l.requestPage(ctx, jobs, results, page)
+	var progress archiveFeedProgress
+	if saved := records[feed.source]; saved != nil {
+		if err := json.Unmarshal(saved, &progress); err != nil {
+			return err
+		}
+	} else if feed.source == "Safecast" {
+		_, last, err := feed.db.ImportHistoryStats(boundary, importHistorySourceSafecast, feed.db.Driver)
 		if err != nil {
 			return err
 		}
-		if page == 1 && len(tracks) == 0 {
-			return fmt.Errorf("atomfast initial load: empty list on first page")
-		}
-		if len(tracks) == 0 {
-			break
-		}
-		for _, track := range tracks {
-			if _, _, err := l.processTrackIfNew(ctx, jobs, results, track); err != nil {
-				l.logf("atomfast initial track %s skipped: %v", track.ID, err)
-			}
-			if err := l.sleepBetween(ctx); err != nil {
-				return err
-			}
+		if !last.IsZero() {
+			progress.Watermark = last.Add(-48 * time.Hour)
 		}
 	}
-	l.logf("atomfast initial load: done")
-	return nil
-}
 
-func (l *atomfastLoader) runRefresh(ctx context.Context, jobs chan<- atomfastJob, results <-chan atomfastResult) error {
-	l.logf("atomfast refresh: start")
-	setImportStatus("AtomFast", "refresh")
-	const alreadySeenLimit = 5
-	stopPaging := false
-	alreadySeen := 0
-	pages := 0
-	totalImported := 0
-	var (
-		firstTrackID   string
-		lastTrackID    string
-		lastImported   string
-		lastImportedAt time.Time
-		seenIDs        []string
-	)
-	for page := 1; ; page++ {
-		tracks, err := l.requestPage(ctx, jobs, results, page)
+	retried := 0
+	for index := 0; index < len(progress.Retry) && retried < 10; {
+		retry := progress.Retry[index]
+		if retry.After.After(time.Now()) {
+			index++
+			continue
+		}
+		retried++
+		if err := feed.store(boundary, retry.Track); err != nil {
+			progress.Retry[index].Attempts++
+			delay := archivePollInterval << min(progress.Retry[index].Attempts, 6)
+			if delay > 24*time.Hour {
+				delay = 24 * time.Hour
+			}
+			progress.Retry[index].After = time.Now().Add(delay)
+			index++
+		} else {
+			progress.LastSaved = retry.Track.ID
+			progress.Retry = slices.Delete(progress.Retry, index, index+1)
+		}
+		if err := feed.saveProgress(boundary, progress); err != nil {
+			return err
+		}
+	}
+
+	for {
+		select {
+		case <-stop:
+			return nil
+		default:
+		}
+		tracks, err := feed.fetch(boundary, progress.Position)
 		if err != nil {
 			return err
 		}
-		if page == 1 && len(tracks) == 0 {
-			return fmt.Errorf("atomfast refresh: empty list on first page")
+		if progress.Position == 0 {
+			if len(tracks) == 0 {
+				return fmt.Errorf("empty first catalog page")
+			}
+			progress.Head = tracks[0].Updated
 		}
-		if len(tracks) == 0 {
-			break
+
+		// AtomCloud positions are offsets into a changing list. An overlap
+		// lets us verify the preceding page before moving any checkpoint.
+		for index := 1; index < len(tracks); index++ {
+			if tracks[index].Updated.After(tracks[index-1].Updated) {
+				return fmt.Errorf("catalog is out of chronological order")
+			}
 		}
-		pages++
-		if page == 1 {
-			firstTrackID = strings.TrimSpace(tracks[0].ID)
-			lastTrackID = strings.TrimSpace(tracks[len(tracks)-1].ID)
-			l.logf("atomfast refresh: received %d tracks (page=1, newest=%s, oldest=%s)", len(tracks), firstTrackID, lastTrackID)
+
+		step := 1
+		if feed.overlap {
+			step = len(tracks) - 1
+			if progress.Anchor != "" {
+				index := slices.IndexFunc(tracks, func(track archiveTrack) bool { return track.ID == progress.Anchor })
+				if index < 0 {
+					progress.Position, progress.Anchor = 0, ""
+					if err := feed.saveProgress(boundary, progress); err != nil {
+						return err
+					}
+					return fmt.Errorf("catalog moved; restarting from the newest page")
+				}
+				tracks = tracks[index+1:]
+			}
 		}
-		newCount := 0
+
+		finished := len(tracks) == 0 && (!feed.overlap || step <= 0)
 		for _, track := range tracks {
-			imported, alreadyImported, err := l.processTrackIfNew(ctx, jobs, results, track)
-			if err != nil {
-				l.logf("atomfast refresh track %s skipped: %v", track.ID, err)
+			select {
+			case <-stop:
+				return nil
+			default:
+			}
+			if track.Updated.Before(progress.Watermark) {
+				finished = true
+				break
+			}
+			if pending := slices.IndexFunc(progress.Retry, func(retry archiveRetry) bool { return retry.Track.ID == track.ID }); pending >= 0 {
+				progress.Retry[pending].Track = track
 				continue
 			}
-			if alreadyImported {
-				// AtomFast lists the newest tracks first; once we hit an already-imported
-				// record a few times we stop paging to avoid re-scanning the full history
-				// during every refresh cycle.
-				alreadySeen++
-				if len(seenIDs) < alreadySeenLimit {
-					seenIDs = append(seenIDs, strings.TrimSpace(track.ID))
-				}
-				if alreadySeen >= alreadySeenLimit {
-					stopPaging = true
-					break
-				}
-				continue
+			imported, err := feed.imported(boundary, track.ID)
+			if err != nil {
+				return err
 			}
 			if imported {
-				newCount++
-				totalImported++
-				lastImported = strings.TrimSpace(track.ID)
-				lastImportedAt = time.Now().UTC()
+				continue
 			}
-			if err := l.sleepBetween(ctx); err != nil {
+			if err := feed.store(boundary, track); err != nil {
+				if boundary.Err() != nil {
+					return boundary.Err()
+				}
+				log.Printf("%s track %s scheduled for retry: %v", feed.source, track.ID, err)
+				progress.Retry = append(progress.Retry, archiveRetry{Track: track, After: time.Now().Add(archivePollInterval)})
+			} else {
+				progress.LastSaved = track.ID
+			}
+		}
+		if finished || (feed.overlap && step == 0) {
+			resumedArchive := progress.Watermark.IsZero() || progress.Position != 0
+			if progress.Head.After(progress.Watermark) {
+				progress.Watermark = progress.Head
+			}
+			progress.Position, progress.Anchor = 0, ""
+			if err := feed.saveProgress(boundary, progress); err != nil {
 				return err
 			}
+			log.Printf("%s import: last saved track %s, %d retries pending", feed.source, progress.LastSaved, len(progress.Retry))
+			if resumedArchive {
+				// Check the head again on the next poll for arrivals during the scan.
+				log.Printf("%s import: catalog traversal complete", feed.source)
+			}
+			return nil
 		}
-		if stopPaging || newCount == 0 {
-			break
+		progress.Position += step
+		if feed.overlap && len(tracks) > 0 {
+			progress.Anchor = tracks[len(tracks)-1].ID
 		}
-	}
-	if stopPaging {
-		l.logf("atomfast refresh paused after %d already-imported tracks (%s); next refresh at %s", alreadySeen, strings.Join(seenIDs, ","), nextPollAt(l.pollInterval))
-	} else if totalImported == 0 {
-		l.logf("atomfast refresh found no new tracks (newest=%s, oldest=%s); next refresh at %s", firstTrackID, lastTrackID, nextPollAt(l.pollInterval))
-	} else {
-		l.logf("atomfast refresh imported %d tracks across %d pages; latest imported %s at %s; next refresh at %s", totalImported, pages, formatLatestSource(lastImported), formatLatestTime(lastImportedAt), nextPollAt(l.pollInterval))
-	}
-	l.logf("atomfast refresh: done")
-	setImportStatus("AtomFast", "idle")
-	return nil
-}
-
-func (l *atomfastLoader) processTrackIfNew(ctx context.Context, jobs chan<- atomfastJob, results <-chan atomfastResult, track atomfastimport.RecentTrack) (bool, bool, error) {
-	sourceTrackID := strings.TrimSpace(track.ID)
-	if sourceTrackID == "" {
-		return false, false, fmt.Errorf("empty track id")
-	}
-	storedTrackID := atomfastStoredTrackID(sourceTrackID)
-	history, found, err := l.db.FindImportHistory(ctx, importHistorySourceAtomFast, sourceTrackID, l.dbType)
-	if err != nil {
-		return false, false, err
-	}
-	if found {
-		if history.TrackID != "" {
-			logT(history.TrackID, "AtomFast", "skip already imported source %s", sourceTrackID)
-			return false, true, nil
-		}
-		logT(storedTrackID, "AtomFast", "skip already recorded source %s", sourceTrackID)
-		return false, true, nil
-	}
-	exists, err := l.db.TrackExists(ctx, storedTrackID, l.dbType)
-	if err != nil {
-		return false, false, err
-	}
-	if exists {
-		// Tracks that predate import_history should be re-imported once to
-		// capture metadata and establish a stable history record.
-		logT(storedTrackID, "AtomFast", "reimport existing track without history %s", sourceTrackID)
-		return true, false, l.requestTrack(ctx, jobs, results, sourceTrackID, track.Author)
-	}
-	if storedTrackID != "" && storedTrackID != sourceTrackID {
-		// Prefer the prefixed ID, but keep backward compatibility for older imports.
-		legacyExists, err := l.db.TrackExists(ctx, sourceTrackID, l.dbType)
-		if err != nil {
-			return false, false, err
-		}
-		if legacyExists {
-			// Legacy tracks without history should be re-imported and recorded.
-			logT(sourceTrackID, "AtomFast", "reimport legacy track without history %s (no prefix)", sourceTrackID)
-			return true, false, l.requestTrack(ctx, jobs, results, sourceTrackID, track.Author)
-		}
-	}
-	return true, false, l.requestTrack(ctx, jobs, results, sourceTrackID, track.Author)
-}
-
-func (l *atomfastLoader) requestPage(ctx context.Context, jobs chan<- atomfastJob, results <-chan atomfastResult, page int) ([]atomfastimport.RecentTrack, error) {
-	job := atomfastJob{kind: atomfastJobPage, page: page}
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case jobs <- job:
-	}
-
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case res := <-results:
-		if res.job.kind != atomfastJobPage {
-			return nil, fmt.Errorf("unexpected atomfast result kind")
-		}
-		return res.tracks, res.err
-	}
-}
-
-func (l *atomfastLoader) requestTrack(ctx context.Context, jobs chan<- atomfastJob, results <-chan atomfastResult, trackID, author string) error {
-	job := atomfastJob{kind: atomfastJobTrack, trackID: trackID, author: author}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case jobs <- job:
-	}
-
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case res := <-results:
-		if res.job.kind != atomfastJobTrack {
-			return fmt.Errorf("unexpected atomfast result kind")
-		}
-		return res.err
-	}
-}
-
-func (l *atomfastLoader) storeTrack(ctx context.Context, track atomfastimport.TrackPayload, author string) error {
-	if len(track.Markers) == 0 {
-		return fmt.Errorf("atomfast track %s empty", track.TrackID)
-	}
-
-	deviceName := strings.TrimSpace(track.DeviceName)
-	storedTrackID := atomfastStoredTrackID(track.TrackID)
-	_, finalTrackID, err := processAndStoreMarkers(track.Markers, storedTrackID, l.db, l.dbType)
-	if err != nil {
-		return err
-	}
-	// Record the upstream ID in the import history so later refreshes stay idempotent.
-	if err := l.db.EnsureImportHistory(ctx, importHistorySourceAtomFast, track.TrackID, finalTrackID, "imported", "", l.dbType); err != nil {
-		return err
-	}
-
-	if deviceName != "" {
-		logT(finalTrackID, "AtomFast", "device name: %s", deviceName)
-		if err := l.db.UpdateTrackDeviceName(ctx, finalTrackID, deviceName, l.dbType); err != nil {
+		if err := feed.saveProgress(boundary, progress); err != nil {
 			return err
 		}
 	}
-	if err := l.attachAtomFastUser(ctx, finalTrackID, author); err != nil {
-		return err
-	}
-	logT(finalTrackID, "AtomFast", "imported track %s", track.TrackID)
-	return nil
 }
 
-func (l *atomfastLoader) attachAtomFastUser(ctx context.Context, trackID, author string) error {
-	author = strings.TrimSpace(author)
-	if author == "" {
-		return nil
-	}
-	sourceID := strings.ToLower(author)
-	if sourceID == "" {
-		return nil
-	}
-	internalID, err := l.db.EnsureUserBySource(ctx, "atomfast", sourceID, author, l.dbType)
-	if err != nil {
-		return err
-	}
-	if internalID == "" {
-		return nil
-	}
-	logT(trackID, "AtomFast", "author: %s", author)
-	return l.db.EnsureTrackUser(ctx, trackID, internalID, "atomfast", l.dbType)
+func (feed archiveFeed) saveProgress(boundary context.Context, progress archiveFeedProgress) error {
+	return feed.db.SaveEnvironmentRecords(boundary, "archive-import", []database.EnvironmentRecord{{Key: feed.source, Payload: progress}})
 }
 
-func (l *atomfastLoader) ensureTrackDeviceLabel(ctx context.Context, sourceTrackID, storedTrackID string) error {
-	if strings.TrimSpace(storedTrackID) == "" {
-		storedTrackID = sourceTrackID
-	}
-	hasLabel, err := l.db.TrackHasDeviceName(ctx, storedTrackID, l.dbType)
-	if err != nil {
-		return err
-	}
-	if hasLabel {
-		return nil
-	}
-	deviceName, err := l.client.FetchDeviceLabel(ctx, sourceTrackID)
-	if err != nil {
-		return err
-	}
-	if deviceName == "" {
-		return nil
-	}
-	logT(storedTrackID, "AtomFast", "device name: %s", deviceName)
-	return l.db.UpdateTrackDeviceName(ctx, storedTrackID, deviceName, l.dbType)
-}
-
-func (l *atomfastLoader) sleepBetween(ctx context.Context) error {
-	if l.minDelay <= 0 && l.maxDelay <= 0 {
-		return nil
-	}
-	minDelay := l.minDelay
-	maxDelay := l.maxDelay
-	if maxDelay < minDelay {
-		maxDelay = minDelay
-	}
-	wait := minDelay
-	if maxDelay > minDelay {
-		span := maxDelay - minDelay
-		wait = minDelay + time.Duration(l.rng.Int63n(int64(span)+1))
-	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
-}
-
-// =====================
-// Safecast API loader
-// =====================
-
-// safecastAPILoader streams bGeigie imports from the Safecast API through the
-// existing parser so we can ingest new tracks without extra dependencies.
-type safecastAPILoader struct {
-	client       *safecastimport.Client
-	db           *database.Database
-	dbType       string
-	logf         func(string, ...any)
-	pollInterval time.Duration
-	minDelay     time.Duration
-	maxDelay     time.Duration
-	rng          *rand.Rand
-}
-
-type safecastAPIJobKind int
-
-const (
-	safecastAPIJobPage safecastAPIJobKind = iota
-	safecastAPIJobImport
-)
-
-type safecastAPIJob struct {
-	kind safecastAPIJobKind
-	page int
-	imp  safecastimport.Import
-}
-
-type safecastAPIResult struct {
-	job     safecastAPIJob
-	imports []safecastimport.Import
-	err     error
-}
-
-func startSafecastAPILoader(ctx context.Context, db *database.Database, dbType string, logf func(string, ...any), enabled bool) {
-	if !enabled {
-		logf("safecast api loader disabled: set -import safecast to enable")
-		setImportStatus("Safecast", "disabled")
-		return
-	}
-	setImportStatus("Safecast", "starting")
-
-	const (
-		defaultSafecastBaseURL      = "http://safecastapi-prd-010.baebmmfncu.us-west-2.elasticbeanstalk.com"
-		defaultSafecastDelayMin     = 500 * time.Millisecond
-		defaultSafecastDelayMax     = 1500 * time.Millisecond
-		defaultSafecastPollInterval = 30 * time.Minute
-	)
-
-	client := safecastimport.NewClient(safecastimport.Config{
-		BaseURL: defaultSafecastBaseURL,
-	})
-
-	loader := &safecastAPILoader{
-		client:       client,
-		db:           db,
-		dbType:       dbType,
-		logf:         logf,
-		pollInterval: defaultSafecastPollInterval,
-		minDelay:     defaultSafecastDelayMin,
-		maxDelay:     defaultSafecastDelayMax,
-		rng:          rand.New(rand.NewSource(time.Now().UnixNano())), // #nosec G404 -- retry jitter is not security-sensitive
-	}
-
-	go loader.run(ctx)
-}
-
-func (l *safecastAPILoader) run(ctx context.Context) {
-	jobs := make(chan safecastAPIJob)
-	results := make(chan safecastAPIResult)
-	go l.worker(ctx, jobs, results)
-
-	count, lastImport, err := l.db.ImportHistoryStats(ctx, importHistorySourceSafecast, l.dbType)
-	if err != nil {
-		l.logf("safecast api history check failed: %v", err)
-	} else {
-		latestID, latestAt, latestErr := l.db.LatestImportHistory(ctx, importHistorySourceSafecast, l.dbType)
-		if latestErr != nil {
-			l.logf("safecast latest import check failed: %v", latestErr)
-		}
-		l.logf("safecast import history: %s", formatImportHistorySummary(count, lastImport, latestID, latestAt))
-	}
-
-	backfill, err := l.needsBackfill(ctx)
-	if err != nil {
-		l.logf("safecast api backfill check failed: %v", err)
-	} else if backfill {
-		if err := l.runBackfill(ctx, jobs, results); err != nil {
-			l.logf("safecast api backfill stopped: %v", err)
-		}
-	}
-	// Run a refresh immediately so operators see new Safecast imports without
-	// waiting for the first poll interval tick.
-	if err := l.runRefresh(ctx, jobs, results); err != nil {
-		l.logf("safecast api refresh stopped: %v", err)
-	}
-
-	ticker := time.NewTicker(l.pollInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			l.logf("safecast api loader stopped")
-			return
-		case <-ticker.C:
-			if err := l.runRefresh(ctx, jobs, results); err != nil {
-				l.logf("safecast api refresh stopped: %v", err)
-			}
-		}
-	}
-}
-
-func (l *safecastAPILoader) needsBackfill(ctx context.Context) (bool, error) {
-	count, err := l.db.CountImportHistory(ctx, importHistorySourceSafecast, l.dbType)
-	if err != nil {
+func (feed archiveFeed) imported(boundary context.Context, id string) (bool, error) {
+	history, found, err := feed.db.FindImportHistory(boundary, strings.ToLower(feed.source), id, feed.db.Driver)
+	if err != nil || !found {
 		return false, err
 	}
-	return count == 0, nil
+	if history.Status == "skipped" {
+		return true, nil
+	}
+	return feed.db.TrackHasRawMarkers(boundary, history.TrackID)
 }
 
-func (l *safecastAPILoader) worker(ctx context.Context, jobs <-chan safecastAPIJob, results chan<- safecastAPIResult) {
+func (feed archiveFeed) store(boundary context.Context, track archiveTrack) error {
+	markers, err := feed.load(boundary, track)
+	if err != nil {
+		return err
+	}
+	if len(markers) == 0 {
+		return fmt.Errorf("empty track")
+	}
+	source := strings.ToLower(feed.source)
+	storedID := source + "-" + track.ID
+	history, found, err := feed.db.FindImportHistory(boundary, source, track.ID, feed.db.Driver)
+	if err != nil {
+		return err
+	}
+	if found && history.TrackID != "" {
+		storedID = history.TrackID
+	}
+	identity := source + ":" + track.ID
+	identities, err := feed.db.EnvironmentRecords(boundary, "archive-track-target", []string{identity}, database.WorkloadArchive)
+	if err != nil {
+		return err
+	}
+	if target := identities[identity]; target != nil {
+		if err := json.Unmarshal(target, &storedID); err != nil {
+			return err
+		}
+	} else {
+		existing, err := feed.db.TrackHasRawMarkers(boundary, storedID)
+		if err != nil {
+			return err
+		}
+		if !existing && !found {
+			matched, err := feed.db.DetectExistingTrackID(pickIdentityProbe(markers, 128), 10, feed.db.Driver)
+			if err != nil {
+				return err
+			}
+			if matched != "" {
+				storedID = matched
+			}
+		}
+		if err := feed.db.SaveEnvironmentRecords(boundary, "archive-track-target", []database.EnvironmentRecord{{Key: identity, Payload: storedID}}); err != nil {
+			return err
+		}
+	}
+	device := ""
+	if source == "safecast" {
+		device = archiveSafecastDevice(markers)
+	}
+	_, finalID, err := processAndStoreMarkersWithContextOptions(boundary, markers, storedID, feed.db, feed.db.Driver, false, database.WorkloadArchive)
+	if err != nil {
+		return err
+	}
+	if source == "safecast" && device != "" {
+		if err := feed.db.LabelSafecastDevice(boundary, finalID, device); err != nil {
+			return err
+		}
+	}
+	if err := feed.attach(boundary, track, finalID); err != nil {
+		return err
+	}
+	if err := feed.db.EnsureImportHistory(boundary, source, track.ID, finalID, "imported", "", feed.db.Driver); err != nil {
+		return err
+	}
+	logT(finalID, feed.source, "imported source %s", track.ID)
+	return nil
+}
+
+func atomFastFeed(store *database.Database, client *atomfastimport.Client) archiveFeed {
+	return archiveFeed{
+		source: "AtomFast", db: store, overlap: true,
+		fetch: func(boundary context.Context, offset int) ([]archiveTrack, error) {
+			rows, err := client.FetchCatalog(boundary, offset)
+			if err != nil {
+				return nil, err
+			}
+			tracks := make([]archiveTrack, len(rows))
+			for index, row := range rows {
+				if row.UploadedAt.IsZero() {
+					return nil, fmt.Errorf("AtomCloud track %s has no upload timestamp", row.ID)
+				}
+				tracks[index] = archiveTrack{ID: row.ID, Updated: row.UploadedAt, Author: row.Author}
+			}
+			return tracks, nil
+		},
+		load: func(boundary context.Context, track archiveTrack) ([]database.Marker, error) {
+			payload, err := client.FetchTrackPayload(boundary, track.ID)
+			return payload.Markers, err
+		},
+		attach: func(boundary context.Context, track archiveTrack, storedID string) error {
+			return attachArchiveUser(boundary, store, "atomfast", strings.ToLower(track.Author), track.Author, storedID)
+		},
+	}
+}
+
+func safecastFeed(store *database.Database, client *safecastimport.Client) archiveFeed {
+	return archiveFeed{
+		source: "Safecast", db: store,
+		fetch: func(boundary context.Context, page int) ([]archiveTrack, error) {
+			rows, err := client.FetchApprovedImports(boundary, page+1)
+			if err != nil {
+				return nil, err
+			}
+			tracks := make([]archiveTrack, len(rows))
+			for index, row := range rows {
+				tracks[index] = archiveTrack{ID: strconv.FormatInt(row.ID, 10), Updated: row.UpdatedAt, UserID: row.UserID, SourceURL: row.SourceURL}
+			}
+			return tracks, nil
+		},
+		load: func(boundary context.Context, track archiveTrack) ([]database.Marker, error) {
+			body, _, err := client.DownloadLogFile(boundary, track.SourceURL)
+			if err != nil {
+				return nil, err
+			}
+			markers, err := parseBGeigieLog(bytes.NewReader(body))
+			for index := range markers {
+				markers[index].Original.PublicDeviceID = true
+				markers[index].Original.Source = "safecast:" + track.ID
+			}
+			return markers, err
+		},
+		attach: func(boundary context.Context, track archiveTrack, storedID string) error {
+			if track.UserID <= 0 {
+				return nil
+			}
+			id := strconv.FormatInt(track.UserID, 10)
+			user, _, err := store.ResolveUserBySource(boundary, "safecast", id, store.Driver)
+			if err != nil {
+				return err
+			}
+			if user != "" {
+				return store.EnsureTrackUser(boundary, storedID, user, "safecast", store.Driver)
+			}
+			name := ""
+			profile, err := client.FetchUser(boundary, track.UserID)
+			if err != nil {
+				log.Printf("Safecast profile %d: %v", track.UserID, err)
+			} else if profile != nil {
+				name = profile.Name
+			}
+			return attachArchiveUser(boundary, store, "safecast", id, name, storedID)
+		},
+	}
+}
+
+func attachArchiveUser(boundary context.Context, db *database.Database, source, sourceID, name, track string) error {
+	if sourceID == "" {
+		return nil
+	}
+	user, err := db.EnsureUserBySource(boundary, source, sourceID, name, db.Driver)
+	if err != nil || user == "" {
+		return err
+	}
+	return db.EnsureTrackUser(boundary, track, user, source, db.Driver)
+}
+
+// Safecast instrument recovery
+
+func safecastDeviceName(marker database.Marker) string {
+	switch {
+	case strings.Contains(strings.ToLower(marker.Detector), "czechrad"),
+		strings.Contains(strings.ToLower(marker.DeviceName), "czechrad"):
+		return "CzechRad"
+	}
+	original := marker.Original
+	if marker.Environmental != nil && marker.Environmental.Original != nil {
+		original = marker.Environmental.Original
+	}
+	format := environment.Value(original).Format
+	switch {
+	case format == "CZRA1", strings.HasPrefix(format, "CZ") && strings.HasSuffix(format, "RDD"):
+		return "CzechRad"
+	case format == "BMRDD", format == "BNRDD", format == "BNXRDD":
+		return "bGeigie"
+	}
+	if strings.HasPrefix(strings.ToLower(marker.DeviceName), "bgeigie") ||
+		strings.HasPrefix(strings.ToLower(marker.Detector), "bgeigie") {
+		return "bGeigie"
+	}
+	return ""
+}
+
+func archiveSafecastDevice(markers []database.Marker) string {
+	device := ""
+	for _, marker := range markers {
+		detected := safecastDeviceName(marker)
+		if detected == "" {
+			continue
+		}
+		if device != "" && device != detected {
+			return ""
+		}
+		device = detected
+	}
+	return device
+}
+
+func startSafecastDeviceRecovery(stop <-chan struct{}, db *database.Database, client *safecastimport.Client) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		boundary, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go cancelOnSessionClose(stop, boundary.Done(), cancel)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			delay, err := recoverSafecastDevicePage(stop, boundary, db, client)
+			if err != nil {
+				log.Printf("Safecast device recovery: %v", err)
+				delay = time.Minute
+			}
+			select {
+			case <-stop:
+				return
+			case <-time.After(delay):
+			}
+		}
+	}()
+	return done
+}
+
+type safecastDeviceCursor struct {
+	Track    string
+	ReviewAt time.Time
+}
+
+func recoverSafecastDevicePage(stop <-chan struct{}, boundary context.Context, db *database.Database, client *safecastimport.Client) (time.Duration, error) {
+	const cursorKey = "v1"
+	stored, err := db.EnvironmentRecords(boundary, "safecast-device-sweep", []string{cursorKey}, database.WorkloadArchive)
+	if err != nil {
+		return 0, err
+	}
+	var cursor safecastDeviceCursor
+	if record := stored[cursorKey]; record != nil {
+		if err := json.Unmarshal(record, &cursor); err != nil {
+			return 0, err
+		}
+	}
+	if delay := time.Until(cursor.ReviewAt); delay > 0 {
+		return delay, nil
+	}
+	candidates, err := db.SafecastDeviceCandidates(boundary, cursor.Track, 24)
+	if err != nil {
+		return 0, err
+	}
+	for _, candidate := range candidates {
+		select {
+		case <-stop:
+			return 0, nil
+		default:
+		}
+		if err := recoverSafecastDevice(stop, boundary, db, client, candidate); err != nil {
+			return 0, err
+		}
+		cursor.Track = candidate.TrackID
+	}
+	if len(candidates) == 0 {
+		cursor = safecastDeviceCursor{ReviewAt: time.Now().Add(24 * time.Hour)}
+	}
+	err = db.SaveEnvironmentRecords(boundary, "safecast-device-sweep", []database.EnvironmentRecord{{Key: cursorKey, Payload: cursor}})
+	return time.Second, err
+}
+
+func recoverSafecastDevice(stop <-chan struct{}, boundary context.Context, db *database.Database, client *safecastimport.Client, candidate database.SafecastDeviceCandidate) error {
+	track := candidate.TrackID
+	previous, err := db.EnvironmentRecords(boundary, "safecast-device", []string{track}, database.WorkloadArchive)
+	if err != nil {
+		return err
+	}
+	var retryAt time.Time
+	if record := previous[track]; record != nil {
+		if err := json.Unmarshal(record, &retryAt); err != nil {
+			return err
+		}
+		if retryAt.IsZero() || retryAt.After(time.Now()) {
+			return nil
+		}
+	}
+
+	var cursor int64
+	var device string
+	needsLabel, genericBGeigie := false, false
 	for {
 		select {
-		case <-ctx.Done():
-			return
-		case job := <-jobs:
-			switch job.kind {
-			case safecastAPIJobPage:
-				imports, err := l.client.FetchApprovedImports(ctx, job.page)
-				results <- safecastAPIResult{job: job, imports: imports, err: err}
-			case safecastAPIJobImport:
-				err := l.storeImport(ctx, job.imp)
-				results <- safecastAPIResult{job: job, err: err}
-			}
+		case <-stop:
+			return nil
+		default:
 		}
-	}
-}
-
-func (l *safecastAPILoader) runBackfill(ctx context.Context, jobs chan<- safecastAPIJob, results <-chan safecastAPIResult) error {
-	l.logf("safecast api backfill: start")
-	page := 1
-	for {
-		imports, err := l.requestPage(ctx, jobs, results, page)
+		markers, err := db.EnvironmentMarkers(boundary, track, cursor, 100)
 		if err != nil {
 			return err
 		}
-		if len(imports) == 0 {
+		if len(markers) == 0 {
 			break
 		}
-		for _, imp := range imports {
-			if _, _, err := l.processImportIfNew(ctx, jobs, results, imp); err != nil {
-				l.logf("safecast api import %d skipped: %v", imp.ID, err)
-			}
-			if err := l.sleepBetween(ctx); err != nil {
-				return err
-			}
-		}
-		page++
-	}
-	l.logf("safecast api backfill: done")
-	return nil
-}
-
-func (l *safecastAPILoader) runRefresh(ctx context.Context, jobs chan<- safecastAPIJob, results <-chan safecastAPIResult) error {
-	l.logf("safecast api refresh: start")
-	setImportStatus("Safecast", "refresh")
-	const alreadySeenLimit = 5
-	page := 1
-	stopPaging := false
-	alreadySeen := 0
-	pages := 0
-	totalImported := 0
-	var (
-		firstImportID  string
-		lastImportID   string
-		lastImported   string
-		lastImportedAt time.Time
-		seenIDs        []string
-	)
-	for {
-		imports, err := l.requestPage(ctx, jobs, results, page)
-		if err != nil {
+		if err := db.HydrateEnvironment(boundary, markers); err != nil {
 			return err
 		}
-		if len(imports) == 0 {
-			break
+		for _, marker := range markers {
+			switch strings.ToLower(strings.TrimSpace(marker.DeviceName)) {
+			case "", "safecast", "unknown", "unknown device":
+				needsLabel = true
+			case "bgeigie":
+				genericBGeigie = true
+			}
+			if detected := safecastDeviceName(marker); detected != "" {
+				if device != "" && device != detected {
+					return db.SaveEnvironmentRecords(boundary, "safecast-device", []database.EnvironmentRecord{{Key: track, Payload: time.Time{}}})
+				}
+				device = detected
+			}
 		}
-		pages++
-		if page == 1 {
-			firstImportID = strconv.FormatInt(imports[0].ID, 10)
-			lastImportID = strconv.FormatInt(imports[len(imports)-1].ID, 10)
-			l.logf("safecast api refresh: received %d imports (page=1, newest=%s, oldest=%s)", len(imports), firstImportID, lastImportID)
+		cursor = markers[len(markers)-1].ID
+	}
+	retryAt = time.Time{}
+	if needsLabel && device == "" {
+		id := candidate.SourceID
+		if id == "" {
+			id = strings.TrimPrefix(track, "safecast-")
 		}
-		newFound := 0
-		for _, imp := range imports {
-			imported, stopPage, err := l.processImportIfNew(ctx, jobs, results, imp)
+		sourceID, err := strconv.ParseInt(id, 10, 64)
+		if err == nil && sourceID > 0 {
+			device, err = loadSafecastDevice(boundary, client, sourceID)
 			if err != nil {
-				l.logf("safecast api import %d skipped: %v", imp.ID, err)
-				continue
-			}
-			if stopPage {
-				// Safecast lists newest imports first; after several already-seen
-				// items we stop paging to avoid full history scans every refresh.
-				alreadySeen++
-				if len(seenIDs) < alreadySeenLimit {
-					seenIDs = append(seenIDs, strconv.FormatInt(imp.ID, 10))
-				}
-				if alreadySeen >= alreadySeenLimit {
-					stopPaging = true
-					break
-				}
-				continue
-			}
-			if imported {
-				newFound++
-				totalImported++
-				lastImported = strconv.FormatInt(imp.ID, 10)
-				lastImportedAt = time.Now().UTC()
-			}
-			if err := l.sleepBetween(ctx); err != nil {
-				return err
+				log.Printf("Safecast device for %s: %v", track, err)
+				retryAt = time.Now().Add(24 * time.Hour)
 			}
 		}
-		if stopPaging || newFound == 0 {
-			break
+	}
+	if (needsLabel && device != "") || (genericBGeigie && device == "CzechRad") {
+		if err := db.LabelSafecastDevice(boundary, track, device); err != nil {
+			return err
 		}
-		page++
 	}
-	if stopPaging {
-		l.logf("safecast api refresh paused after %d already-seen imports (%s); next refresh at %s", alreadySeen, strings.Join(seenIDs, ","), nextPollAt(l.pollInterval))
-	} else if totalImported == 0 {
-		l.logf("safecast api refresh found no new imports (newest=%s, oldest=%s); next refresh at %s", firstImportID, lastImportID, nextPollAt(l.pollInterval))
-	} else {
-		l.logf("safecast api refresh imported %d logs across %d pages; latest imported %s at %s; next refresh at %s", totalImported, pages, formatLatestSource(lastImported), formatLatestTime(lastImportedAt), nextPollAt(l.pollInterval))
-	}
-	l.logf("safecast api refresh: done")
-	setImportStatus("Safecast", "idle")
-	return nil
+	return db.SaveEnvironmentRecords(boundary, "safecast-device", []database.EnvironmentRecord{{Key: track, Payload: retryAt}})
 }
 
-func (l *safecastAPILoader) processImportIfNew(ctx context.Context, jobs chan<- safecastAPIJob, results <-chan safecastAPIResult, imp safecastimport.Import) (bool, bool, error) {
-	sourceID := strings.TrimSpace(strconv.FormatInt(imp.ID, 10))
-	if sourceID == "" {
-		return false, false, fmt.Errorf("empty safecast import id")
-	}
-	_, found, err := l.db.FindImportHistory(ctx, importHistorySourceSafecast, sourceID, l.dbType)
+func loadSafecastDevice(boundary context.Context, client *safecastimport.Client, id int64) (string, error) {
+	entry, err := client.FetchImport(boundary, id)
 	if err != nil {
-		return false, false, err
+		return "", err
 	}
-	if found {
-		return false, true, nil
-	}
-	if err := l.requestImport(ctx, jobs, results, imp); err != nil {
-		return false, false, err
-	}
-	return true, false, nil
-}
-
-func (l *safecastAPILoader) requestPage(ctx context.Context, jobs chan<- safecastAPIJob, results <-chan safecastAPIResult, page int) ([]safecastimport.Import, error) {
-	job := safecastAPIJob{kind: safecastAPIJobPage, page: page}
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case jobs <- job:
-	}
-
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case res := <-results:
-		if res.job.kind != safecastAPIJobPage {
-			return nil, fmt.Errorf("unexpected safecast result kind")
-		}
-		return res.imports, res.err
-	}
-}
-
-func (l *safecastAPILoader) requestImport(ctx context.Context, jobs chan<- safecastAPIJob, results <-chan safecastAPIResult, imp safecastimport.Import) error {
-	job := safecastAPIJob{kind: safecastAPIJobImport, imp: imp}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case jobs <- job:
-	}
-
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case res := <-results:
-		if res.job.kind != safecastAPIJobImport {
-			return fmt.Errorf("unexpected safecast result kind")
-		}
-		return res.err
-	}
-}
-
-func (l *safecastAPILoader) storeImport(ctx context.Context, imp safecastimport.Import) error {
-	sourceID := strconv.FormatInt(imp.ID, 10)
-	if strings.TrimSpace(sourceID) == "" {
-		return fmt.Errorf("safecast import id empty")
-	}
-	if strings.TrimSpace(imp.SourceURL) == "" {
-		return fmt.Errorf("safecast import %s missing source url", sourceID)
-	}
-
-	content, filename, err := l.client.DownloadLogFile(ctx, imp.SourceURL)
+	body, _, err := client.DownloadLogFile(boundary, entry.SourceURL)
 	if err != nil {
-		return err
+		return "", err
 	}
-
-	trackID := fmt.Sprintf("safecast-%s", sourceID)
-	markers, err := parseBGeigieLog(bytes.NewReader(content))
-	finalTrackID := trackID
-	deviceName := ""
-	if err == nil {
-		deviceName = markers[0].DeviceName
-		for index := range markers {
-			markers[index].Original.PublicDeviceID = true
-			markers[index].Original.Source = "safecast:" + sourceID
-		}
-		_, finalTrackID, err = processAndStoreMarkers(markers, trackID, l.db, l.dbType)
-	}
+	markers, err := parseBGeigieLog(bytes.NewReader(body))
 	if err != nil {
-		if isNoValidBGeigie(err) {
-			logT(trackID, "Safecast", "skip import %s: %v", sourceID, err)
-			if historyErr := l.db.EnsureImportHistory(ctx, importHistorySourceSafecast, sourceID, "", "skipped", err.Error(), l.dbType); historyErr != nil {
-				return historyErr
-			}
-		}
-		return err
+		return "", err
 	}
-
-	logT(finalTrackID, "Safecast", "device name: %s", deviceName)
-	if err := l.db.FillMissingTrackDeviceName(ctx, finalTrackID, deviceName, l.dbType); err != nil {
-		return err
-	}
-
-	if err := l.attachUser(ctx, imp, finalTrackID); err != nil {
-		return err
-	}
-
-	if err := l.db.EnsureImportHistory(ctx, importHistorySourceSafecast, sourceID, finalTrackID, "imported", "", l.dbType); err != nil {
-		return err
-	}
-
-	logT(finalTrackID, "Safecast", "imported source %s (%s)", sourceID, filename)
-
-	return nil
-}
-
-// isNoValidBGeigie checks for parser errors that should be marked as skipped so
-// the import history stops retrying known-invalid logs.
-func isNoValidBGeigie(err error) bool {
-	if err == nil {
-		return false
-	}
-	return strings.Contains(err.Error(), "no valid $BNRDD points")
-}
-
-func (l *safecastAPILoader) attachUser(ctx context.Context, imp safecastimport.Import, trackID string) error {
-	if imp.UserID <= 0 {
-		return nil
-	}
-	user, err := l.client.FetchUser(ctx, imp.UserID)
-	if err != nil {
-		l.logf("safecast api import %d: user fetch failed: %v", imp.ID, err)
-	}
-	userName := ""
-	if user != nil {
-		userName = strings.TrimSpace(user.Name)
-	}
-	internalID, err := l.db.EnsureUserBySource(ctx, "safecast", strconv.FormatInt(imp.UserID, 10), userName, l.dbType)
-	if err != nil {
-		return err
-	}
-	if internalID == "" {
-		return nil
-	}
-	if userName != "" {
-		logT(trackID, "Safecast", "user: %s (id=%d)", userName, imp.UserID)
-	}
-	return l.db.EnsureTrackUser(ctx, trackID, internalID, "safecast", l.dbType)
-}
-
-func (l *safecastAPILoader) sleepBetween(ctx context.Context) error {
-	if l.minDelay <= 0 && l.maxDelay <= 0 {
-		return nil
-	}
-	minDelay := l.minDelay
-	maxDelay := l.maxDelay
-	if maxDelay < minDelay {
-		maxDelay = minDelay
-	}
-	wait := minDelay
-	if maxDelay > minDelay {
-		span := maxDelay - minDelay
-		wait = minDelay + time.Duration(l.rng.Int63n(int64(span)+1))
-	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
+	return archiveSafecastDevice(markers), nil
 }
 
 // enqueueArchiveImport writes the uploaded tgz to a temporary file and processes it in the background.
@@ -7888,11 +7589,27 @@ func qrPngHandler(w http.ResponseWriter, r *http.Request) {
 // +НОВОЕ: dateFrom/dateTo (UNIX-seconds) диапазон времени.
 // Environmental map queries and WebSocket boundary
 
+func markerSpeedSelection(tags string) ([]database.SpeedRange, database.AircraftSelection) {
+	var ranges []database.SpeedRange
+	aircraft := database.AircraftUnfiltered
+	for _, tag := range strings.Split(tags, ",") {
+		if speedRange, known := speedCatalog[tag]; known {
+			ranges = append(ranges, database.SpeedRange(speedRange))
+			if tag == "plane" {
+				aircraft = database.AircraftInclude
+			} else if aircraft == database.AircraftUnfiltered {
+				aircraft = database.AircraftExclude
+			}
+		}
+	}
+	return ranges, aircraft
+}
+
 func airborneMatches(query url.Values) bool {
 	return query.Get("airborne") == "1"
 }
 
-func airborneMarkers(request *http.Request, zoom int, playback bool) ([]database.Marker, error) {
+func airborneMarkers(store *database.Database, request *http.Request, zoom int, playback bool) ([]database.Marker, error) {
 	query := request.URL.Query()
 	number := func(key string) float64 {
 		number, _ := strconv.ParseFloat(query.Get(key), 64)
@@ -7903,7 +7620,7 @@ func airborneMarkers(request *http.Request, zoom int, playback bool) ([]database
 		return value
 	}
 	bounds := database.Bounds{MinLat: number("minLat"), MaxLat: number("maxLat"), MinLon: number("minLon"), MaxLon: number("maxLon")}
-	markers, err := db.EnvironmentAirborne(request.Context(), query.Get("trackID"), bounds, timestamp("dateFrom"), timestamp("dateTo"), 25000)
+	markers, err := store.EnvironmentAirborne(request.Context(), query.Get("trackID"), bounds, timestamp("dateFrom"), timestamp("dateTo"), 25000)
 	if err != nil {
 		return nil, err
 	}
@@ -7928,7 +7645,7 @@ func airborneMarkers(request *http.Request, zoom int, playback bool) ([]database
 	}
 	if query.Get("include") == "environment" {
 		for start := 0; start < len(markers); start += 100 {
-			if err := db.HydrateEnvironment(request.Context(), markers[start:min(start+100, len(markers))]); err != nil {
+			if err := store.HydrateEnvironment(request.Context(), markers[start:min(start+100, len(markers))]); err != nil {
 				return nil, err
 			}
 		}
@@ -7937,12 +7654,13 @@ func airborneMarkers(request *http.Request, zoom int, playback bool) ([]database
 }
 
 type environmentMessage struct {
-	Event  string           `json:"event"`
-	Marker *database.Marker `json:"marker,omitempty"`
-	Error  string           `json:"error,omitempty"`
+	Event   string               `json:"event"`
+	Marker  *database.Marker     `json:"marker,omitempty"`
+	Summary *markerStreamSummary `json:"summary,omitempty"`
+	Error   string               `json:"error,omitempty"`
 }
 
-func websocketEnvironmentHandler() http.Handler {
+func websocketEnvironmentHandler(store *database.Database) http.Handler {
 	return websocket.Server{
 		Handshake: func(config *websocket.Config, request *http.Request) error {
 			origin, err := websocket.Origin(config, request)
@@ -7958,8 +7676,12 @@ func websocketEnvironmentHandler() http.Handler {
 			_ = connection.SetWriteDeadline(time.Now().Add(45 * time.Second))
 			request := connection.Request()
 			query := request.URL.Query()
+			if query.Has("speeds") {
+				streamFilteredMarkersWebSocket(store, connection, request)
+				return
+			}
 			zoom := parseMarkerStreamZoom(query.Get("zoom"))
-			markers, err := airborneMarkers(request, zoom, query.Get("playback") == "1")
+			markers, err := airborneMarkers(store, request, zoom, query.Get("playback") == "1")
 			if err != nil {
 				_ = websocket.JSON.Send(connection, environmentMessage{Event: "error", Error: "airborne lookup failed"})
 				return
@@ -7974,6 +7696,70 @@ func websocketEnvironmentHandler() http.Handler {
 	}
 }
 
+func streamFilteredMarkersWebSocket(store *database.Database, connection *websocket.Conn, request *http.Request) {
+	// A send failure terminates the SQL boundary and its streaming channels.
+	boundary, cancel := context.WithCancel(request.Context())
+	defer cancel()
+
+	query := request.URL.Query()
+	zoom := parseMarkerStreamZoom(query.Get("zoom"))
+	minLat, _ := strconv.ParseFloat(query.Get("minLat"), 64)
+	minLon, _ := strconv.ParseFloat(query.Get("minLon"), 64)
+	maxLat, _ := strconv.ParseFloat(query.Get("maxLat"), 64)
+	maxLon, _ := strconv.ParseFloat(query.Get("maxLon"), 64)
+	dateFrom, _ := strconv.ParseInt(query.Get("dateFrom"), 10, 64)
+	dateTo, _ := strconv.ParseInt(query.Get("dateTo"), 10, 64)
+	ranges, aircraft := markerSpeedSelection(query.Get("speeds"))
+	if len(ranges) == 0 {
+		_ = websocket.JSON.Send(connection, environmentMessage{Event: "done"})
+		return
+	}
+
+	var markers <-chan database.Marker
+	var failures <-chan error
+	var summaries <-chan markerStreamSummary
+	if query.Get("playback") == "1" {
+		markers, failures = store.StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
+			boundary, zoom, minLat, minLon, maxLat, maxLon, dateFrom, dateTo, ranges, store.Driver, aircraft)
+	} else {
+		markers, failures = store.StreamMarkersByZoomBoundsSpeed(
+			boundary, zoom, minLat, minLon, maxLat, maxLon, ranges, store.Driver, aircraft)
+		markers, summaries = summarizeMarkerStream(boundary, markers, parseMarkerStreamVisibleBounds(query))
+		markers = aggregateMarkers(boundary, markers, nil, zoom)
+	}
+	for markers != nil || failures != nil {
+		select {
+		case <-boundary.Done():
+			return
+		case failure, open := <-failures:
+			if !open {
+				failures = nil
+			} else if failure != nil {
+				log.Printf("stream filtered markers: %v", failure)
+				_ = websocket.JSON.Send(connection, environmentMessage{Event: "error", Error: "marker lookup failed"})
+				return
+			}
+		case marker, open := <-markers:
+			if !open {
+				markers = nil
+				continue
+			}
+			_ = connection.SetWriteDeadline(time.Now().Add(45 * time.Second))
+			if err := websocket.JSON.Send(connection, environmentMessage{Event: "marker", Marker: &marker}); err != nil {
+				return
+			}
+		}
+	}
+	if summaries != nil {
+		if summary, open := <-summaries; open {
+			if err := websocket.JSON.Send(connection, environmentMessage{Event: "meta", Summary: &summary}); err != nil {
+				return
+			}
+		}
+	}
+	_ = websocket.JSON.Send(connection, environmentMessage{Event: "done"})
+}
+
 func hydrateMapEnvironment(ctx context.Context, markers []database.Marker) error {
 	for start := 0; start < len(markers); start += 100 {
 		if err := db.HydrateEnvironment(ctx, markers[start:min(start+100, len(markers))]); err != nil {
@@ -7986,7 +7772,7 @@ func hydrateMapEnvironment(ctx context.Context, markers []database.Marker) error
 func getMarkersHandler(w http.ResponseWriter, r *http.Request) {
 	if airborneMatches(r.URL.Query()) {
 		zoom := parseMarkerStreamZoom(r.URL.Query().Get("zoom"))
-		markers, err := airborneMarkers(r, zoom, false)
+		markers, err := airborneMarkers(db, r, zoom, false)
 		if err != nil {
 			http.Error(w, "Airborne marker lookup failed", http.StatusInternalServerError)
 			return
@@ -8009,14 +7795,7 @@ func getMarkersHandler(w http.ResponseWriter, r *http.Request) {
 	trackID := q.Get("trackID")
 
 	// ----- ✈️🚗🚶 фильтр скорости  ---------------------------------
-	var sr []database.SpeedRange
-	if s := q.Get("speeds"); s != "" {
-		for _, tag := range strings.Split(s, ",") {
-			if r, ok := speedCatalog[tag]; ok {
-				sr = append(sr, database.SpeedRange(r))
-			}
-		}
-	}
+	sr, aircraft := markerSpeedSelection(q.Get("speeds"))
 	if len(sr) == 0 && q.Get("speeds") != "" { // все выключены
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte("[]"))
@@ -8044,12 +7823,12 @@ func getMarkersHandler(w http.ResponseWriter, r *http.Request) {
 		markers, err = db.GetMarkersByTrackIDZoomBoundsSpeed(
 			ctx,
 			trackID, zoom, minLat, minLon, maxLat, maxLon,
-			dateFrom, dateTo, sr, *dbType)
+			dateFrom, dateTo, sr, *dbType, aircraft)
 	} else {
 		markers, err = db.GetMarkersByZoomBoundsSpeed(
 			ctx,
 			zoom, minLat, minLon, maxLat, maxLon,
-			dateFrom, dateTo, sr, *dbType)
+			dateFrom, dateTo, sr, *dbType, aircraft)
 	}
 	if err != nil {
 		http.Error(w, "Error fetching markers", http.StatusInternalServerError)
@@ -8090,7 +7869,7 @@ func getMarkersHandler(w http.ResponseWriter, r *http.Request) {
 // first track buffer is ready, avoiding a full-buffer wait in the browser.
 func streamPlaybackHandler(w http.ResponseWriter, r *http.Request) {
 	if airborneMatches(r.URL.Query()) {
-		markers, err := airborneMarkers(r, 0, true)
+		markers, err := airborneMarkers(db, r, 0, true)
 		if err != nil {
 			http.Error(w, "Airborne marker lookup failed", http.StatusInternalServerError)
 			return
@@ -8116,14 +7895,7 @@ func streamPlaybackHandler(w http.ResponseWriter, r *http.Request) {
 	maxLon, _ := strconv.ParseFloat(q.Get("maxLon"), 64)
 
 	// ----- speed filter ----------------------------------------------------
-	var sr []database.SpeedRange
-	if s := q.Get("speeds"); s != "" {
-		for _, tag := range strings.Split(s, ",") {
-			if r, ok := speedCatalog[tag]; ok {
-				sr = append(sr, database.SpeedRange(r))
-			}
-		}
-	}
+	sr, aircraft := markerSpeedSelection(q.Get("speeds"))
 	if len(sr) == 0 && q.Get("speeds") != "" {
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		return
@@ -8146,7 +7918,7 @@ func streamPlaybackHandler(w http.ResponseWriter, r *http.Request) {
 	stream, errCh := db.StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 		ctx,
 		zoom, minLat, minLon, maxLat, maxLon,
-		dateFrom, dateTo, sr, *dbType)
+		dateFrom, dateTo, sr, *dbType, aircraft)
 
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -8391,7 +8163,7 @@ func mapMarkerStreamZoom(zoom int) int {
 func streamMarkersHandler(w http.ResponseWriter, r *http.Request) {
 	if airborneMatches(r.URL.Query()) {
 		zoom := parseMarkerStreamZoom(r.URL.Query().Get("zoom"))
-		markers, err := airborneMarkers(r, zoom, false)
+		markers, err := airborneMarkers(db, r, zoom, false)
 		if err != nil {
 			http.Error(w, "Airborne marker lookup failed", http.StatusInternalServerError)
 			return
@@ -8432,14 +8204,7 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request) {
 	liveOnly := parseBool(q.Get("liveOnly"))
 
 	// ----- speed filter ----------------------------------------------------
-	var sr []database.SpeedRange
-	if s := q.Get("speeds"); s != "" {
-		for _, tag := range strings.Split(s, ",") {
-			if r, ok := speedCatalog[tag]; ok {
-				sr = append(sr, database.SpeedRange(r))
-			}
-		}
-	}
+	sr, aircraft := markerSpeedSelection(q.Get("speeds"))
 	if len(sr) == 0 && q.Get("speeds") != "" {
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprint(w, "event: done\ndata: end\n\n")
@@ -8475,13 +8240,13 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request) {
 	if !liveOnly {
 		if trackID != "" {
 			if len(sr) > 0 {
-				baseSrc, errCh = db.StreamMarkersByTrackIDZoomBoundsSpeed(ctx, trackID, trackStreamZoom, minLat, minLon, maxLat, maxLon, sr, *dbType)
+				baseSrc, errCh = db.StreamMarkersByTrackIDZoomBoundsSpeed(ctx, trackID, trackStreamZoom, minLat, minLon, maxLat, maxLon, sr, *dbType, aircraft)
 			} else {
 				baseSrc, errCh = db.StreamMarkersByTrackIDZoomAndBounds(ctx, trackID, trackStreamZoom, minLat, minLon, maxLat, maxLon, *dbType)
 			}
 		} else {
 			if len(sr) > 0 {
-				baseSrc, errCh = db.StreamMarkersByZoomBoundsSpeed(ctx, mapStreamZoom, minLat, minLon, maxLat, maxLon, sr, *dbType)
+				baseSrc, errCh = db.StreamMarkersByZoomBoundsSpeed(ctx, mapStreamZoom, minLat, minLon, maxLat, maxLon, sr, *dbType, aircraft)
 			} else {
 				baseSrc, errCh = db.StreamMarkersByZoomAndBounds(ctx, mapStreamZoom, minLat, minLon, maxLat, maxLon, *dbType)
 			}
@@ -9467,14 +9232,26 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 	analyticsService.Start(analyticsCtx)
 
 	importers := parseImportSelection(*importSourcesFlag)
-	// Importers run independently, so we launch them in parallel to keep startup
-	// responsive while each upstream source is polled sequentially.
+	importStop := make(chan struct{})
+	safecastHTTP, safecastHTTPDone := importhttp.NewClient(importStop, time.Second)
+	safecastClient := safecastimport.NewClient(safecastimport.Config{HTTPClient: safecastHTTP})
+	var importWorkers []<-chan struct{}
+	importWorkers = append(importWorkers, safecastHTTPDone, startSafecastDeviceRecovery(importStop, db, safecastClient))
+	atomFastClient := atomfastimport.NewClient(atomfastimport.Config{PageLimit: 100})
 	if importers.AtomFast {
-		go startAtomFastLoader(context.Background(), db, driverName, log.Printf, true)
+		atomFastHTTP, atomFastHTTPDone := importhttp.NewClient(importStop, time.Second)
+		atomFastClient = atomfastimport.NewClient(atomfastimport.Config{PageLimit: 100, HTTPClient: atomFastHTTP})
+		importWorkers = append(importWorkers, startArchiveFeed(importStop, atomFastFeed(db, atomFastClient)), atomFastHTTPDone)
 	}
 	if importers.Safecast {
-		go startSafecastAPILoader(context.Background(), db, driverName, log.Printf, true)
+		importWorkers = append(importWorkers, startArchiveFeed(importStop, safecastFeed(db, safecastClient)))
 	}
+	defer func() {
+		close(importStop)
+		for _, worker := range importWorkers {
+			<-worker
+		}
+	}()
 
 	remoteURL := strings.TrimSpace(*importTGZURLFlag)
 	localArchive := strings.TrimSpace(*importTGZFileFlag)
@@ -9576,7 +9353,7 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 		radius := math.Max(20, math.Min(50, *environmentSnowRadius))
 		environmentDone := enrichment.Start(environmentStop, db, enrichment.Config{
 			Providers: environment.Providers{Archive: *environmentWeatherArchive, Forecast: *environmentWeatherForecast, Elevation: *environmentElevation, APIKey: os.Getenv("CHICHA_WEATHER_API_KEY"), Client: &http.Client{Timeout: 20 * time.Second}},
-			Live:      *safecastRealtimeEnabled, Radius: radius, Geoid: geoid, Log: log.Printf, Recover: func(track string) error { return recoverUpstream(db, track) },
+			Live:      *safecastRealtimeEnabled, Radius: radius, Geoid: geoid, Log: log.Printf, Recover: func(track string) error { return recoverUpstream(db, track, safecastClient, atomFastClient) },
 		})
 		defer func() {
 			close(environmentStop)
@@ -9584,7 +9361,7 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 		}()
 
 	}
-	http.Handle("/ws/environment", websocketEnvironmentHandler())
+	http.Handle("/ws/environment", websocketEnvironmentHandler(db))
 	http.HandleFunc("/get_markers", getMarkersHandler)
 	http.HandleFunc("/stream_playback", streamPlaybackHandler)
 	http.HandleFunc("/stream_markers", streamMarkersHandler)

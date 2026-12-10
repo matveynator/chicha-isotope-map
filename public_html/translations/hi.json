@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "उड़ान में",
   "api_example_archive_desc": "JSON संग्रह सक्षम होने पर सभी प्रकाशित .json फ़ाइलों वाला tgz पैकेज डाउनलोड करता है।",
   "api_example_archive_link": "साप्ताहिक संग्रह डाउनलोड करें",
   "api_example_archive_note": "संग्रह बंद होने पर सर्वर HTTP 404 Not Found लौटाता है।",

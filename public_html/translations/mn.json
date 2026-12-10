@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "Агаарт",
   "api_example_archive_desc": "Сервер JSON архивыг идэвхжүүлсэн үед нийтлэгдсэн бүх .json файлыг агуулсан tgz багцыг татна.",
   "api_example_archive_link": "Долоо хоногийн архив татах",
   "api_example_archive_note": "Архив идэвхгүй бол сервер HTTP 404 Not Found буцаана.",

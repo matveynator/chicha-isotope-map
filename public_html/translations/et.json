@@ -1,5 +1,4 @@
 {
-  "filter_airborne": "Õhus",
   "api_example_archive_desc": "Laadib alla tgz-paketi kõigi avaldatud .json-failidega, kui serveris on JSON-arhiiv lubatud.",
   "api_example_archive_link": "Laadi nädalaarhiiv alla",
   "api_example_archive_note": "Kui arhiivid on keelatud, tagastab server HTTP 404 Not Found.",

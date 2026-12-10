@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math/rand"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -15,9 +14,10 @@ import (
 // Config collects Safecast API options so callers can stay explicit about
 // endpoints and timeouts without scattering defaults throughout the code.
 type Config struct {
-	BaseURL   string
-	Timeout   time.Duration
-	UserAgent string
+	BaseURL    string
+	Timeout    time.Duration
+	UserAgent  string
+	HTTPClient *http.Client
 }
 
 // Client wraps the Safecast API endpoints with a lean HTTP client so the
@@ -26,10 +26,6 @@ type Client struct {
 	baseURL    string
 	userAgent  string
 	httpClient *http.Client
-	rng        *rand.Rand
-	userAgents []string
-	platforms  []string
-	languages  []string
 }
 
 // NewClient builds a Safecast API client while normalizing defaults so every
@@ -37,7 +33,7 @@ type Client struct {
 func NewClient(cfg Config) *Client {
 	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	if base == "" {
-		base = "http://safecastapi-prd-010.baebmmfncu.us-west-2.elasticbeanstalk.com"
+		base = "https://api.safecast.org"
 	}
 	timeout := cfg.Timeout
 	if timeout <= 0 {
@@ -45,21 +41,13 @@ func NewClient(cfg Config) *Client {
 	}
 	agent := strings.TrimSpace(cfg.UserAgent)
 	if agent == "" {
-		agent = "Mozilla/5.0 (compatible; ChichaIsotopeMap/1.0; +https://github.com/matveynator/chicha-isotope-map)"
+		agent = "ChichaIsotopeMap/1.0 (+https://github.com/matveynator/chicha-isotope-map)"
 	}
-	// Header rotation and request pacing do not protect secrets or identifiers.
-	rng := rand.New(rand.NewSource(time.Now().UnixNano())) // #nosec G404 -- non-security scheduling randomness
-	return &Client{
-		baseURL:   base,
-		userAgent: agent,
-		httpClient: &http.Client{
-			Timeout: timeout,
-		},
-		rng:        rng,
-		userAgents: defaultUserAgents(),
-		platforms:  defaultPlatforms(),
-		languages:  defaultLanguages(),
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: timeout}
 	}
+	return &Client{baseURL: base, userAgent: agent, httpClient: httpClient}
 }
 
 // Import captures the minimal Safecast API fields we need to download and
@@ -84,6 +72,7 @@ type importRaw struct {
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 	Status    string    `json:"status"`
+	Approved  bool      `json:"approved"`
 }
 
 // FetchApprovedImports pulls the latest approved imports in descending order
@@ -92,14 +81,14 @@ func (c *Client) FetchApprovedImports(ctx context.Context, page int) ([]Import, 
 	if page <= 0 {
 		page = 1
 	}
-	endpoint, err := url.Parse(c.baseURL + "/en-US/bgeigie_imports")
+	endpoint, err := url.Parse(c.baseURL + "/en-US/bgeigie_imports.json")
 	if err != nil {
 		return nil, fmt.Errorf("parse base url: %w", err)
 	}
 	query := endpoint.Query()
 	query.Set("by_status", "done")
 	query.Set("status", "approved")
-	query.Set("order", "created_at desc")
+	query.Set("order", "updated_at desc")
 	query.Set("page", strconv.Itoa(page))
 	endpoint.RawQuery = query.Encode()
 
@@ -108,7 +97,7 @@ func (c *Client) FetchApprovedImports(ctx context.Context, page int) ([]Import, 
 		return nil, fmt.Errorf("create request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
-	c.applyRandomHeaders(req)
+	req.Header.Set("User-Agent", c.userAgent)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -125,8 +114,17 @@ func (c *Client) FetchApprovedImports(ctx context.Context, page int) ([]Import, 
 		return nil, fmt.Errorf("decode imports: %w", err)
 	}
 
+	if raw == nil {
+		return nil, fmt.Errorf("Safecast returned a null import list")
+	}
 	imports := make([]Import, 0, len(raw))
 	for _, item := range raw {
+		if item.ID <= 0 || item.UpdatedAt.IsZero() {
+			return nil, fmt.Errorf("Safecast returned an invalid import record")
+		}
+		if !item.Approved || item.Status != "done" {
+			return nil, fmt.Errorf("Safecast returned a track that is not approved and done")
+		}
 		imports = append(imports, Import{
 			ID:        item.ID,
 			SourceURL: strings.TrimSpace(item.Source.URL),
@@ -159,7 +157,7 @@ func (c *Client) FetchUser(ctx context.Context, userID int64) (*User, error) {
 		return nil, fmt.Errorf("create user request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
-	c.applyRandomHeaders(req)
+	req.Header.Set("User-Agent", c.userAgent)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -182,90 +180,6 @@ func (c *Client) FetchUser(ctx context.Context, userID int64) (*User, error) {
 	return &user, nil
 }
 
-// applyRandomHeaders rotates browser-like headers so Safecast requests avoid a
-// static fingerprint while staying readable to upstream services.
-func (c *Client) applyRandomHeaders(req *http.Request) {
-	if req == nil {
-		return
-	}
-	userAgent := c.userAgent
-	if len(c.userAgents) > 0 {
-		userAgent = c.userAgents[c.rng.Intn(len(c.userAgents))]
-	}
-	platform := ""
-	if len(c.platforms) > 0 {
-		platform = c.platforms[c.rng.Intn(len(c.platforms))]
-	}
-	lang := ""
-	if len(c.languages) > 0 {
-		lang = c.languages[c.rng.Intn(len(c.languages))]
-	}
-
-	if userAgent != "" {
-		req.Header.Set("User-Agent", userAgent)
-	}
-	if platform != "" {
-		req.Header.Set("Sec-CH-UA-Platform", fmt.Sprintf("%q", platform))
-		req.Header.Set("Sec-CH-UA-Mobile", "?0")
-	}
-	if lang != "" {
-		req.Header.Set("Accept-Language", lang)
-	}
-
-	req.Header.Set("Cache-Control", "no-cache")
-	req.Header.Set("Pragma", "no-cache")
-	req.Header.Set("X-Request-Id", randomToken(c.rng, 12))
-}
-
-// randomToken returns a short random string so each request is unique even when
-// the header pool repeats, keeping request fingerprints diverse.
-func randomToken(rng *rand.Rand, length int) string {
-	const letters = "abcdefghijklmnopqrstuvwxyz0123456789"
-	if length <= 0 {
-		length = 8
-	}
-	out := make([]byte, length)
-	for i := range out {
-		out[i] = letters[rng.Intn(len(letters))]
-	}
-	return string(out)
-}
-
-// defaultUserAgents keeps a small pool of real-world browsers so the API stays
-// compatible with Safecast's edge filters without adding new dependencies.
-func defaultUserAgents() []string {
-	return []string{
-		"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-		"Mozilla/5.0 (Windows NT 11.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
-		"Mozilla/5.0 (Macintosh; Intel Mac OS X 13_6) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15",
-		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
-		"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0",
-	}
-}
-
-// defaultPlatforms keeps OS hints aligned with the UA pool so headers remain consistent.
-func defaultPlatforms() []string {
-	return []string{
-		"Windows",
-		"Windows",
-		"macOS",
-		"Linux",
-		"Windows",
-	}
-}
-
-// defaultLanguages rotates common Accept-Language headers without forcing
-// locale-specific content from the API.
-func defaultLanguages() []string {
-	return []string{
-		"en-US,en;q=0.9",
-		"en-GB,en;q=0.9",
-		"ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
-		"en-US,en;q=0.8,ru;q=0.6",
-		"en-US,en;q=0.8,de;q=0.5",
-	}
-}
-
 // FetchImport retrieves the original log reference for a known upstream ID.
 func (c *Client) FetchImport(ctx context.Context, id int64) (Import, error) {
 	endpoint := fmt.Sprintf("%s/en-US/bgeigie_imports/%d.json", c.baseURL, id)
@@ -274,6 +188,7 @@ func (c *Client) FetchImport(ctx context.Context, id int64) (Import, error) {
 		return Import{}, err
 	}
 	request.Header.Set("Accept", "application/json")
+	request.Header.Set("User-Agent", c.userAgent)
 	response, err := c.httpClient.Do(request)
 	if err != nil {
 		return Import{}, err

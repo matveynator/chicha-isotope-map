@@ -29,6 +29,39 @@ func appendSpeedRangeClause(sb *strings.Builder, args *[]interface{}, speedRange
 	sb.WriteString(")")
 }
 
+type AircraftSelection uint8
+
+const (
+	AircraftUnfiltered AircraftSelection = iota
+	AircraftInclude
+	AircraftExclude
+)
+
+// Aircraft membership is projected by the enrichment worker so map reads never
+// have to scan raw measurements or request terrain.
+func appendMarkerSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []SpeedRange, dbType string, aircraft []AircraftSelection) {
+	if len(aircraft) == 0 || aircraft[0] == AircraftUnfiltered {
+		appendSpeedRangeClause(sb, args, ranges, dbType)
+		return
+	}
+	qualified := "SELECT record_key FROM environment_records WHERE kind='plane-agl' AND payload='true'"
+	if dbType == "clickhouse" {
+		qualified = "SELECT record_key FROM environment_records WHERE kind='plane-agl' GROUP BY record_key HAVING argMax(payload,version)='true'"
+	}
+	if aircraft[0] == AircraftInclude {
+		sb.WriteString(" AND (trackID IN (" + qualified + ")")
+		if len(ranges) > 0 {
+			sb.WriteString(" OR (1=1")
+			appendSpeedRangeClause(sb, args, ranges, dbType)
+			sb.WriteString(")")
+		}
+		sb.WriteString(")")
+		return
+	}
+	appendSpeedRangeClause(sb, args, ranges, dbType)
+	sb.WriteString(" AND trackID NOT IN (" + qualified + ")")
+}
+
 // StreamMarkersByZoomAndBounds streams markers row by row through a channel.
 // It avoids loading large result sets into memory and stops when the context is done.
 func (db *Database) StreamMarkersByZoomAndBounds(ctx context.Context, zoom int, minLat, minLon, maxLat, maxLon float64, dbType string) (<-chan Marker, <-chan error) {
@@ -97,7 +130,7 @@ func (db *Database) StreamMarkersByZoomAndBounds(ctx context.Context, zoom int, 
 
 // StreamMarkersByZoomBoundsSpeed streams markers for the current viewport and speed filters.
 // It mirrors GetMarkersByZoomBoundsSpeed but keeps memory usage low for large tiles.
-func (db *Database) StreamMarkersByZoomBoundsSpeed(ctx context.Context, zoom int, minLat, minLon, maxLat, maxLon float64, speedRanges []SpeedRange, dbType string) (<-chan Marker, <-chan error) {
+func (db *Database) StreamMarkersByZoomBoundsSpeed(ctx context.Context, zoom int, minLat, minLon, maxLat, maxLon float64, speedRanges []SpeedRange, dbType string, aircraft ...AircraftSelection) (<-chan Marker, <-chan error) {
 	out := make(chan Marker)
 	errCh := make(chan error, 1)
 
@@ -116,7 +149,7 @@ func (db *Database) StreamMarkersByZoomBoundsSpeed(ctx context.Context, zoom int
 		args = append(args, minLat, maxLat)
 		sb.WriteString(" AND lon BETWEEN " + placeholder(dbType, len(args)+1) + " AND " + placeholder(dbType, len(args)+2))
 		args = append(args, minLon, maxLon)
-		appendSpeedRangeClause(&sb, &args, speedRanges, dbType)
+		appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft)
 
 		query := formatSQL(`
                 SELECT id, doseRate, date, lon, lat, countRate, zoom, speed, trackID,
@@ -229,7 +262,7 @@ func (db *Database) StreamMarkersByTrackIDZoomAndBounds(ctx context.Context, tra
 
 // StreamMarkersByTrackIDZoomBoundsSpeed streams markers for a single track with speed filters.
 // Keeping the speed filter in SQL avoids client-side work on large tracks.
-func (db *Database) StreamMarkersByTrackIDZoomBoundsSpeed(ctx context.Context, trackID string, zoom int, minLat, minLon, maxLat, maxLon float64, speedRanges []SpeedRange, dbType string) (<-chan Marker, <-chan error) {
+func (db *Database) StreamMarkersByTrackIDZoomBoundsSpeed(ctx context.Context, trackID string, zoom int, minLat, minLon, maxLat, maxLon float64, speedRanges []SpeedRange, dbType string, aircraft ...AircraftSelection) (<-chan Marker, <-chan error) {
 	out := make(chan Marker)
 	errCh := make(chan error, 1)
 
@@ -250,7 +283,7 @@ func (db *Database) StreamMarkersByTrackIDZoomBoundsSpeed(ctx context.Context, t
 		args = append(args, minLat, maxLat)
 		sb.WriteString(" AND lon BETWEEN " + placeholder(dbType, len(args)+1) + " AND " + placeholder(dbType, len(args)+2))
 		args = append(args, minLon, maxLon)
-		appendSpeedRangeClause(&sb, &args, speedRanges, dbType)
+		appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft)
 
 		query := formatSQL(`
                 SELECT id, doseRate, date, lon, lat, countRate, zoom, speed, trackID,
