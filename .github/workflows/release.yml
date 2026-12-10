@@ -2,6 +2,8 @@ name: Stable Release
 
 on:
   workflow_run:
+    branches:
+      - main
     workflows:
       - Security
     types:
@@ -78,8 +80,8 @@ jobs:
           - { goos: linux,  goarch: arm64, goversion: "1.26.12", runner: "ubuntu-22.04" }
           - { goos: linux,  goarch: 386,   goversion: "1.26.12", runner: "ubuntu-22.04" }
           # macOS
-          - { goos: darwin, goarch: amd64, goversion: "1.26.12", runner: "macos-14" }
-          - { goos: darwin, goarch: arm64, goversion: "1.26.12", runner: "macos-14" }
+          - { goos: darwin, goarch: amd64, goversion: "1.26.12", runner: "macos-15" }
+          - { goos: darwin, goarch: arm64, goversion: "1.26.12", runner: "macos-15" }
           # *BSD
           - { goos: freebsd, goarch: amd64, goversion: "1.26.12", runner: "ubuntu-22.04" }
           - { goos: freebsd, goarch: arm64, goversion: "1.26.12", runner: "ubuntu-22.04" }
@@ -160,8 +162,8 @@ jobs:
       matrix:
         include:
           # macOS amd64/arm64: нативно
-          - { target: darwin_amd64_duckdb, goos: darwin, goarch: amd64, goversion: "1.26.12", runner: "macos-14", in_container: false }
-          - { target: darwin_arm64_duckdb, goos: darwin, goarch: arm64, goversion: "1.26.12", runner: "macos-14", in_container: false }
+          - { target: darwin_amd64_duckdb, goos: darwin, goarch: amd64, goversion: "1.26.12", runner: "macos-15", in_container: false }
+          - { target: darwin_arm64_duckdb, goos: darwin, goarch: arm64, goversion: "1.26.12", runner: "macos-15", in_container: false }
 
     steps:
       - name: Checkout
@@ -220,10 +222,10 @@ jobs:
           - { goos: linux, goarch: amd64, goversion: "1.26.12", runner: "ubuntu-24.04", desktop_variant: "gtk41" }
           - { goos: linux, goarch: arm64, goversion: "1.26.12", runner: "ubuntu-22.04-arm", desktop_variant: "gtk40" }
           - { goos: linux, goarch: arm64, goversion: "1.26.12", runner: "ubuntu-24.04-arm", desktop_variant: "gtk41" }
-          # Build both macOS desktop targets on macos-14 to avoid queue stalls on scarce macos-13 runners.
+          # Build both macOS desktop targets on macos-15 to avoid queue stalls on scarce macos-13 runners.
           # amd64 output is cross-compiled with explicit x86_64 toolchain flags and old deployment target.
-          - { goos: darwin, goarch: amd64, goversion: "1.26.12", runner: "macos-14", desktop_variant: "default" }
-          - { goos: darwin, goarch: arm64, goversion: "1.26.12", runner: "macos-14", desktop_variant: "default" }
+          - { goos: darwin, goarch: amd64, goversion: "1.26.12", runner: "macos-15", desktop_variant: "default" }
+          - { goos: darwin, goarch: arm64, goversion: "1.26.12", runner: "macos-15", desktop_variant: "default" }
           - { goos: windows, goarch: amd64, goversion: "1.26.12", runner: "windows-latest", desktop_variant: "default" }
           - { goos: windows, goarch: arm64, goversion: "1.26.12", runner: "windows-latest", desktop_variant: "default" }
 
@@ -437,7 +439,7 @@ jobs:
   build_macos_universal:
     needs: [verify_release, build_portable, build_desktop]
     if: needs.verify_release.outputs.publish == 'true'
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
