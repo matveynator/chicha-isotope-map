@@ -82,8 +82,8 @@ var content embed.FS
 var doseData database.Data
 
 var domain = flag.String("domain", "", "Serve HTTPS on 80/443 via Let's Encrypt when a domain is provided.")
-var dbType = flag.String("db-type", "sqlite", "Database driver: chai, sqlite, duckdb, pgx (PostgreSQL), or clickhouse")
-var dbPath = flag.String("db-path", "", "Filesystem path for chai/sqlite/duckdb databases; defaults to the working directory.")
+var dbType = flag.String("db-type", "sqlite", "Database driver: chai, sqlite, pgx (PostgreSQL), or clickhouse")
+var dbPath = flag.String("db-path", "", "Filesystem path for chai/sqlite databases; defaults to the working directory.")
 var dbConn = flag.String("db-conn", "", "Connection URI for network databases.\n  PostgreSQL: postgres://user:pass@host:5432/<database>?sslmode=verify-full\n  ClickHouse: clickhouse://user:pass@host:9000/<database>?secure=true")
 var port = flag.Int("port", 8765, "Port for running the HTTP server when not using -domain.")
 var version = flag.Bool("version", false, "Show the application version")
@@ -118,10 +118,11 @@ var logoPath = flag.String("logo-path", "", "Filesystem path to a custom logo im
 var logoLink = flag.String("logo-link", "", "Destination URL for the logo link; defaults to the Chicha Isotope Map GitHub repository.")
 var desktopMode = flag.Bool("desktop", desktop.DefaultEnabled(), "Run as desktop app with an embedded webview window (build with -tags desktop).")
 
-// setupWizardEnabled is registered only on Linux so other platforms avoid unusable
-// flags. We keep the pointer nullable to preserve zero-value semantics without extra
-// globals, following the "Make the zero value useful" proverb.
-var setupWizardEnabled = registerSetupFlag()
+var installService = flag.Bool("install", false, "Configure and install a system service")
+var uninstallService = flag.Bool("uninstall", false, "Stop and unregister a system service (select the instance with --port)")
+var setupWizardEnabled = flag.Bool("setup", false, "Alias for --install")
+var servicePort = flag.Int("service-port", 0, "Start a registered system service")
+var serviceImport = flag.Bool("service-import", false, "Run the installer's initial archive import")
 
 const chichaGitHubURL = "https://github.com/matveynator/chicha-isotope-map"
 
@@ -163,7 +164,7 @@ const (
 )
 
 var cliUsageSections = []usageSection{
-	{Key: cliSectionGeneral, Flags: []string{"version", "domain", "port", "desktop", "setup"}},
+	{Key: cliSectionGeneral, Flags: []string{"version", "domain", "port", "desktop", "install", "uninstall", "setup"}},
 	{Key: cliSectionDatabase, Flags: []string{"db-type", "db-path", "db-conn"}},
 	{Key: cliSectionAppearance, Flags: []string{"default-lat", "default-lon", "default-zoom", "default-layer", "osm-vector-light-style-url", "osm-vector-dark-style-url", "auto-locate-default", "support-email", "logo-path", "logo-link"}},
 	{Key: cliSectionPlugins, Flags: []string{"safecast-realtime", "safecast-realtime-default"}},
@@ -499,16 +500,6 @@ func parseImportSelection(raw string) importSelection {
 	return selection
 }
 
-// registerSetupFlag avoids showing the setup wizard flag on non-Linux systems so help
-// output stays truthful. Returning a pointer lets callers check for nil instead of
-// juggling booleans across platforms.
-func registerSetupFlag() *bool {
-	if runtime.GOOS != "linux" {
-		return nil
-	}
-	return flag.Bool("setup", false, "Launch an interactive, coloured setup wizard to install the binary as a systemd service (Linux only)")
-}
-
 // cliColorTheme centralises ANSI escape sequences so we can keep colourful help output
 // consistent while still falling back to plain text when stdout is redirected. By
 // wrapping colour codes in a struct we avoid scattering control characters throughout
@@ -600,7 +591,7 @@ func configureCLIUsage() {
 
 		var leftovers []string
 		flag.VisitAll(func(f *flag.Flag) {
-			if !printed[f.Name] {
+			if !printed[f.Name] && f.Name != "service-port" && f.Name != "service-import" {
 				leftovers = append(leftovers, f.Name)
 			}
 		})
@@ -1027,7 +1018,7 @@ func applyDBConnection(driverName, conn string, cfg *database.Config) error {
 // remain quiet. This keeps error handling centralized without the self-upgrade
 // rollback behavior.
 func handleServerError(err error, logf func(string, ...any)) {
-	if err == nil || errors.Is(err, http.ErrServerClosed) {
+	if err == nil || errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
 		return
 	}
 	if logf != nil {
@@ -1372,7 +1363,7 @@ func withServerHeader(h http.Handler) http.Handler {
 // Public HTTPS requires TLS 1.2 or newer while retaining HTTP/1.0 ALPN for legacy clients.
 // Все ошибки только логируются.
 
-func serveWithDomain(domain string, handler http.Handler) {
+func serveWithDomain(domain string, handler http.Handler, httpListener, httpsListener net.Listener) {
 	// ----------- ACME manager -----------
 	certMgr := &autocert.Manager{
 		Prompt: autocert.AcceptTOS,
@@ -1410,7 +1401,7 @@ func serveWithDomain(domain string, handler http.Handler) {
 			Addr:              ":80",
 			Handler:           mux80,
 			ReadHeaderTimeout: 10 * time.Second,
-		}).ListenAndServe(); err != nil {
+		}).Serve(httpListener); err != nil {
 			handleServerError(err, log.Printf)
 		}
 	}()
@@ -1460,7 +1451,7 @@ func serveWithDomain(domain string, handler http.Handler) {
 		Handler:           handler,
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
-	}).ListenAndServeTLS("", ""); err != nil {
+	}).ServeTLS(httpsListener, "", ""); err != nil {
 		handleServerError(err, log.Printf)
 	}
 }
@@ -4009,35 +4000,6 @@ func logArchiveImportProgress(
 	logSnapshot(true)
 }
 
-// queueDuckDBMaintenanceAfterImport schedules the maintenance pass that keeps DuckDB files
-// compact after large TGZ loads. We keep the coordination asynchronous so uploads and HTTP
-// handlers stay responsive, while the database package serialises the actual PRAGMA calls.
-func queueDuckDBMaintenanceAfterImport(driver string, db *database.Database, logf func(string, ...any), label string) {
-	if !strings.EqualFold(strings.TrimSpace(driver), "duckdb") || db == nil {
-		return
-	}
-	if logf == nil {
-		logf = func(string, ...any) {}
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	done := db.ScheduleDuckDBMaintenance(ctx, logf)
-	go func(ch <-chan error) {
-		if ch == nil {
-			return
-		}
-		if err, ok := <-ch; ok {
-			if err != nil {
-				logf("duckdb maintenance after %s failed: %v", label, err)
-				return
-			}
-			logf("duckdb maintenance after %s finished", label)
-		}
-	}(done)
-}
-
 // importArchiveFromFile streams a local tgz through the shared parser so offline
 // operators can preload bundles without relying on HTTP. The function mirrors
 // the remote helper by emitting byte and entry progress over channels, keeping
@@ -4082,7 +4044,7 @@ func importArchiveFromFile(
 
 	logf("local tgz import complete: imported=%v track=%s bounds=%v", imported, finalTrack, bounds)
 	if imported {
-		queueDuckDBMaintenanceAfterImport(dbType, db, logf, path)
+
 	}
 	return nil
 }
@@ -4135,7 +4097,7 @@ func importArchiveFromURL(
 
 	logf("remote tgz import complete: imported=%v track=%s bounds=%v", imported, finalTrack, bounds)
 	if imported {
-		queueDuckDBMaintenanceAfterImport(dbType, db, logf, sourceURL)
+
 	}
 	return nil
 }
@@ -4175,7 +4137,7 @@ func startBackgroundArchiveImport(
 // loader runs without any extra branching.
 func isSingleUserDriver(dbType string) bool {
 	switch strings.ToLower(strings.TrimSpace(dbType)) {
-	case "sqlite", "chai", "duckdb":
+	case "sqlite", "chai":
 		return true
 	default:
 		return false
@@ -4717,7 +4679,7 @@ func processAndStoreMarkersWithContextOptions(
 			return bbox, trackID, fmt.Errorf("bulk insert: %w", err)
 		}
 	} else {
-		useTx := !(strings.EqualFold(dbType, "duckdb") || strings.EqualFold(dbType, "sqlite") || strings.EqualFold(dbType, "chai"))
+		useTx := !(strings.EqualFold(dbType, "sqlite") || strings.EqualFold(dbType, "chai"))
 		var tx *sql.Tx
 		var err error
 		if useTx {
@@ -4727,8 +4689,7 @@ func processAndStoreMarkersWithContextOptions(
 				<-progressDone
 				return bbox, trackID, err
 			}
-			// Batch size 500–1000 usually gives a good balance on large B-Trees and keeps DuckDB in
-			// a single transaction so inserts do not pay per-chunk commit costs.
+			// Keep bulk insert batches in one transaction to avoid per-chunk commits.
 			if err := observeContext(ctx); err != nil {
 				_ = tx.Rollback()
 				close(progressCh)
@@ -8036,7 +7997,7 @@ func getMarkersHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Use the request context so map tiles cancel promptly when the browser closes,
-	// freeing the serialized DuckDB lane for ongoing imports.
+	// freeing the serialized database lane for ongoing imports.
 	ctx := r.Context()
 
 	q := r.URL.Query()
@@ -9196,8 +9157,6 @@ func resolveDesktopDefaultDBPath(driverName string, port int, logf func(string, 
 	switch driverName {
 	case "sqlite", "chai":
 		extension = driverName
-	case "duckdb":
-		extension = "duckdb"
 	default:
 		return ""
 	}
@@ -9308,35 +9267,66 @@ func desktopSettingsFileExists() bool {
 // MAIN
 // =====================
 func main() {
-	// 1. Флаги и версии
 	flag.Parse()
-	if setupWizardEnabled != nil && *setupWizardEnabled {
-		// Running the setup wizard before other initialisation keeps the flow fast
-		// when operators only want to install the systemd unit. We avoid touching
-		// databases or HTTP handlers so the wizard stays lightweight.
+	install := *installService || *setupWizardEnabled
+	if install && *uninstallService {
+		log.Fatal("choose one of --install or --uninstall")
+	}
+	if *uninstallService {
+		if err := setupwizard.Uninstall(*port); err != nil {
+			log.Fatalf("uninstall service: %v", err)
+		}
+		fmt.Println("Service unregistered. Instance data and archives are available for reinstall.")
+		return
+	}
+	if install {
+		databaseType := ""
+		if isFlagExplicitlySet("db-type") {
+			databaseType = *dbType
+		}
 		defaults := setupwizard.Defaults{
-			Port:         *port,
-			Domain:       *domain,
-			NeedCert:     strings.TrimSpace(*domain) != "",
-			DBType:       *dbType,
-			DBPath:       *dbPath,
-			DBConn:       *dbConn,
-			SafecastLive: *safecastRealtimeEnabled,
-			ArchivePath:  *jsonArchivePathFlag,
-			ImportTGZURL: *importTGZURLFlag,
-			SupportEmail: *supportEmail,
+			Port: *port, Domain: *domain, DBType: databaseType, DBPath: *dbPath, DBConn: *dbConn,
+			SafecastLive: *safecastRealtimeEnabled, ArchivePath: *jsonArchivePathFlag,
+			ImportTGZURL: *importTGZURLFlag, SupportEmail: *supportEmail,
 		}
-		if exe, err := os.Executable(); err == nil {
-			defaults.BinaryPath = exe
-		}
-		if wd, err := os.Getwd(); err == nil {
-			defaults.WorkingDir = wd
-		}
-		if _, err := setupwizard.Run(context.Background(), os.Stdin, os.Stdout, defaults); err != nil {
-			log.Fatalf("setup wizard: %v", err)
+		if err := setupwizard.Run(os.Stdin, os.Stdout, defaults); err != nil {
+			log.Fatalf("install service: %v", err)
 		}
 		return
 	}
+	if *serviceImport {
+		var arguments []string
+		if err := json.NewDecoder(os.Stdin).Decode(&arguments); err != nil {
+			log.Fatalf("initial import arguments: %v", err)
+		}
+		if err := flag.CommandLine.Parse(arguments); err != nil || *importTGZURLFlag == "" {
+			log.Fatal("initial import requires an archive URL")
+		}
+		runMap(nil, nil)
+		return
+	}
+	if *servicePort != 0 {
+		err := setupwizard.RunService(*servicePort, func(stop <-chan struct{}, ready func()) {
+			arguments, output, err := setupwizard.OpenRuntime(*servicePort)
+			if err != nil {
+				log.Fatalf("service settings: %v", err)
+			}
+			defer output.Close()
+			log.SetOutput(output)
+			if err := flag.CommandLine.Parse(arguments); err != nil {
+				log.Fatalf("service flags: %v", err)
+			}
+			runMap(stop, ready)
+		})
+		if err != nil {
+			log.Fatalf("run service: %v", err)
+		}
+		return
+	}
+	runMap(nil, nil)
+}
+
+func runMap(serviceStop <-chan struct{}, ready func()) {
 	loadTranslations(content, "public_html/translations")
 	// Resolve UI branding early so handlers can rely on the final logo settings.
 	activeLogoConfig, customLogoAsset = resolveLogoConfig(*logoPath, *logoLink, log.Printf)
@@ -9403,7 +9393,7 @@ func main() {
 
 	// 2. Предупреждение о привилегиях (для :80 / :443)
 	if *domain != "" && runtime.GOOS != "windows" && os.Geteuid() != 0 {
-		log.Println("⚠  Binding to :80 / :443 requires super-user rights; run with sudo or as root.")
+		log.Println("⚠  Binding to :80 / :443 requires super-user rights; run as root or Administrator.")
 	}
 
 	// 3. База данных
@@ -9460,6 +9450,13 @@ func main() {
 	if *environmentRecovery != "" {
 		if err := recoverMetadataManifest(nil, db, *environmentRecovery); err != nil {
 			log.Fatalf("metadata recovery: %v", err)
+		}
+		return
+	}
+
+	if *serviceImport {
+		if err := importArchiveFromURL(context.Background(), *importTGZURLFlag, GenerateSerialNumber(), db, driverName, log.Printf); err != nil {
+			log.Fatalf("initial archive import: %v", err)
 		}
 		return
 	}
@@ -9616,25 +9613,37 @@ func main() {
 	}
 	rootHandler = withServerHeader(rootHandler)
 
-	// 5. HTTP/HTTPS-серверы
+	// Bind before reporting readiness so a port conflict fails startup.
+	address := fmt.Sprintf(":%d", *port)
 	if *domain != "" {
-		// Двойной сервер :80 + :443 с Let’s Encrypt
-		go serveWithDomain(*domain, rootHandler)
+		address = ":80"
+	}
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		log.Fatalf("listen on %s: %v", address, err)
+	}
+	defer listener.Close()
+	var tlsListener net.Listener
+	if *domain != "" {
+		tlsListener, err = net.Listen("tcp", ":443")
+		if err != nil {
+			listener.Close()
+			log.Fatalf("listen on :443: %v", err)
+		}
+		defer tlsListener.Close()
+		go serveWithDomain(*domain, rootHandler, listener, tlsListener)
 	} else {
-		// Обычный HTTP на порт из -port
-		addr := fmt.Sprintf(":%d", *port)
+		server := &http.Server{
+			Addr: address, Handler: rootHandler,
+			ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
+		}
 		go func() {
 			log.Printf("HTTP server ➜ http://localhost:%d", *port)
-			server := &http.Server{
-				Addr:              addr,
-				Handler:           rootHandler,
-				ReadHeaderTimeout: 10 * time.Second,
-				IdleTimeout:       2 * time.Minute,
-			}
-			if err := server.ListenAndServe(); err != nil {
-				handleServerError(err, log.Printf)
-			}
+			handleServerError(server.Serve(listener), log.Printf)
 		}()
+	}
+	if ready != nil {
+		ready()
 	}
 	desktopFallbackActive := false
 	if *desktopMode {
@@ -9672,32 +9681,29 @@ func main() {
 	}()
 	// асинхронные индексы в бд без блокирования основного процесса конец
 
-	// 6. Wait for termination signals so we can finish DB maintenance gracefully.
-	// We use a channel-based shutdown path to avoid mutexes and keep the control
-	// flow explicit, aligning with Go's "share memory by communicating" proverb.
+	// The native service manager and an interactive process use the same shutdown path.
 	stopSignals := make(chan os.Signal, 1)
 	signal.Notify(stopSignals, os.Interrupt, syscall.SIGTERM)
-
-	for {
-		select {
-		case sig := <-stopSignals:
-			log.Printf("🛑 shutdown signal received: %v", sig)
-			if analyticsCancel != nil {
-				analyticsCancel()
-			}
-			cancelIdx()
-			if indexDone != nil {
-				log.Printf("⏳ waiting for background index operations to finish...")
-				<-indexDone
-				log.Printf("✅ background database operations finished")
-			}
-			if markerZoomRebuildDone != nil {
-				log.Printf("⏳ waiting for marker zoom rebuild to finish...")
-				<-markerZoomRebuildDone
-				log.Printf("✅ marker zoom rebuild finished")
-			}
-			log.Printf("👋 shutdown complete")
-			return
-		}
+	defer signal.Stop(stopSignals)
+	select {
+	case sig := <-stopSignals:
+		log.Printf("shutdown signal received: %v", sig)
+	case <-serviceStop:
+		log.Print("service stop requested")
 	}
+	listener.Close()
+	if tlsListener != nil {
+		tlsListener.Close()
+	}
+	if analyticsCancel != nil {
+		analyticsCancel()
+	}
+	cancelIdx()
+	if indexDone != nil {
+		<-indexDone
+	}
+	if markerZoomRebuildDone != nil {
+		<-markerZoomRebuildDone
+	}
+	log.Print("shutdown complete")
 }

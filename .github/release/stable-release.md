@@ -8,6 +8,14 @@ This rolling release always contains the newest verified desktop and server buil
 [GitHub latest release](https://github.com/matveynator/chicha-isotope-map/releases/latest) · [files.zabiyaka.net mirror](https://files.zabiyaka.net/chicha-isotope-map/)
 </div>
 
+### Install as a service
+
+- [Unix installer](https://github.com/matveynator/chicha-isotope-map/releases/download/stable-release/install.sh). Run from a root shell.
+- [Windows installer](https://github.com/matveynator/chicha-isotope-map/releases/download/stable-release/install.ps1). Run in PowerShell as Administrator.
+- [SHA-256 checksums](https://github.com/matveynator/chicha-isotope-map/releases/download/stable-release/SHA256SUMS).
+
+The binary accepts `--install` and `--uninstall`. Use `--port` with `--uninstall` to select an instance on a custom port or HTTPS on port 443.
+
 <details>
 <summary>
   <img width="42" alt="linux" src="https://github.com/user-attachments/assets/bf3141b6-4c93-4fd6-b2d1-421b79876dcb" />

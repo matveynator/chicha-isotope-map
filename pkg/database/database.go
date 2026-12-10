@@ -1,7 +1,6 @@
 package database
 
 import (
-	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -11,8 +10,6 @@ import (
 	"math"
 	"net"
 	"net/url"
-	"os"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
@@ -26,11 +23,11 @@ type Database struct {
 	idGenerator chan int64          // Channel for generating unique IDs
 	Driver      string              // Normalized driver name so SQL builders can stay declarative
 	pipeline    *serializedPipeline // Serialises reads and writes for single-writer engines with workload-aware queues
-	upkeep      *duckDBMaintenance  // Coordinates background maintenance for DuckDB so imports end with a compact file
+
 }
 
 // serializedJob represents a unit of work that must run in isolation for engines such as
-// DuckDB, SQLite, and Chai. We avoid mutexes and keep coordination explicit with channels,
+// SQLite and Chai. We avoid mutexes and keep coordination explicit with channels,
 // following the Go Proverb "Don't communicate by sharing memory; share memory by
 // communicating." Each job carries its own response channel so callers can await results
 // without blocking the worker loop.
@@ -73,27 +70,7 @@ type serializedPipeline struct {
 	turn  int                  // Tracks the next lane index to probe first
 }
 
-// duckDBMaintenance serialises maintenance tasks like CHECKPOINT and VACUUM so the
-// main pipeline stays free for imports and readers. A tiny job queue and a single
-// worker goroutine keep the coordination straightforward while avoiding mutexes.
-// We scope this to DuckDB because other engines have their own housekeeping.
-type duckDBMaintenance struct {
-	db   *Database
-	jobs chan duckDBMaintenanceJob
-}
-
-// duckDBMaintenanceJob wraps a maintenance request with its logging and completion
-// channel. Keeping it explicit makes the worker loop easy to follow and lets the
-// caller await completion without blocking the queue.
-type duckDBMaintenanceJob struct {
-	ctx  context.Context
-	logf func(string, ...any)
-	done chan error
-}
-
-// serializedWaitFloor keeps serialized operations from failing fast when long-running archive jobs occupy the
-// queue. We deliberately stretch deadlines so single-writer engines like Chai, SQLite, and DuckDB can finish
-// the work instead of racing short timeouts. The helper below centralises the policy so callers stay small.
+// Allow file database operations to finish waiting behind an archive batch.
 const serializedWaitFloor = 45 * time.Second
 
 // startSerializedPipeline spins up a goroutine that owns the shared *sql.DB for single-user
@@ -171,93 +148,6 @@ func startSerializedPipeline(db *sql.DB) *serializedPipeline {
 	return p
 }
 
-// startDuckDBMaintenance spins a goroutine that runs maintenance tasks one at a time so
-// they never overlap with each other. We keep the queue small to avoid unbounded memory
-// growth and rely on the serialized database pipeline to keep CHECKPOINT/VACUUM from
-// racing regular queries.
-func startDuckDBMaintenance(db *Database) *duckDBMaintenance {
-	m := &duckDBMaintenance{db: db, jobs: make(chan duckDBMaintenanceJob, 4)}
-
-	go func() {
-		for job := range m.jobs {
-			logf := job.logf
-			if logf == nil {
-				logf = log.Printf
-			}
-
-			if job.ctx == nil {
-				job.ctx = context.Background()
-			}
-
-			select {
-			case <-job.ctx.Done():
-				job.done <- job.ctx.Err()
-				close(job.done)
-				continue
-			default:
-			}
-
-			// Give the maintenance enough time to finish on large files while still respecting caller
-			// cancellations. We wrap it with queueFriendlyContext to keep the serialized worker from
-			// dropping jobs too aggressively under load.
-			maintenanceCtx, cancel := queueFriendlyContext(job.ctx, 90*time.Minute)
-			err := m.db.withSerializedConnectionFor(maintenanceCtx, WorkloadArchive, func(runCtx context.Context, conn *sql.DB) error {
-				return runDuckDBMaintenance(runCtx, conn, logf)
-			})
-			cancel()
-
-			select {
-			case job.done <- err:
-			default:
-			}
-			close(job.done)
-		}
-	}()
-
-	return m
-}
-
-// enqueue places a maintenance job onto the queue without blocking the caller. We rely on
-// select/case to keep the loop responsive to cancellation while still guaranteeing that the
-// job either enters the queue or reports the context error.
-func (m *duckDBMaintenance) enqueue(ctx context.Context, logf func(string, ...any)) <-chan error {
-	if m == nil {
-		done := make(chan error, 1)
-		close(done)
-		return done
-	}
-
-	job := duckDBMaintenanceJob{ctx: ctx, logf: logf, done: make(chan error, 1)}
-
-	for {
-		select {
-		case <-ctx.Done():
-			job.done <- ctx.Err()
-			close(job.done)
-			return job.done
-		case m.jobs <- job:
-			return job.done
-		default:
-			runtime.Gosched()
-		}
-	}
-}
-
-// scheduleDuckDBMaintenance exposes a channel-driven hook for callers that want to run a
-// checkpoint/optimize/vacuum cycle after heavy imports. We only wire it for the DuckDB
-// driver because other engines handle maintenance differently.
-func (db *Database) ScheduleDuckDBMaintenance(ctx context.Context, logf func(string, ...any)) <-chan error {
-	if db == nil || db.Driver != "duckdb" || db.upkeep == nil {
-		done := make(chan error, 1)
-		close(done)
-		return done
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return db.upkeep.enqueue(ctx, logf)
-}
-
 // serializedEnabled reports whether the database should route operations through the
 // single-owner pipeline.
 func (db *Database) serializedEnabled() bool {
@@ -265,7 +155,7 @@ func (db *Database) serializedEnabled() bool {
 		return false
 	}
 	switch db.Driver {
-	case "duckdb", "sqlite", "chai":
+	case "sqlite", "chai":
 		return true
 	default:
 		return false
@@ -373,11 +263,7 @@ func SetRealtimeConverter(fn func(float64, string) (float64, bool)) {
 }
 
 // normalizeDBType trims and lowercases driver names so downstream switch blocks
-// do not miss DuckDB-specific handling just because a caller passed mixed case
-// or incidental whitespace. Centralising the cleanup keeps the checks honest
-// without sprinkling strings.ToLower everywhere. We also map common PostgreSQL
-// aliases onto the pgx driver so placeholder rendering stays consistent and
-// avoids syntax errors like the "?" placeholders seen in server logs.
+// use the same dialect selection for mixed-case names.
 func normalizeDBType(dbType string) string {
 	cleaned := strings.ToLower(strings.TrimSpace(dbType))
 
@@ -523,12 +409,6 @@ func NewDatabase(config Config) (*Database, error) {
 		if dsn == "" {
 			dsn = fmt.Sprintf("database-%d.%s", config.Port, driverName)
 		}
-	case "duckdb":
-		// файл создастся при первом открытии
-		dsn = config.DBPath
-		if dsn == "" {
-			dsn = fmt.Sprintf("database-%d.duckdb", config.Port)
-		}
 	case "pgx":
 		if strings.TrimSpace(config.DBConn) != "" {
 			dsn = config.DBConn
@@ -542,29 +422,8 @@ func NewDatabase(config Config) (*Database, error) {
 		return nil, fmt.Errorf("unsupported database type: %s", config.DBType)
 	}
 
-	// DuckDB can take noticeable time to open large files before PingContext even
-	// runs. We start progress logging before sql.Open so operators see immediate
-	// feedback instead of a blank terminal. A dedicated context keeps the
-	// goroutine cancelable without reaching for mutexes, sticking to the Go
-	// proverb "Don't communicate by sharing memory; share memory by communicating".
-	var (
-		progressStop   func()
-		progressCancel context.CancelFunc
-	)
-	if driverName == "duckdb" {
-		var progressCtx context.Context
-		progressCtx, progressCancel = context.WithCancel(context.Background())
-		progressStop = startDuckDBStartupProgress(progressCtx, dsn, log.Printf)
-	}
-
 	db, err := sql.Open(driverName, dsn)
 	if err != nil {
-		if progressCancel != nil {
-			progressCancel()
-		}
-		if progressStop != nil {
-			progressStop()
-		}
 		return nil, fmt.Errorf("error opening the database: %v", err)
 	}
 
@@ -590,19 +449,6 @@ func NewDatabase(config Config) (*Database, error) {
 		} else {
 			log.Printf("sqlite tuning skipped: driver %s manages pragmas itself", driverName)
 		}
-	case "duckdb":
-		// DuckDB performs all writes through a single transaction log and does not
-		// currently benefit from multiple concurrent writers.  We cap it to one
-		// connection so realtime refreshes avoid unique-key races while staying in
-		// line with "Clear is better than clever".
-		db.SetMaxOpenConns(1)
-		db.SetMaxIdleConns(1)
-		db.SetConnMaxLifetime(0)
-		tuneCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		if err := tuneDuckDBConnection(tuneCtx, db, log.Printf); err != nil {
-			log.Printf("duckdb tuning skipped: %v", err)
-		}
-		cancel()
 	case "clickhouse":
 		// ClickHouse benefits from a few parallel connections while remaining lightweight.
 		db.SetMaxOpenConns(8)
@@ -611,36 +457,19 @@ func NewDatabase(config Config) (*Database, error) {
 		db.SetConnMaxIdleTime(2 * time.Minute)
 	}
 
-	// Cheap liveness probe with timeout so we don't hang at startup
-	// DuckDB can spend noticeable time replaying its log when the file is large,
-	// so we extend the timeout and emit periodic progress derived from process
-	// read counters. The reporting goroutine stays channel-driven to avoid any
-	// locking while still giving operators visibility into startup momentum.
-	var pingTimeout = 2 * time.Second
-	if driverName == "duckdb" {
-		pingTimeout = 45 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), pingTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
 	if err := db.PingContext(ctx); err != nil {
-		if progressCancel != nil {
-			progressCancel()
-		}
-		if progressStop != nil {
-			progressStop()
-		}
 		_ = db.Close()
 		return nil, fmt.Errorf("error connecting to the database: %v", err)
 	}
-	if progressCancel != nil {
-		progressCancel()
-	}
-	if progressStop != nil {
-		progressStop()
-	}
 
-	log.Printf("Using database driver: %s with DSN: %s", driverName, dsn)
+	if driverName == "sqlite" || driverName == "chai" {
+		log.Printf("Using database driver: %s with database: %s", driverName, dsn)
+	} else {
+		log.Printf("Using database driver: %s", driverName)
+	}
 
 	// Bootstrap ID generator from the highest ID across tables so each row
 	// receives a unique primary key. We query both markers and realtime data
@@ -675,7 +504,7 @@ func NewDatabase(config Config) (*Database, error) {
 	}
 
 	var pipeline *serializedPipeline
-	if driverName == "duckdb" || driverName == "sqlite" || driverName == "chai" {
+	if driverName == "sqlite" || driverName == "chai" {
 		// Single-writer engines benefit from a serialized pipeline so realtime uploads,
 		// archive imports, and UI reads can time-share the connection without tripping
 		// over unique constraints. Channels keep the coordination honest and avoid
@@ -690,159 +519,7 @@ func NewDatabase(config Config) (*Database, error) {
 		pipeline:    pipeline,
 	}
 
-	if driverName == "duckdb" {
-		// DuckDB benefits from an automatic post-import maintenance pass so startup stays fast even after
-		// multi-gigabyte TGZ loads. We keep the worker channel-local to avoid shared mutable state.
-		databaseInstance.upkeep = startDuckDBMaintenance(databaseInstance)
-	}
-
 	return databaseInstance, nil
-}
-
-// startDuckDBStartupProgress logs periodic startup telemetry while DuckDB opens a
-// large file. We approximate progress using process read counters versus the file
-// size. The loop runs off a channel-friendly select so the goroutine stays easy to
-// reason about and can exit cleanly when the caller cancels the context or signals
-// completion via the returned stop function.
-func startDuckDBStartupProgress(ctx context.Context, dsn string, logf func(string, ...any)) func() {
-	if logf == nil {
-		logf = log.Printf
-	}
-
-	done := make(chan struct{})
-	go func() {
-		dbPath := duckDBFilePath(dsn)
-		totalSize := duckDBFileSize(dbPath)
-		startIO := processReadBytes()
-		start := time.Now()
-
-		// Emit an immediate line so operators know progress tracking is active.
-		logf("DuckDB startup: monitoring %s (%s)", dbPath, formatBytes(totalSize))
-
-		ticker := time.NewTicker(2 * time.Second)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-done:
-				return
-			case <-ctx.Done():
-				logf("DuckDB startup progress stopped after %s: %v", time.Since(start).Truncate(time.Millisecond), ctx.Err())
-				return
-			case <-ticker.C:
-				currentIO := processReadBytes()
-				consumed := currentIO - startIO
-				if consumed < 0 {
-					consumed = 0
-				}
-
-				percent := 0.0
-				if totalSize > 0 && consumed > 0 {
-					percent = math.Min(100, (float64(consumed)/float64(totalSize))*100)
-				}
-
-				etaText := ""
-				if percent > 0 {
-					remaining := time.Duration(float64(time.Since(start)) * (100 - percent) / percent)
-					etaText = fmt.Sprintf(", ETA ~%s", remaining.Truncate(time.Second))
-				}
-
-				logf("DuckDB startup: approx %.1f%% read (%s/%s), elapsed=%s%s", percent, formatBytes(consumed), formatBytes(totalSize), time.Since(start).Truncate(time.Second), etaText)
-			}
-		}
-	}()
-
-	return func() {
-		select {
-		case <-done:
-			// already closed
-		default:
-			close(done)
-		}
-	}
-}
-
-// duckDBFilePath derives a filesystem path from the DSN so we can report size
-// and progress. DuckDB DSNs are simple file names with optional query strings,
-// so trimming parameters keeps the log concise while resolving relative paths
-// for clarity.
-func duckDBFilePath(dsn string) string {
-	cleaned := strings.TrimSpace(dsn)
-	if cleaned == "" {
-		return ""
-	}
-
-	if idx := strings.Index(cleaned, "?"); idx >= 0 {
-		cleaned = cleaned[:idx]
-	}
-
-	if abs, err := filepath.Abs(cleaned); err == nil {
-		return abs
-	}
-	return cleaned
-}
-
-// duckDBFileSize returns the file size or zero when unavailable. Keeping this
-// small helper separate keeps the progress loop tidy and makes it easy to extend
-// with additional diagnostics later without touching the goroutine.
-func duckDBFileSize(path string) int64 {
-	info, err := os.Stat(path)
-	if err != nil {
-		return 0
-	}
-	return info.Size()
-}
-
-// processReadBytes inspects /proc/self/io to estimate how much data the process
-// has read so far. It falls back to zero on non-Linux systems or when the file is
-// missing so startup still proceeds without extra dependencies or locks.
-func processReadBytes() int64 {
-	f, err := os.Open("/proc/self/io")
-	if err != nil {
-		return 0
-	}
-	defer f.Close()
-
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "read_bytes:") {
-			continue
-		}
-
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			return 0
-		}
-
-		value, err := strconv.ParseInt(fields[1], 10, 64)
-		if err != nil {
-			return 0
-		}
-		return value
-	}
-
-	return 0
-}
-
-// formatBytes renders bytes into a human-friendly string without pulling in
-// external dependencies. This keeps log lines readable while following "A little
-// copying is better than a little dependency".
-func formatBytes(n int64) string {
-	if n < 1024 {
-		return fmt.Sprintf("%dB", n)
-	}
-
-	units := []string{"KB", "MB", "GB", "TB"}
-	value := float64(n)
-	for _, unit := range units {
-		value /= 1024
-		if value < 1024 {
-			return fmt.Sprintf("%.1f%s", value, unit)
-		}
-	}
-
-	return fmt.Sprintf("%.1fPB", value/1024)
 }
 
 // tuneSQLiteLikeConnection applies WAL/synchronous/busy pragmas for SQLite-like engines.
@@ -906,100 +583,6 @@ func tuneSQLiteLikeConnection(ctx context.Context, db *sql.DB, logf func(string,
 	if err := <-errs; err != nil {
 		return err
 	}
-	return nil
-}
-
-// tuneDuckDBConnection applies light-weight pragmas that keep imports CPU-bound rather than
-// pausing on checkpoints. We keep the steps portable by driving them through channels so the
-// caller remains responsive, and we only touch settings DuckDB documents as safe at runtime.
-func tuneDuckDBConnection(ctx context.Context, db *sql.DB, logf func(string, ...any)) error {
-	// Use available CPUs for vectorised operations; defaults can be conservative inside containers.
-	threads := runtime.NumCPU()
-	if threads < 1 {
-		threads = 1
-	}
-
-	type pragma struct {
-		label string
-		query string
-	}
-
-	steps := []pragma{
-		{label: "threads", query: fmt.Sprintf("PRAGMA threads=%d;", threads)},
-		// DuckDB checkpoints can stall long-running imports. Raising the threshold lets the bulk
-		// transaction flush once at commit time instead of pausing mid-stream.
-		{label: "checkpoint_threshold", query: "PRAGMA checkpoint_threshold='1GB';"},
-	}
-
-	jobs := make(chan pragma)
-	errs := make(chan error, 1)
-
-	go func() {
-		defer close(errs)
-		for step := range jobs {
-			select {
-			case <-ctx.Done():
-				errs <- ctx.Err()
-				return
-			default:
-			}
-
-			if _, err := db.ExecContext(ctx, step.query); err != nil {
-				errs <- fmt.Errorf("apply %s: %w", step.label, err)
-				return
-			}
-			logf("DuckDB tuning %s applied", step.label)
-		}
-		errs <- nil
-	}()
-
-	go func() {
-		defer close(jobs)
-		for _, step := range steps {
-			jobs <- step
-		}
-	}()
-
-	if err := <-errs; err != nil {
-		return err
-	}
-	return nil
-}
-
-// runDuckDBMaintenance applies the same optimize/checkpoint/vacuum cycle we recommended in
-// docs so heavy imports leave the file compacted for the next startup. We keep it sequential
-// and routed through the serialized connection to avoid overlapping maintenance with reader
-// traffic.
-func runDuckDBMaintenance(ctx context.Context, db *sql.DB, logf func(string, ...any)) error {
-	if logf == nil {
-		logf = log.Printf
-	}
-
-	type step struct {
-		label string
-		query string
-	}
-
-	steps := []step{
-		{label: "optimize", query: "PRAGMA optimize;"},
-		{label: "checkpoint", query: "CHECKPOINT;"},
-		{label: "vacuum", query: "VACUUM;"},
-	}
-
-	for _, st := range steps {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-
-		started := time.Now()
-		if _, err := db.ExecContext(ctx, st.query); err != nil {
-			return fmt.Errorf("duckdb %s: %w", st.label, err)
-		}
-		logf("DuckDB maintenance %s finished in %s", st.label, time.Since(started).Truncate(time.Second))
-	}
-
 	return nil
 }
 
@@ -1124,8 +707,6 @@ WHERE c.relkind = 'i'
   AND n.nspname = ANY (current_schemas(true))`
 	case "sqlite", "chai":
 		query = `SELECT name FROM sqlite_master WHERE type='index'`
-	case "duckdb":
-		query = `SELECT index_name FROM information_schema.indexes`
 	default:
 		return nil, nil
 	}
@@ -1211,56 +792,6 @@ func desiredIndexesPortable(dbType string) []struct{ name, sql string } {
 			// Descending variant keeps ORDER BY device_id, fetched_at DESC plans from falling back to incremental sorts
 			// when lat/lon filters are broad. Most engines accept the SQL standard DESC clause, so we mirror it across
 			// drivers to keep performance predictable while staying portable.
-			{"idx_realtime_device_fetched_desc",
-				`CREATE INDEX IF NOT EXISTS idx_realtime_device_fetched_desc ON realtime_measurements (device_id, fetched_at DESC)`},
-			{"idx_realtime_bounds",
-				`CREATE INDEX IF NOT EXISTS idx_realtime_bounds ON realtime_measurements (lat, lon, fetched_at)`},
-		}
-
-	case "duckdb":
-		// DuckDB: same useful composite/single indexes as for PostgreSQL.
-		// Do NOT create an extra UNIQUE index — we already have table-level UNIQUE constraint in schema.
-		return []struct{ name, sql string }{
-			{"idx_markers_environment_id", `CREATE INDEX IF NOT EXISTS idx_markers_environment_id ON markers (zoom,id)`},
-			{"idx_markers_zoom_bounds",
-				`CREATE INDEX IF NOT EXISTS idx_markers_zoom_bounds ON markers (zoom, lat, lon)`},
-			// /get_markers with date filters + wide bounds benefits from keeping date in the same scan prefix.
-			{"idx_markers_zoom_bounds_date",
-				`CREATE INDEX IF NOT EXISTS idx_markers_zoom_bounds_date ON markers (zoom, lat, lon, date)`},
-			{"idx_markers_trackid_zoom_bounds",
-				`CREATE INDEX IF NOT EXISTS idx_markers_trackid_zoom_bounds ON markers (trackID, zoom, lat, lon)`},
-			{"idx_markers_zoom_bounds_speed",
-				`CREATE INDEX IF NOT EXISTS idx_markers_zoom_bounds_speed ON markers (zoom, lat, lon, speed)`},
-			// Playback uses filtered per-track ordering; keep date+trackID close to bounds/speed for faster scans.
-			{"idx_markers_zoom_bounds_speed_date_trackid",
-				`CREATE INDEX IF NOT EXISTS idx_markers_zoom_bounds_speed_date_trackid ON markers (zoom, lat, lon, speed, date, trackID)`},
-			{"idx_markers_identity_probe",
-				`CREATE INDEX IF NOT EXISTS idx_markers_identity_probe ON markers (lat, lon, date, doseRate)`},
-			{"idx_markers_trackid",
-				`CREATE INDEX IF NOT EXISTS idx_markers_trackid ON markers (trackID)`},
-			// Date-first variant accelerates archive/year pagination that filters primarily by time.
-			{"idx_markers_date_trackid",
-				`CREATE INDEX IF NOT EXISTS idx_markers_date_trackid ON markers (date, trackID)`},
-			{"idx_markers_date_trackid_id",
-				`CREATE INDEX IF NOT EXISTS idx_markers_date_trackid_id ON markers (date, trackID, id)`},
-			// Dedicated date helpers keep slider filtering responsive even with WAL on.
-			{"idx_markers_trackid_date",
-				`CREATE INDEX IF NOT EXISTS idx_markers_trackid_date ON markers (trackID, date)`},
-			{"idx_markers_trackid_id",
-				`CREATE INDEX IF NOT EXISTS idx_markers_trackid_id ON markers (trackID, id)`},
-			{"idx_markers_date",
-				`CREATE INDEX IF NOT EXISTS idx_markers_date ON markers (date)`},
-			{"idx_markers_zoom_date",
-				`CREATE INDEX IF NOT EXISTS idx_markers_zoom_date ON markers (zoom, date)`},
-			{"idx_markers_speed",
-				`CREATE INDEX IF NOT EXISTS idx_markers_speed ON markers (speed)`},
-			{"idx_tracks_trackid",
-				`CREATE INDEX IF NOT EXISTS idx_tracks_trackid ON tracks (trackID)`},
-			// Realtime history: keep per-device scans and bounds responsive.
-			{"idx_realtime_device_fetched",
-				`CREATE INDEX IF NOT EXISTS idx_realtime_device_fetched ON realtime_measurements (device_id, fetched_at)`},
-			// Keep the descending helper for engines that support SQL-standard direction so ORDER BY fetched_at DESC can
-			// reuse the index instead of resorting. DuckDB accepts the syntax and benefits from it.
 			{"idx_realtime_device_fetched_desc",
 				`CREATE INDEX IF NOT EXISTS idx_realtime_device_fetched_desc ON realtime_measurements (device_id, fetched_at DESC)`},
 			{"idx_realtime_bounds",
@@ -1397,16 +928,6 @@ LIMIT 1`
 		const q = `SELECT name FROM sqlite_master WHERE type='index' AND name=? LIMIT 1`
 		var name string
 		err := db.DB.QueryRowContext(ctx, q, indexName).Scan(&name)
-		if err == sql.ErrNoRows {
-			return false, nil
-		}
-		return err == nil, err
-
-	case "duckdb":
-		// DuckDB exposes indexes in information_schema, which keeps the query portable.
-		const q = `SELECT 1 FROM information_schema.indexes WHERE index_name = ? LIMIT 1`
-		var one int
-		err := db.DB.QueryRowContext(ctx, q, indexName).Scan(&one)
 		if err == sql.ErrNoRows {
 			return false, nil
 		}
@@ -1715,154 +1236,6 @@ CREATE INDEX IF NOT EXISTS idx_analytics_events_kind
   ON analytics_events (kind);
 `
 
-	case "duckdb":
-		// DuckDB — no SERIAL/AUTOINCREMENT; use a sequence + DEFAULT nextval(...).
-		// Both CREATE SEQUENCE IF NOT EXISTS and ON CONFLICT are supported.
-		// We also keep a named UNIQUE to match our upsert policy.
-		// Ref: DuckDB docs for sequences & ON CONFLICT.
-		schema = `
-CREATE SEQUENCE IF NOT EXISTS markers_id_seq START 1;
-CREATE TABLE IF NOT EXISTS markers (
-  id          BIGINT PRIMARY KEY DEFAULT nextval('markers_id_seq'),
-  doseRate    DOUBLE,
-  date        BIGINT,
-  lon         DOUBLE,
-  lat         DOUBLE,
-  countRate   DOUBLE,
-  zoom        INTEGER,
-  speed       DOUBLE,
-  trackID     TEXT,
-  altitude    DOUBLE,
-  detector    TEXT,
-  radiation   TEXT,
-  temperature DOUBLE,
-  humidity    DOUBLE,
-  device_id   TEXT,
-  transport   TEXT,
-  device_name TEXT,
-  tube        TEXT,
-  country     TEXT,
-  CONSTRAINT markers_unique UNIQUE (doseRate,date,lon,lat,countRate,zoom,speed,trackID)
-);
-
-CREATE TABLE IF NOT EXISTS tracks (
-  trackID     TEXT PRIMARY KEY
-);
-
-CREATE TABLE IF NOT EXISTS import_history (
-  source      TEXT NOT NULL,
-  source_id   TEXT NOT NULL,
-  track_id    TEXT,
-  status      TEXT,
-  imported_at BIGINT NOT NULL,
-  message     TEXT
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_import_history_unique
-  ON import_history (source, source_id);
-
-CREATE TABLE IF NOT EXISTS users (
-  user_id        TEXT PRIMARY KEY,
-  source         TEXT NOT NULL,
-  source_user_id TEXT NOT NULL,
-  name           TEXT,
-  created_at     BIGINT NOT NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_users_source_unique
-  ON users (source, source_user_id);
-
-CREATE TABLE IF NOT EXISTS track_users (
-  track_id TEXT NOT NULL,
-  user_id  TEXT NOT NULL,
-  source   TEXT NOT NULL,
-  CONSTRAINT track_users_unique UNIQUE (track_id, user_id)
-);
-CREATE INDEX IF NOT EXISTS idx_track_users_user
-  ON track_users (user_id);
-
-CREATE SEQUENCE IF NOT EXISTS realtime_measurements_id_seq START 1;
-CREATE TABLE IF NOT EXISTS realtime_measurements (
-  id          BIGINT PRIMARY KEY DEFAULT nextval('realtime_measurements_id_seq'),
-  device_id   TEXT,
-  transport   TEXT,
-  device_name TEXT,
-  tube        TEXT,
-  country     TEXT,
-  value       DOUBLE,
-  unit        TEXT,
-  lat         DOUBLE,
-  lon         DOUBLE,
-  measured_at BIGINT,
-  fetched_at  BIGINT,
-  extra       TEXT,
-  CONSTRAINT realtime_unique UNIQUE (device_id,measured_at)
-);
-
-CREATE SEQUENCE IF NOT EXISTS short_links_id_seq START 1;
-CREATE TABLE IF NOT EXISTS short_links (
-  id         BIGINT PRIMARY KEY DEFAULT nextval('short_links_id_seq'),
-  code       TEXT UNIQUE NOT NULL,
-  target     TEXT UNIQUE NOT NULL,
-  created_at TIMESTAMP NOT NULL DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS idx_short_links_target_lookup
-  ON short_links (target);
-CREATE INDEX IF NOT EXISTS idx_short_links_created
-  ON short_links (created_at);
-
-CREATE TABLE IF NOT EXISTS maintenance_state (
-  task       TEXT PRIMARY KEY,
-  status     TEXT NOT NULL,
-  updated_at BIGINT NOT NULL,
-  message    TEXT
-);
-
-CREATE TABLE IF NOT EXISTS analytics_sessions (
-  session_id   TEXT PRIMARY KEY,
-  display_name TEXT,
-  visitor_number BIGINT NOT NULL DEFAULT 0,
-  fingerprint TEXT,
-  created_at   BIGINT NOT NULL,
-  last_seen_at BIGINT NOT NULL,
-  visit_count  INTEGER NOT NULL,
-  ip           TEXT,
-  user_agent   TEXT,
-  referer      TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_analytics_sessions_seen
-  ON analytics_sessions (last_seen_at);
-
-CREATE SEQUENCE IF NOT EXISTS analytics_events_id_seq START 1;
-CREATE TABLE IF NOT EXISTS analytics_events (
-  id             BIGINT PRIMARY KEY DEFAULT nextval('analytics_events_id_seq'),
-  session_id     TEXT,
-  display_name   TEXT,
-  occurred_at    BIGINT NOT NULL,
-  kind           TEXT,
-  path           TEXT,
-  ip             TEXT,
-  referer        TEXT,
-  user_agent     TEXT,
-  region         TEXT,
-  map_theme      TEXT,
-  map_layer      TEXT,
-  map_zoom       INTEGER,
-  map_speed      TEXT,
-  map_center_lat DOUBLE,
-  map_center_lon DOUBLE,
-  dose_class     TEXT,
-  track_kind     TEXT,
-  track_id       TEXT,
-  detector       TEXT,
-  detail         TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_analytics_events_time
-  ON analytics_events (occurred_at);
-CREATE INDEX IF NOT EXISTS idx_analytics_events_session
-  ON analytics_events (session_id);
-CREATE INDEX IF NOT EXISTS idx_analytics_events_kind
-  ON analytics_events (kind);
-`
-
 	case "clickhouse":
 		statements = []string{
 			`CREATE TABLE IF NOT EXISTS markers (
@@ -2062,7 +1435,7 @@ func (db *Database) ensureMarkerMetadataColumns(dbType string, logf func(string,
 	}
 
 	switch strings.ToLower(dbType) {
-	case "pgx", "duckdb":
+	case "pgx":
 		present, err := db.loadColumnPresence(context.Background(), dbType, "markers")
 		if err != nil {
 			return err
@@ -2151,7 +1524,7 @@ func (db *Database) ensureRealtimeMetadataColumns(dbType string, logf func(strin
 	}
 
 	switch strings.ToLower(dbType) {
-	case "pgx", "duckdb":
+	case "pgx":
 		present, err := db.loadColumnPresence(context.Background(), dbType, "realtime_measurements")
 		if err != nil {
 			return err
@@ -2241,7 +1614,7 @@ func (db *Database) ensureAnalyticsSessionColumns(dbType string, logf func(strin
 	}
 
 	switch strings.ToLower(dbType) {
-	case "pgx", "duckdb":
+	case "pgx":
 		present, err := db.loadColumnPresence(context.Background(), dbType, "analytics_sessions")
 		if err != nil {
 			return err
@@ -2334,25 +1707,6 @@ func (db *Database) loadColumnPresence(ctx context.Context, dbType, table string
 	switch strings.ToLower(dbType) {
 	case "pgx":
 		const q = `SELECT column_name FROM information_schema.columns WHERE table_name = $1 AND table_schema = ANY (current_schemas(true))`
-		rows, err := db.DB.QueryContext(ctx, q, table)
-		if err != nil {
-			return nil, fmt.Errorf("describe %s columns: %w", table, err)
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var name string
-			if err := rows.Scan(&name); err != nil {
-				return nil, fmt.Errorf("scan %s column: %w", table, err)
-			}
-			present[name] = true
-		}
-		if err := rows.Err(); err != nil {
-			return nil, fmt.Errorf("iterate %s columns: %w", table, err)
-		}
-		return present, nil
-
-	case "duckdb":
-		const q = `SELECT column_name FROM information_schema.columns WHERE table_name = ?`
 		rows, err := db.DB.QueryContext(ctx, q, table)
 		if err != nil {
 			return nil, fmt.Errorf("describe %s columns: %w", table, err)
@@ -2536,16 +1890,14 @@ func (s serializedExecutor) ExecContext(ctx context.Context, query string, args 
 //   - "A little copying is better than a little dependency" — we build SQL by hand.
 //   - "Don't communicate by sharing memory; share memory by communicating" — idGenerator via channel.
 //   - "Make the zero value useful" — batch<=0 falls back to 500.
-//   - "The bigger the interface, the weaker the abstraction" — DuckDB wraps in one transaction instead of
-//     leaking SAVEPOINT assumptions per chunk.
 //
 // Context is threaded through so stalled archive entries can abandon long-running
 // database calls instead of blocking later work. We check cancellation between
 // batches and rely on ExecContext to let drivers break out promptly. When the
 // serialized pipeline is enabled we funnel each batch through the provided
-// workload lane so long TGZ imports cannot monopolize the single DuckDB writer
+// workload lane so long TGZ imports cannot monopolize the serialized writer
 // and block web reads or one-off uploads.
-func (db *Database) InsertMarkersBulk(ctx context.Context, tx *sql.Tx, markers []Marker, dbType string, batch int, progress chan<- MarkerBatchProgress, lane WorkloadKind) (err error) {
+func (db *Database) InsertMarkersBulk(ctx context.Context, tx *sql.Tx, markers []Marker, dbType string, batch int, progress chan<- MarkerBatchProgress, lane WorkloadKind) error {
 	if len(markers) == 0 {
 		return nil
 	}
@@ -2561,70 +1913,25 @@ func (db *Database) InsertMarkersBulk(ctx context.Context, tx *sql.Tx, markers [
 	driver := normalizeDBType(dbType)
 	serialized := db.serializedEnabled() && db.pipeline != nil
 
-	if driver == "duckdb" {
-		// DuckDB imports degrade when the UNIQUE index receives random inserts across a
-		// multi-hundred-gigabyte table. Sorting markers by the unique key before batching
-		// keeps B-Tree page splits predictable and lets the engine append through the index
-		// instead of thrashing it. We also collapse duplicates while the slice is ordered so
-		// ON CONFLICT rarely triggers and each chunk stays as small as possible.
-		markers = orderDuckDBMarkers(markers)
-	} else if driver == "clickhouse" {
+	if driver == "clickhouse" {
 		// ClickHouse benefits from early duplicate trimming to keep the later existence
 		// probes small and deterministic even when archives contain overlapping segments.
 		markers = deduplicateMarkers(markers)
 	}
 
-	if driver == "duckdb" {
-		// Columnar engines thrive on wide batches, but widening beyond a few hundred markers has
-		// shown to slow our tgz imports. We keep the DuckDB chunk size at or below a lean ceiling
-		// so VALUES lists stay small and responsive while still allowing callers to request even
-		// smaller batches when latency matters. The helper keeps the choice centralized and easy
-		// to reason about.
-		batch = tuneDuckDBBatchSize(batch, len(markers))
-	}
-
 	var (
-		exec   sqlExecutor
-		txn    *sql.Tx
-		autoTx *sql.Tx
-		total  = len(markers)
-		done   int
+		exec  sqlExecutor
+		total = len(markers)
+		done  int
 	)
 
 	if tx != nil {
-		txn = tx
 		exec = tx
 	} else if serialized {
 		exec = serializedExecutor{db: db, lane: lane}
 	} else {
 		exec = db.DB
 	}
-
-	if driver == "duckdb" && txn == nil && !serialized {
-		// DuckDB spends significant time creating and committing tiny transactions when imports
-		// run chunk-by-chunk. Starting a single transaction up front keeps checkpoints rare and
-		// removes per-chunk overhead without relying on SAVEPOINT support.
-		started, beginErr := db.DB.Begin()
-		if beginErr != nil {
-			return fmt.Errorf("begin duckdb bulk tx: %w", beginErr)
-		}
-		txn = started
-		exec = started
-		autoTx = started
-	}
-
-	defer func() {
-		if autoTx == nil {
-			return
-		}
-		if err != nil {
-			_ = autoTx.Rollback()
-			return
-		}
-		if commitErr := autoTx.Commit(); commitErr != nil {
-			err = fmt.Errorf("commit duckdb bulk tx: %w", commitErr)
-		}
-	}()
 
 	ph := func(n int) string {
 		if driver == "pgx" {
@@ -2634,10 +1941,7 @@ func (db *Database) InsertMarkersBulk(ctx context.Context, tx *sql.Tx, markers [
 	}
 
 	// Fast-path: when importing a single track into ClickHouse we can assemble one INSERT for
-	// the whole payload. DuckDB struggled with giant VALUES blocks and stalled when tgz imports
-	// fanned out tens of thousands of placeholders, so we keep it on the chunked path to
-	// respect context timeouts. ClickHouse benefits from the one-shot INSERT because it avoids
-	// repeating duplicate probes and keeps the HTTP round-trips low.
+	// the whole payload, avoiding repeated duplicate probes and HTTP requests.
 	if trackID, ok := singleTrack(markers); ok && driver == "clickhouse" {
 		fastStart := time.Now()
 		fastMarkers := markers
@@ -2806,30 +2110,6 @@ func (db *Database) InsertMarkersBulk(ctx context.Context, tx *sql.Tx, markers [
 			continue
 		}
 		if _, err := chunkExec.ExecContext(ctx, sb.String(), args...); err != nil {
-			// DuckDB may surface duplicates even with ON CONFLICT because older releases treat
-			// constraint violations as fatal during multi-row VALUES. To keep imports flowing we
-			// retry row-by-row and ignore the offending duplicates instead of aborting the entire
-			// batch. This mirrors "Don't panic" while keeping the code portable across engines.
-			if driver == "duckdb" && duckDBIsConflict(err) {
-				mode = "fallback"
-				for _, marker := range chunk {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-					if saveErr := db.SaveMarkerAtomic(ctx, chunkExec, marker, driver); saveErr != nil && !duckDBIsConflict(saveErr) {
-						return fmt.Errorf("duckdb bulk fallback: %w", saveErr)
-					}
-				}
-				done += len(chunk)
-				i = end
-				if progress != nil {
-					select {
-					case progress <- MarkerBatchProgress{Total: total, Done: done, Batch: len(chunk), Mode: mode, Duration: time.Since(chunkStart)}:
-					default:
-					}
-				}
-				continue
-			}
 			return fmt.Errorf("bulk exec: %w", err)
 		}
 		done += len(chunk)
@@ -2844,9 +2124,7 @@ func (db *Database) InsertMarkersBulk(ctx context.Context, tx *sql.Tx, markers [
 	return nil
 }
 
-// deduplicateMarkers collapses markers that would collide on the UNIQUE constraint so DuckDB
-// never needs to resolve duplicate rows inside the same INSERT statement. This keeps imports
-// streaming without surfacing driver-specific errors when archives contain repeated points.
+// deduplicateMarkers filters colliding keys before querying ClickHouse.
 func deduplicateMarkers(markers []Marker) []Marker {
 	if len(markers) < 2 {
 		return markers
@@ -2887,102 +2165,6 @@ func deduplicateMarkers(markers []Marker) []Marker {
 	return unique
 }
 
-// orderDuckDBMarkers sorts markers by the UNIQUE index layout and removes duplicates in one pass.
-// DuckDB keeps large UNIQUE indexes balanced when new rows arrive in roughly ascending order; the
-// deterministic sort makes tgz imports behave like append-only workloads instead of random writes
-// across the 300+ GiB table. We avoid mutexes and lean on slices so the work remains CPU-bound and
-// predictable even on huge archives.
-func orderDuckDBMarkers(markers []Marker) []Marker {
-	if len(markers) < 2 {
-		return markers
-	}
-
-	ordered := append([]Marker(nil), markers...)
-	sort.Slice(ordered, func(i, j int) bool {
-		return lessMarkerByUniqueKey(ordered[i], ordered[j])
-	})
-
-	compact := ordered[:0]
-	var prev Marker
-	for i, m := range ordered {
-		if i > 0 && sameMarkerUniqueKey(m, prev) {
-			continue
-		}
-		compact = append(compact, m)
-		prev = m
-	}
-
-	return compact
-}
-
-// lessMarkerByUniqueKey orders markers according to the markers_unique constraint so B-Tree inserts
-// naturally walk forward through the index instead of scattering writes. Keeping the comparison
-// separate from the sort call documents the intended ordering and makes future schema tweaks easy to
-// propagate in one place.
-func lessMarkerByUniqueKey(a Marker, b Marker) bool {
-	switch {
-	case a.DoseRate != b.DoseRate:
-		return a.DoseRate < b.DoseRate
-	case a.Date != b.Date:
-		return a.Date < b.Date
-	case a.Lon != b.Lon:
-		return a.Lon < b.Lon
-	case a.Lat != b.Lat:
-		return a.Lat < b.Lat
-	case a.CountRate != b.CountRate:
-		return a.CountRate < b.CountRate
-	case a.Zoom != b.Zoom:
-		return a.Zoom < b.Zoom
-	case a.Speed != b.Speed:
-		return a.Speed < b.Speed
-	default:
-		return a.TrackID < b.TrackID
-	}
-}
-
-// sameMarkerUniqueKey checks whether two markers would collide on the UNIQUE constraint. A dedicated
-// helper keeps the equality logic in sync with lessMarkerByUniqueKey, so the deduplication step after
-// sorting remains correct even if the schema evolves.
-func sameMarkerUniqueKey(a Marker, b Marker) bool {
-	return a.DoseRate == b.DoseRate &&
-		a.Date == b.Date &&
-		a.Lon == b.Lon &&
-		a.Lat == b.Lat &&
-		a.CountRate == b.CountRate &&
-		a.Zoom == b.Zoom &&
-		a.Speed == b.Speed &&
-		a.TrackID == b.TrackID
-}
-
-// tuneDuckDBBatchSize keeps DuckDB batches compact so VALUES lists remain responsive even when tgz
-// imports carry tens of thousands of markers. We cap the size to a lean ceiling while still honoring
-// caller hints for even smaller chunks. Channels are unnecessary here because the calculation is
-// deterministic and side-effect free.
-func tuneDuckDBBatchSize(requested int, total int) int {
-	const (
-		defaultBatch = 256 // backstop when callers leave the value unset
-		softCeiling  = 256 // keep statements tight; larger values slowed tgz uploads
-	)
-
-	size := requested
-	if size <= 0 {
-		size = defaultBatch
-	}
-	// DuckDB benefits from compact batches; we cap aggressively so statements stay quick to
-	// execute and do not overwhelm the planner with long VALUES tuples.
-	if size > softCeiling {
-		size = softCeiling
-	}
-
-	if total > 0 && size > total {
-		size = total
-	}
-	return size
-}
-
-// singleTrack reports whether the full marker slice belongs to one track. We keep the
-// helper tiny so archive imports can decide between one giant INSERT and chunked
-// batches without sprinkling identical loops across the codebase.
 func singleTrack(markers []Marker) (string, bool) {
 	if len(markers) == 0 {
 		return "", false
@@ -2996,11 +2178,7 @@ func singleTrack(markers []Marker) (string, bool) {
 	return base, true
 }
 
-// insertMarkersSingleStatement assembles one INSERT with all provided markers. We only
-// use it for engines that do not explode with thousands of placeholders per statement
-// (DuckDB and ClickHouse) and when the caller already filtered duplicates. The helper
-// keeps the bulk path deterministic: either the single shot succeeds, or the caller
-// falls back to the chunked variant without sharing mutable state.
+// insertMarkersSingleStatement inserts the filtered ClickHouse measurements in one request.
 func (db *Database) insertMarkersSingleStatement(ctx context.Context, exec sqlExecutor, markers []Marker, driver string) error {
 	if len(markers) == 0 {
 		return nil
@@ -3017,35 +2195,6 @@ func (db *Database) insertMarkersSingleStatement(ctx context.Context, exec sqlEx
 	args := make([]interface{}, 0, len(markers)*19)
 
 	switch driver {
-	case "duckdb":
-		sb.WriteString("INSERT INTO markers (id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country,original_metadata) VALUES ")
-		for i, m := range markers {
-			if i > 0 {
-				sb.WriteString(",")
-			}
-			if m.ID == 0 {
-				m.ID = <-db.idGenerator
-				markers[i].ID = m.ID
-			}
-			sb.WriteString("(")
-			for k := 0; k < 20; k++ {
-				if k > 0 {
-					sb.WriteString(",")
-				}
-				sb.WriteString(ph(len(args) + k + 1))
-			}
-			sb.WriteString(")")
-			args = append(args,
-				m.ID, m.DoseRate, m.Date, m.Lon, m.Lat,
-				m.CountRate, m.Zoom, m.Speed, m.TrackID,
-				nullableFloat64(m.AltitudeValid, m.Altitude),
-				m.Detector, m.Radiation,
-				nullableFloat64(m.TemperatureValid, m.Temperature),
-				nullableFloat64(m.HumidityValid, m.Humidity),
-				m.DeviceID, m.Transport, m.DeviceName, m.Tube, m.Country, originalMetadata(m),
-			)
-		}
-		sb.WriteString(" ON CONFLICT DO NOTHING")
 	case "clickhouse":
 		sb.WriteString("INSERT INTO markers (id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country,original_metadata) VALUES ")
 		for i, m := range markers {
@@ -3079,11 +2228,6 @@ func (db *Database) insertMarkersSingleStatement(ctx context.Context, exec sqlEx
 	}
 
 	if _, err := exec.ExecContext(ctx, sb.String(), args...); err != nil {
-		if driver == "duckdb" && duckDBIsConflict(err) {
-			// DuckDB occasionally reports conflicts even with ON CONFLICT. We treat that as a
-			// benign situation so callers can fall back to the chunked path without losing progress.
-			return nil
-		}
 		return err
 	}
 	return nil
@@ -3266,11 +2410,6 @@ ON CONFLICT DO NOTHING`,
 			nullableFloat64(m.TemperatureValid, m.Temperature),
 			nullableFloat64(m.HumidityValid, m.Humidity),
 			m.DeviceID, m.Transport, m.DeviceName, m.Tube, m.Country, originalMetadata(m))
-		if driver == "duckdb" && duckDBIsConflict(err) {
-			// DuckDB occasionally reports constraint violations even when ON CONFLICT is
-			// present. We treat those as benign so imports do not halt on duplicates.
-			return nil
-		}
 		return err
 	}
 }
@@ -3322,22 +2461,6 @@ func (db *Database) realtimeExistsClickHouse(deviceID string, measuredAt int64) 
 	return true, nil
 }
 
-// duckDBIsConflict detects duplicate-key errors reported by DuckDB so callers can retry safely.
-// DuckDB tends to use user-facing phrases like "duplicate key" inside a Constraint Error message.
-func duckDBIsConflict(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	if strings.Contains(msg, "duplicate key") || strings.Contains(msg, "constraint error") {
-		return true
-	}
-
-	// DuckDB reports intra-statement collisions with a dedicated error string when
-	// multiple rows try to update the same target during ON CONFLICT handling.
-	return strings.Contains(msg, "update the same row twice")
-}
-
 // InsertRealtimeMeasurement stores live device data and skips duplicates.
 // A little copying is better than a little dependency, so we build SQL by hand.
 func (db *Database) InsertRealtimeMeasurement(m RealtimeMeasurement, dbType string) error {
@@ -3352,55 +2475,6 @@ ON CONFLICT ON CONSTRAINT realtime_unique DO NOTHING`,
 				m.DeviceID, m.Transport, m.DeviceName, m.Tube, m.Country,
 				m.Value, m.Unit, m.Lat, m.Lon, m.MeasuredAt, m.FetchedAt, m.Extra)
 			return err
-
-		case "duckdb":
-			// DuckDB currently refuses to update indexed columns inside an ON CONFLICT branch.
-			// To keep markers fresh we replace the row inside a transaction: delete the stale
-			// entry and insert the latest reading.  Concurrent writers may collide, so we
-			// retry politely when DuckDB reports a duplicate-key race, mirroring "Don't panic"
-			// by keeping the logic straightforward and resilient.
-			const maxDuckDBRetries = 3
-			var lastConflict error
-
-			for attempt := 0; attempt < maxDuckDBRetries; attempt++ {
-				tx, err := conn.BeginTx(ctx, nil)
-				if err != nil {
-					return fmt.Errorf("begin duckdb realtime tx: %w", err)
-				}
-
-				if _, execErr := tx.ExecContext(ctx, `DELETE FROM realtime_measurements WHERE device_id = ? AND measured_at = ?`, m.DeviceID, m.MeasuredAt); execErr != nil {
-					_ = tx.Rollback()
-					return fmt.Errorf("duckdb delete realtime: %w", execErr)
-				}
-
-				if _, execErr := tx.ExecContext(ctx, `
-INSERT INTO realtime_measurements
-      (device_id,transport,device_name,tube,country,value,unit,lat,lon,measured_at,fetched_at,extra)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-					m.DeviceID, m.Transport, m.DeviceName, m.Tube, m.Country,
-					m.Value, m.Unit, m.Lat, m.Lon, m.MeasuredAt, m.FetchedAt, m.Extra); execErr != nil {
-					_ = tx.Rollback()
-					if duckDBIsConflict(execErr) {
-						lastConflict = execErr
-						continue
-					}
-					return fmt.Errorf("duckdb insert realtime: %w", execErr)
-				}
-
-				if commitErr := tx.Commit(); commitErr != nil {
-					_ = tx.Rollback()
-					if duckDBIsConflict(commitErr) {
-						lastConflict = commitErr
-						continue
-					}
-					return fmt.Errorf("duckdb commit realtime: %w", commitErr)
-				}
-				return nil
-			}
-			if lastConflict != nil {
-				return fmt.Errorf("duckdb realtime conflict after retries: %w", lastConflict)
-			}
-			return fmt.Errorf("duckdb realtime conflict without error context")
 
 		case "clickhouse":
 			exists, err := db.realtimeExistsClickHouse(m.DeviceID, m.MeasuredAt)
@@ -3442,7 +2516,7 @@ ON CONFLICT(device_id,measured_at) DO NOTHING`,
 func (db *Database) GetLatestRealtimeByBounds(ctx context.Context, minLat, minLon, maxLat, maxLon float64, dbType string) ([]Marker, error) {
 	var query string
 	switch strings.ToLower(dbType) {
-	case "pgx", "duckdb":
+	case "pgx":
 		query = `
 SELECT id,device_id,transport,device_name,tube,country,value,unit,lat,lon,measured_at,extra
 FROM realtime_measurements
@@ -3561,7 +2635,7 @@ func (db *Database) GetRealtimeHistory(deviceID string, since int64, dbType stri
 
 	var query string
 	switch strings.ToLower(dbType) {
-	case "pgx", "duckdb":
+	case "pgx":
 		query = `
 SELECT device_id,transport,device_name,tube,country,value,unit,lat,lon,measured_at,fetched_at,extra
 FROM realtime_measurements
@@ -3624,7 +2698,7 @@ func (db *Database) PromoteStaleRealtime(cutoff int64, dbType string) error {
 	gatherErr := db.withSerializedConnectionFor(context.Background(), WorkloadArchive, func(ctx context.Context, conn *sql.DB) error {
 		var q string
 		switch strings.ToLower(dbType) {
-		case "pgx", "duckdb":
+		case "pgx":
 			q = `SELECT device_id FROM realtime_measurements GROUP BY device_id HAVING max(fetched_at) <= $1`
 		default:
 			q = `SELECT device_id FROM realtime_measurements GROUP BY device_id HAVING max(fetched_at) <= ?`
@@ -3746,7 +2820,7 @@ VALUES (%s)`, strings.Join(ph, ","))
 func (db *Database) fetchRealtimeByDevice(id, dbType string) ([]RealtimeMeasurement, error) {
 	var q string
 	switch strings.ToLower(dbType) {
-	case "pgx", "duckdb":
+	case "pgx":
 		q = `SELECT device_id,transport,value,unit,lat,lon,measured_at,fetched_at,extra FROM realtime_measurements WHERE device_id=$1`
 	default:
 		q = `SELECT device_id,transport,value,unit,lat,lon,measured_at,fetched_at,extra FROM realtime_measurements WHERE device_id=?`
@@ -3778,7 +2852,7 @@ func (db *Database) fetchRealtimeByDevice(id, dbType string) ([]RealtimeMeasurem
 func (db *Database) deleteRealtimeDevice(exec sqlExecutor, id, dbType string) error {
 	var q string
 	switch strings.ToLower(dbType) {
-	case "pgx", "duckdb":
+	case "pgx":
 		q = `DELETE FROM realtime_measurements WHERE device_id=$1`
 	default:
 		q = `DELETE FROM realtime_measurements WHERE device_id=?`
@@ -3812,7 +2886,7 @@ type sqlExecutor interface {
 
 // GetMarkersByZoomAndBounds retrieves markers filtered by zoom level and geographical bounds.
 // The caller supplies a context so web requests can cancel ongoing scans and free the serialized
-// DuckDB lane for imports while still bounding the maximum wait via WithTimeout.
+// database lane for imports while still bounding the maximum wait via WithTimeout.
 func (db *Database) GetMarkersByZoomAndBounds(ctx context.Context, zoom int, minLat, minLon, maxLat, maxLon float64, dbType string) ([]Marker, error) {
 	// The helper below keeps all marker lookups flowing through the serialized
 	// pipeline. This mirrors the Go proverb "Don't communicate by sharing
@@ -4171,7 +3245,7 @@ func (db *Database) queryMarkers(ctx context.Context, where string, args []inter
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// Bound the time each read spends holding the single DuckDB connection so map refreshes
+	// Bound the time each read spends holding a pooled connection so map refreshes
 	// cannot pause long-running imports indefinitely. We still reuse the request context so
 	// disconnects release the lane immediately.
 	ctx, cancel := context.WithTimeout(ctx, serializedWaitFloor)
