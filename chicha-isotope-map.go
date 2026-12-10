@@ -1134,7 +1134,6 @@ func processBGeigieZenFile(
 	if err != nil {
 		return database.Bounds{}, trackID, err
 	}
-	applyDeviceNameToMarkers(markers, "bGeigie")
 	return processAndStoreMarkers(markers, trackID, db, dbType)
 }
 
@@ -1222,6 +1221,8 @@ func parseBGeigieLog(reader io.Reader) ([]database.Marker, error) {
 		}
 
 		dose := 0.0
+		deviceName := "bGeigie"
+		czechRad := strings.HasPrefix(p[0], "$CZ")
 		if cpm > 0 {
 			dose = cpm / cpmPerMicroSv
 		} else if cps > 0 {
@@ -1234,6 +1235,17 @@ func parseBGeigieLog(reader io.Reader) ([]database.Marker, error) {
 		countRate := cps
 		if countRate == 0 && cpm > 0 {
 			countRate = cpm / 60.0
+		}
+		if czechRad {
+			pulses := environment.Number(p[4])
+			if pulses == nil || *pulses < 0 {
+				skipped++
+				continue
+			}
+			// SÚRO's converter uses five-second pulses and 328.5 CPM per µSv/h.
+			deviceName = "CzechRad"
+			countRate = *pulses / 5
+			dose = *pulses * 12 / 328.5
 		}
 
 		original := &environment.Original{
@@ -1248,8 +1260,8 @@ func parseBGeigieLog(reader io.Reader) ([]database.Marker, error) {
 			original.Fix = p[12]
 		}
 		original.CountStatus = p[6]
-		switch p[0] {
-		case "$BNXRDD":
+		switch {
+		case p[0] == "$BNXRDD":
 			fiveSeconds := 5.0
 			original.Integration = &fiveSeconds
 			if len(p) >= 14 {
@@ -1258,7 +1270,7 @@ func parseBGeigieLog(reader io.Reader) ([]database.Marker, error) {
 			if len(p) >= 15 {
 				original.FixQuality = environment.Integer(p[14])
 			}
-		case "$BNRDD":
+		case p[0] == "$BNRDD" || czechRad:
 			fiveSeconds := 5.0
 			original.Integration = &fiveSeconds
 			if len(p) >= 14 {
@@ -1272,14 +1284,15 @@ func parseBGeigieLog(reader io.Reader) ([]database.Marker, error) {
 			}
 		}
 		markers = append(markers, database.Marker{
-			Original:  original,
-			DoseRate:  dose,
-			Date:      ts,
-			Lon:       lon,
-			Lat:       lat,
-			CountRate: countRate,
-			Zoom:      0,
-			Speed:     0,
+			Original:   original,
+			DeviceName: deviceName,
+			DoseRate:   dose,
+			Date:       ts,
+			Lon:        lon,
+			Lat:        lat,
+			CountRate:  countRate,
+			Zoom:       0,
+			Speed:      0,
 		})
 		parsed++
 	}
@@ -1320,10 +1333,7 @@ func looksLikeBGeigieLine(line string) bool {
 	if len(head) < 4 {
 		return false
 	}
-	if !strings.HasSuffix(head, "RDD") {
-		return false
-	}
-	return true
+	return strings.HasSuffix(head, "RDD") || head == "CZRA1"
 }
 
 var speedCatalog = map[string]SpeedRange{
@@ -1508,7 +1518,7 @@ func convertRhToSv(markers []database.Marker) []database.Marker {
 func filterZeroMarkers(markers []database.Marker) []database.Marker {
 	filteredMarkers := []database.Marker{}
 	for _, m := range markers {
-		if m.DoseRate == 0 && m.CountRate == 0 && (m.Original == nil || environment.CPS(*m.Original) == nil) {
+		if m.DoseRate == 0 && !m.DoseRateValid && m.CountRate == 0 && (m.Original == nil || environment.CPS(*m.Original) == nil) {
 			continue
 		}
 		filteredMarkers = append(filteredMarkers, m)
@@ -2460,7 +2470,7 @@ func parseDate(s string, loc *time.Location) int64 {
 // parseGPX (stream) — token-driven GPX 1.1 parser (AtomSwift).
 // Uses xml.Decoder directly on io.Reader, so we do *zero* extra allocations.
 // =====================================================================================
-func parseGPX(trackID string, r io.Reader) ([]database.Marker, error) {
+func parseGPX(trackID string, r io.Reader, radexM bool) ([]database.Marker, error) {
 	logT(trackID, "GPX", "parser start (stream)")
 
 	type result struct {
@@ -2479,6 +2489,7 @@ func parseGPX(trackID string, r io.Reader) ([]database.Marker, error) {
 			tUnix, doseSv float64
 			count, speed  float64
 			original      *environment.Original
+			radexDose     *float64
 		)
 
 		for {
@@ -2494,15 +2505,32 @@ func parseGPX(trackID string, r io.Reader) ([]database.Marker, error) {
 			switch el := tok.(type) {
 			case xml.StartElement:
 				switch el.Name.Local {
+				case "gpx":
+					for _, attribute := range el.Attr {
+						if attribute.Name.Local == "creator" && strings.HasPrefix(strings.ToLower(attribute.Value), "radexm") {
+							radexM = true
+						}
+					}
 				case "trkpt":
 					inTrkpt = true
 					original = &environment.Original{Format: "gpx"}
+					if radexM {
+						original.Format = "radexm-gpx"
+					}
+					radexDose = nil
 					lat, lon, tUnix, doseSv, count, speed = 0, 0, 0, 0, 0, 0
+					if radexM {
+						lat, lon = math.NaN(), math.NaN()
+					}
 					for _, a := range el.Attr {
+						coordinate, err := strconv.ParseFloat(a.Value, 64)
+						if radexM && err != nil {
+							coordinate = math.NaN()
+						}
 						if a.Name.Local == "lat" {
-							lat = parseFloat(a.Value)
+							lat = coordinate
 						} else if a.Name.Local == "lon" {
-							lon = parseFloat(a.Value)
+							lon = coordinate
 						}
 					}
 				case "ele", "geoidheight", "fix", "sat", "hdop", "vdop", "atemp", "temp", "humidity", "pressure", "deviceid", "horizontalaccuracy", "verticalaccuracy", "counts", "integrationtime":
@@ -2512,7 +2540,12 @@ func parseGPX(trackID string, r io.Reader) ([]database.Marker, error) {
 							out <- result{err: err}
 							return
 						}
-						setOriginalField(original, el.Name.Local, raw)
+						if radexM && el.Name.Local == "ele" {
+							// RadexM writes µR/h into the elevation element of its GPX export.
+							radexDose = environment.Number(raw)
+						} else {
+							setOriginalField(original, el.Name.Local, raw)
+						}
 					}
 				case "time":
 					if inTrkpt {
@@ -2520,6 +2553,10 @@ func parseGPX(trackID string, r io.Reader) ([]database.Marker, error) {
 						_ = dec.DecodeElement(&ts, &el)
 						if tt, err := time.Parse(time.RFC3339, ts); err == nil {
 							tUnix = float64(tt.Unix())
+							if radexM {
+								milliseconds := tt.UnixMilli()
+								original.TimestampMillis = &milliseconds
+							}
 						}
 					}
 				case "doserate":
@@ -2548,17 +2585,26 @@ func parseGPX(trackID string, r io.Reader) ([]database.Marker, error) {
 			case xml.EndElement:
 				if el.Name.Local == "trkpt" && inTrkpt {
 					inTrkpt = false
-					if doseSv == 0 && count == 0 && environment.CPS(*original) == nil {
+					deviceName := ""
+					if radexM {
+						if radexDose == nil || *radexDose < 0 || !validRadexCoordinates(lat, lon) || tUnix <= 0 {
+							continue
+						}
+						deviceName = "RADEX"
+						doseSv = *radexDose / 100
+					} else if doseSv == 0 && count == 0 && environment.CPS(*original) == nil {
 						continue
 					}
 					out <- result{marker: database.Marker{
-						Original:  original,
-						Lat:       lat,
-						Lon:       lon,
-						Date:      int64(tUnix),
-						DoseRate:  doseSv,
-						CountRate: count,
-						Speed:     speed,
+						Original:      original,
+						DeviceName:    deviceName,
+						DoseRateValid: radexM,
+						Lat:           lat,
+						Lon:           lon,
+						Date:          int64(tUnix),
+						DoseRate:      doseSv,
+						CountRate:     count,
+						Speed:         speed,
 					}}
 				}
 			}
@@ -2592,6 +2638,7 @@ func parseKML(trackID string, r io.Reader) ([]database.Marker, error) {
 		inPlacemark  bool
 		lat, lon     float64
 		name, desc   string
+		styleURL     string
 		markers      []database.Marker
 		tz           *time.Location // ← NEW: chosen once
 		original     *environment.Original
@@ -2614,6 +2661,7 @@ func parseKML(trackID string, r io.Reader) ([]database.Marker, error) {
 			switch el.Name.Local {
 			case "Placemark":
 				inPlacemark, lat, lon, name, desc = true, 0, 0, "", ""
+				styleURL = ""
 				original = &environment.Original{Format: "kml"}
 				altitudeMode = ""
 				inPoint = false
@@ -2624,6 +2672,10 @@ func parseKML(trackID string, r io.Reader) ([]database.Marker, error) {
 			case "description":
 				if inPlacemark {
 					_ = dec.DecodeElement(&desc, &el)
+				}
+			case "styleUrl":
+				if inPlacemark {
+					_ = dec.DecodeElement(&styleURL, &el)
 				}
 			case "Point":
 				inPoint = inPlacemark
@@ -2681,6 +2733,10 @@ func parseKML(trackID string, r io.Reader) ([]database.Marker, error) {
 					}
 				}
 				inPlacemark = false
+				if devicePoint, ok := parseRadexMPlacemark(styleURL, desc, lat, lon, tz); ok {
+					markers = append(markers, devicePoint)
+					continue
+				}
 				dose := extractDoseRate(name)
 				if dose == 0 {
 					dose = extractDoseRate(desc)
@@ -2709,6 +2765,38 @@ func parseKML(trackID string, r io.Reader) ([]database.Marker, error) {
 	return markers, nil
 }
 
+// RadexM KMZ uses numbered point styles and writes both dose units into the description.
+var radexMPlacemark = regexp.MustCompile(`(?i)^([^\r\n]+)\r?\n([0-9.,]+)\s+(?:[µμu]sv/h|мкзв/ч)\r?\n[0-9.,]+\s+(?:[µμu]r/h|мкр/ч)\r?\n([0-9.,]+)\s+(?:cps|имп/[сc])$`)
+
+func parseRadexMPlacemark(styleURL, description string, lat, lon float64, location *time.Location) (database.Marker, bool) {
+	styleID, found := strings.CutPrefix(strings.TrimSpace(styleURL), "#F")
+	if !found || !validRadexCoordinates(lat, lon) {
+		return database.Marker{}, false
+	}
+	if _, err := strconv.Atoi(styleID); err != nil {
+		return database.Marker{}, false
+	}
+	fields := radexMPlacemark.FindStringSubmatch(strings.TrimSpace(description))
+	if fields == nil {
+		return database.Marker{}, false
+	}
+	if location == nil {
+		location = time.UTC
+	}
+	timestamp, err := time.ParseInLocation("2006-01-02 15:04:05", fields[1], location)
+	dose := environment.Number(strings.ReplaceAll(fields[2], ",", "."))
+	rate := environment.Number(strings.ReplaceAll(fields[3], ",", "."))
+	if err != nil || dose == nil || rate == nil {
+		return database.Marker{}, false
+	}
+	// The zero elevation in the exported coordinate triple is a placeholder.
+	return database.Marker{
+		Original:   &environment.Original{Format: "radexm-kml", Source: fields[1], CountRate: rate},
+		DeviceName: "RADEX", DoseRate: *dose, DoseRateValid: true, CountRate: *rate,
+		Lat: lat, Lon: lon, Date: timestamp.Unix(),
+	}, true
+}
+
 // =====================================================================================
 // parseTextRCTRK.go  — теперь принимает trackID
 // =====================================================================================
@@ -2718,8 +2806,10 @@ func parseTextRCTRK(trackID string, data []byte) ([]database.Marker, error) {
 	var markers []database.Marker
 	lines := strings.Split(string(data), "\n")
 	var deviceID *string
+	deviceName := rctrkDeviceFamily
 	if header := strings.Split(lines[0], "\t"); len(header) > 1 {
 		deviceID = environment.Text(header[1])
+		deviceName = rctrkDeviceLabel(header[1:2])
 	}
 
 	for idx, line := range lines {
@@ -2753,24 +2843,25 @@ func parseTextRCTRK(trackID string, data []byte) ([]database.Marker, error) {
 		}
 
 		markers = append(markers, database.Marker{
-			Original:  &environment.Original{Format: "rctrk-text", DeviceID: deviceID, HorizontalError: environment.Number(fields[5]), CountRate: environment.Number(fields[7])},
-			DoseRate:  doseRaw / 100.0,
-			CountRate: countRaw,
-			Lat:       lat,
-			Lon:       lon,
-			Date:      t.Unix(),
+			Original:   &environment.Original{Format: "rctrk-text", DeviceID: deviceID, HorizontalError: environment.Number(fields[5]), CountRate: environment.Number(fields[7])},
+			DeviceName: deviceName,
+			DoseRate:   doseRaw / 100.0,
+			CountRate:  countRaw,
+			Lat:        lat,
+			Lon:        lon,
+			Date:       t.Unix(),
 		})
 	}
 
 	logT(trackID, "RCTRK", "text parser done, parsed=%d markers", len(markers))
+	if len(markers) == 0 {
+		return nil, errors.New("no valid text RCTRK measurements")
+	}
 	return markers, nil
 }
 
-// =====================================================================================
-// parseAtomSwiftCSV (stream) — parses huge .csv produced by AtomSwift logger
-// fast & memory-friendly: no ReadAll(), we read record-by-record through bufio.Reader.
-// =====================================================================================
-func parseAtomSwiftCSV(trackID string, r io.Reader) ([]database.Marker, error) {
+// parseTrackCSV reads AtomSwift and RadexM exports without buffering the input file.
+func parseTrackCSV(trackID string, r io.Reader) ([]database.Marker, error) {
 	logT(trackID, "CSV", "parser start (stream)")
 
 	br := bufio.NewReaderSize(r, 512*1024) // 512 KiB read-ahead buffer
@@ -2782,6 +2873,9 @@ func parseAtomSwiftCSV(trackID string, r io.Reader) ([]database.Marker, error) {
 	header, err := cr.Read()
 	if err != nil {
 		return nil, fmt.Errorf("CSV header: %v", err)
+	}
+	if isRadexMCSVHeader(header) {
+		return parseRadexMCSV(cr)
 	}
 
 	markers := make([]database.Marker, 0, 4096) // pre-allocate reasonable cap
@@ -2842,8 +2936,73 @@ func parseAtomSwiftCSV(trackID string, r io.Reader) ([]database.Marker, error) {
 	return markers, nil
 }
 
-// processAtomSwiftCSVFile handles *.csv uploads from AtomSwift logger.
-func processAtomSwiftCSVFile(
+// RadexM CSV writes localized headings and the phone's clock without its offset.
+func isRadexMCSVHeader(columns []string) bool {
+	if len(columns) != 7 {
+		return false
+	}
+	heading := strings.ToLower(strings.Join(columns, ";"))
+	heading = strings.TrimPrefix(heading, "\ufeff")
+	heading = strings.ReplaceAll(heading, "μ", "µ")
+	return heading == "time;latitude;longitude;µsv/h;µr/h;cps;comment" ||
+		heading == "время;широта;долгота;мкзв/ч;мкр/ч;имп/с;комментарий"
+}
+
+func parseRadexMCSV(reader *csv.Reader) ([]database.Marker, error) {
+	var markers []database.Marker
+	var location *time.Location
+	for row := 2; ; row++ {
+		record, err := reader.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("RadexM CSV row %d: %w", row, err)
+		}
+		if len(record) < 6 {
+			continue
+		}
+		lat := environment.Number(strings.ReplaceAll(record[1], ",", "."))
+		lon := environment.Number(strings.ReplaceAll(record[2], ",", "."))
+		dose := environment.Number(strings.ReplaceAll(record[3], ",", "."))
+		if lat == nil || lon == nil || !validRadexCoordinates(*lat, *lon) || dose == nil || *dose < 0 {
+			continue
+		}
+		if location == nil {
+			location = getTimeZoneByLongitude(*lon)
+			if location == nil {
+				location = time.UTC
+			}
+		}
+		recordedTime := strings.TrimSpace(record[0])
+		timestamp, err := time.ParseInLocation("02.01.2006 15:04", recordedTime, location)
+		if err != nil {
+			timestamp, err = time.ParseInLocation("02.01.2006 03:04 PM", recordedTime, location)
+		}
+		if err != nil {
+			continue
+		}
+		original := &environment.Original{
+			Format: "radexm-csv", Source: recordedTime,
+			CountRate: environment.Number(strings.ReplaceAll(record[5], ",", ".")),
+		}
+		markers = append(markers, database.Marker{
+			Original: original, DeviceName: "RADEX", DoseRate: *dose, DoseRateValid: true,
+			CountRate: environment.Value(original.CountRate), Lat: *lat, Lon: *lon, Date: timestamp.Unix(),
+		})
+	}
+	if len(markers) == 0 {
+		return nil, errors.New("RadexM CSV contains no located measurements")
+	}
+	return markers, nil
+}
+
+func validRadexCoordinates(lat, lon float64) bool {
+	return (lat != 0 || lon != 0) && math.Abs(lat) <= 90 && math.Abs(lon) <= 180
+}
+
+// processTrackCSVFile handles AtomSwift and RadexM track exports.
+func processTrackCSVFile(
 	file multipart.File,
 	trackID string,
 	db *database.Database,
@@ -2852,7 +3011,7 @@ func processAtomSwiftCSVFile(
 
 	logT(trackID, "CSV", "▶ start (stream)")
 
-	markers, err := parseAtomSwiftCSV(trackID, file)
+	markers, err := parseTrackCSV(trackID, file)
 	if err != nil {
 		return database.Bounds{}, trackID, fmt.Errorf("parse CSV: %w", err)
 	}
@@ -2862,20 +3021,21 @@ func processAtomSwiftCSVFile(
 	if err != nil {
 		return bbox, trackID, err
 	}
-	logT(trackID, "BGEIGIE", "✔ done")
+	logT(trackID, "CSV", "✔ done")
 	return bbox, trackID, nil
 }
 
 // processGPXFile handles plain *.gpx uploads in streaming mode.
 func processGPXFile(
 	file multipart.File,
+	filename string,
 	trackID string,
 	db *database.Database,
 	dbType string,
 ) (database.Bounds, string, error) {
 	logT(trackID, "GPX", "▶ start (stream)")
 
-	markers, err := parseGPX(trackID, file)
+	markers, err := parseGPX(trackID, file, strings.HasSuffix(strings.ToLower(filename), ".radex.gpx"))
 	if err != nil {
 		return database.Bounds{}, trackID, fmt.Errorf("parse GPX: %w", err)
 	}
@@ -2984,20 +3144,32 @@ func processKMZFile(
 // RCTRK device helpers.
 // -----------------------------------------------------------------------------
 
-// rctrkDeviceLabel trims serial suffixes so we only store the device model.
+const rctrkDeviceFamily = "RadiaCode"
+
+var rctrkDeviceModel = regexp.MustCompile(`(?i)^(?:radia[\s_-]*code|rc)[\s_-]*([0-9]{3}g?|zero)(?:$|[^[:alnum:]])`)
+
+// rctrkDeviceLabel publishes the common model while keeping serials in original metadata.
 func rctrkDeviceLabel(devices []string) string {
+	var model string
 	for _, raw := range devices {
-		label := strings.TrimSpace(raw)
-		if label == "" {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
 			continue
 		}
-		parts := strings.Split(label, "-")
-		if len(parts) >= 2 {
-			return strings.Join(parts[:2], "-")
+		match := rctrkDeviceModel.FindStringSubmatch(raw)
+		if match == nil {
+			return rctrkDeviceFamily
 		}
-		return label
+		detected := strings.ToUpper(match[1])
+		if model != "" && model != detected {
+			return rctrkDeviceFamily
+		}
+		model = detected
 	}
-	return ""
+	if model != "" {
+		return "RC-" + model
+	}
+	return rctrkDeviceFamily
 }
 
 // applyDeviceNameToMarkers keeps the pipeline simple by stamping the label once.
@@ -3079,20 +3251,25 @@ func processRCTRKFile(
 			data.Markers[index].Original = &environment.Original{Format: "rctrk-json", DeviceID: deviceID, Altitude: measurement.Altitude, Temperature: measurement.Temperature, Humidity: measurement.Humidity, Pressure: measurement.Pressure, HorizontalError: measurement.Accuracy, Counts: measurement.Counts, Integration: measurement.Integration, CountRate: measurement.CountRate, Speed: measurement.Speed}
 		}
 		deviceName := rctrkDeviceLabel(data.Devices)
-		if deviceName != "" {
-			logT(trackID, "RCTRK", "device name: %s", deviceName)
-			applyDeviceNameToMarkers(data.Markers, deviceName)
+		logT(trackID, "RCTRK", "device name: %s", deviceName)
+		for index := range data.Markers {
+			marker := &data.Markers[index]
+			if rctrkDeviceModel.MatchString(strings.TrimSpace(marker.DeviceName)) {
+				marker.DeviceName = rctrkDeviceLabel([]string{marker.DeviceName})
+			} else if rctrkDeviceModel.MatchString(strings.TrimSpace(marker.Detector)) {
+				marker.DeviceName = rctrkDeviceLabel([]string{marker.Detector})
+			} else {
+				marker.DeviceName = deviceName
+			}
 		}
 
 		bbox, storedTrackID, err := processAndStoreMarkers(data.Markers, trackID, db, dbType)
 		if err != nil {
 			return bbox, storedTrackID, err
 		}
-		if deviceName != "" {
-			// Fill missing labels after insert because ON CONFLICT can skip rows on duplicates.
-			if err := db.FillMissingTrackDeviceName(context.Background(), storedTrackID, deviceName, dbType); err != nil {
-				return bbox, storedTrackID, err
-			}
+		// Fill missing labels after insert because ON CONFLICT can skip rows on duplicates.
+		if err := db.FillMissingTrackDeviceName(context.Background(), storedTrackID, deviceName, dbType); err != nil {
+			return bbox, storedTrackID, err
 		}
 		return bbox, storedTrackID, nil
 	}
@@ -3104,7 +3281,12 @@ func processRCTRKFile(
 	}
 	logT(trackID, "RCTRK", "parsed %d markers (text)", len(markers))
 
-	return processAndStoreMarkers(markers, trackID, db, dbType)
+	deviceName := markers[0].DeviceName
+	bbox, storedTrackID, err := processAndStoreMarkers(markers, trackID, db, dbType)
+	if err != nil {
+		return bbox, storedTrackID, err
+	}
+	return bbox, storedTrackID, db.FillMissingTrackDeviceName(context.Background(), storedTrackID, deviceName, dbType)
 }
 
 // processAtomFastFile handles Atom Fast JSON export (*.json).
@@ -3542,11 +3724,11 @@ func recoverMetadataFile(done <-chan struct{}, db *database.Database, trackID, p
 	case ".log", ".txt":
 		markers, err = parseBGeigieLog(file)
 	case ".gpx":
-		markers, err = parseGPX(trackID, file)
+		markers, err = parseGPX(trackID, file, strings.HasSuffix(strings.ToLower(name), ".radex.gpx"))
 	case ".kml":
 		markers, err = parseKML(trackID, file)
 	case ".csv":
-		markers, err = parseAtomSwiftCSV(trackID, file)
+		markers, err = parseTrackCSV(trackID, file)
 	case ".atom":
 		markers, err = atomfastimport.ParseAtom(file)
 	case ".tgz", ".gz":
@@ -5420,12 +5602,13 @@ func (l *safecastAPILoader) storeImport(ctx context.Context, imp safecastimport.
 	trackID := fmt.Sprintf("safecast-%s", sourceID)
 	markers, err := parseBGeigieLog(bytes.NewReader(content))
 	finalTrackID := trackID
+	deviceName := ""
 	if err == nil {
+		deviceName = markers[0].DeviceName
 		for index := range markers {
 			markers[index].Original.PublicDeviceID = true
 			markers[index].Original.Source = "safecast:" + sourceID
 		}
-		applyDeviceNameToMarkers(markers, "bGeigie")
 		_, finalTrackID, err = processAndStoreMarkers(markers, trackID, l.db, l.dbType)
 	}
 	if err != nil {
@@ -5438,7 +5621,6 @@ func (l *safecastAPILoader) storeImport(ctx context.Context, imp safecastimport.
 		return err
 	}
 
-	deviceName := "bGeigie"
 	logT(finalTrackID, "Safecast", "device name: %s", deviceName)
 	if err := l.db.FillMissingTrackDeviceName(ctx, finalTrackID, deviceName, l.dbType); err != nil {
 		return err
@@ -6049,9 +6231,9 @@ func uploadLocalFiles(ctx context.Context, filePaths []string, emitProgress func
 		case ".kmz":
 			bbox, trackID, err = processKMZFile(openedFile, trackID, db, *dbType)
 		case ".gpx":
-			bbox, trackID, err = processGPXFile(openedFile, trackID, db, *dbType)
+			bbox, trackID, err = processGPXFile(openedFile, filename, trackID, db, *dbType)
 		case ".csv":
-			bbox, trackID, err = processAtomSwiftCSVFile(openedFile, trackID, db, *dbType)
+			bbox, trackID, err = processTrackCSVFile(openedFile, trackID, db, *dbType)
 		case ".atom":
 			bbox, trackID, err = processAtomArchiveFile(openedFile, trackID, db, *dbType)
 		case ".rctrk":
@@ -6596,9 +6778,9 @@ func uploadHandler(w http.ResponseWriter, r *http.Request) {
 		case ".kmz":
 			bbox, trackID, err = processKMZFile(f, trackID, db, *dbType)
 		case ".gpx":
-			bbox, trackID, err = processGPXFile(f, trackID, db, *dbType)
+			bbox, trackID, err = processGPXFile(f, fh.Filename, trackID, db, *dbType)
 		case ".csv":
-			bbox, trackID, err = processAtomSwiftCSVFile(f, trackID, db, *dbType)
+			bbox, trackID, err = processTrackCSVFile(f, trackID, db, *dbType)
 		case ".atom":
 			bbox, trackID, err = processAtomArchiveFile(f, trackID, db, *dbType)
 		case ".rctrk":

@@ -308,6 +308,10 @@ func point(marker database.Marker, details environment.Details) environment.Poin
 	if model == "" {
 		model = strings.ToLower(strings.TrimSpace(marker.Detector))
 	}
+	if model == "radex" || model == "radiacode" {
+		// Importers keep a brand for display even when the file has no detector model.
+		model = ""
+	}
 	original := details.Original
 	if original == nil {
 		original = marker.Original

@@ -10388,15 +10388,36 @@ function atomDetectorStoreURL(detectorName, trackID) {
   } else if (fromAtomFast && (!detector || /^(?:unknown(?:device)?|atom)$/.test(detector))) {
     productPath = atomFastFallback;
   } else {
+    return null;
+  }
+  return new URL(productPath, russianMap ? 'https://kbradar.org' : 'https://atomspectra.com');
+}
+
+function detectorStoreURL(detectorName, trackID) {
+  const detector = detectorName.trim();
+  const radiacode = detector.match(/^(?:radia[\s_-]*code|rc(?=[\s_-]*(?:\d{3}g?|zero)(?:$|[^a-z0-9])))[\s_-]*(?:(102|103g?|110|zero)(?:$|[^a-z0-9]))?/i);
+  let storeURL;
+  if (radiacode) {
+    const model = radiacode[1] ? radiacode[1].toLowerCase() : '110';
+    storeURL = new URL('/products/radiacode-' + model, 'https://radiacode.com');
+  } else if (/\b(?:czech[\s_-]*rad|s[uú]ro)\b/i.test(detector)) {
+    storeURL = new URL('https://github.com/juhele/CzechRad');
+  } else if (/^(?:b[\s_-]*geigie|safecast\b)/i.test(detector)) {
+    storeURL = new URL('https://bgeigiezen.safecast.jp/store-2/');
+  } else if (/^(?:radex|радэкс|obsidian)/i.test(detector)) {
+    storeURL = new URL('https://quarta-rad.ru/catalog');
+  } else {
+    storeURL = atomDetectorStoreURL(detector, trackID);
+  }
+  if (!storeURL) {
     return '';
   }
-  const storeURL = new URL(productPath, russianMap ? 'https://kbradar.org' : 'https://atomspectra.com');
   storeURL.searchParams.set('utm_source', 'chicha-isotope-map');
   return storeURL.href;
 }
 
 function renderDetectorName(detectorName, trackID, clickable) {
-  const storeURL = atomDetectorStoreURL(detectorName, trackID);
+  const storeURL = detectorStoreURL(detectorName, trackID);
   const label = escapeHtml(detectorName || (storeURL ? 'AtomFast' : ''));
   if (clickable && storeURL) {
     return `<a href="${escapeHtml(storeURL)}" target="_blank" rel="noopener noreferrer">${label}</a>`;

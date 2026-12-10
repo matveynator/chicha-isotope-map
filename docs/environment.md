@@ -51,4 +51,13 @@ DEM по умолчанию — SRTM и ASTER с нативной сеткой �
 
 В карточках замеров для русского языка карты открывается магазин КБ «Радар», а для остальных языков — австралийский Atom Spectra. Ссылки содержат `utm_source=chicha-isotope-map`. Если модель AtomFast неизвестна, открывается страница 8850. [Каталог КБ «Радар»](https://kbradar.org/dosimeters/?utm_source=chicha-isotope-map) · [Каталог Atom Spectra](https://atomspectra.com/collections/personal-radiation-detectors?utm_source=chicha-isotope-map).
 
+Для Safecast и bGeigie карточка открывает магазин bGeigieZen. Для RadiaCode используются страницы моделей 102, 103, 103G, 110 и Zero. Для неизвестных моделей и 101 ссылка ведёт на 110. Выбор этих магазинов одинаков для всех языков и использует тот же `utm_source`. [Магазин Safecast](https://bgeigiezen.safecast.jp/store-2/?utm_source=chicha-isotope-map) · [Каталог RadiaCode](https://radiacode.com/products?utm_source=chicha-isotope-map).
+
+## Треки RADEX и CzechRad
+
+- **RADEX.** В RadexM сохраните трек в CSV, KMZ или GPX. CSV и KMZ поддерживают русские и английские единицы из экспорта Android. Для CSV и KMZ без часового пояса карта приближённо определяет его по долготе начала маршрута. Для точного времени используйте GPX с часовым смещением. [RadexM для Android](https://www.rustore.ru/catalog/app/ru.quartarad.radexm) · [История форматов RadexM на iOS](https://apps.apple.com/ru/app/radexm/id1524841479).
+- В GPX RadexM поле `ele` содержит целое значение мощности дозы в мкР/ч. Если в файле отсутствует `creator="RadexM"`, назовите его `маршрут.radex.gpx` перед загрузкой. Координаты и время читаются из GPX. Высота и скорость счёта в таких GPX отсутствуют. Для Obsidian также принимаются архивы `.atom`, созданные AtomSwift. [Каталог RADEX](https://quarta-rad.ru/catalog?utm_source=chicha-isotope-map).
+- Журналы TXT и CSV настольного RadexRead содержат время и дозу без GPS. Для отображения на карте нужен файл трека с координатами измерений. [Руководство RADEX RD1212](https://mydozimetr.ru/upload/iblock/c15/c15b2eb0ae22dc43e2f6df2ed82dc520.pdf#page=8).
+- **CzechRad.** Файлы LOG загружаются напрямую или через импорт Safecast. Записи `$CZRA1` и прежние заголовки `$CZ…RDD` получают название CzechRad. Мощность дозы вычисляется по пятисекундным импульсам с коэффициентом SÚRO. Карточка открывает страницу проекта. [Проект CzechRad](https://github.com/juhele/CzechRad?utm_source=chicha-isotope-map) · [Конвертер SÚRO](https://github.com/juhele/CzechRad/blob/main/SCRIPTS/source_code_win/CzechRad-LOG2CSV-converter.cpp).
+
 При повторном импорте выгрузки её ранее рассчитанные поля, если они присутствуют, остаются в блоке `archived` отдельно от новых локальных результатов.

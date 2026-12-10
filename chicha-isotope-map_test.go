@@ -476,6 +476,107 @@ $BNXSTS,0300,2012-12-16T17:58:31Z,4618.9612,N,00658.4831,E,5,v3.0.3,0,50,3987,,1
 	}
 }
 
+func TestRCTRKDeviceLabels(t *testing.T) {
+	for _, test := range []struct {
+		devices []string
+		label   string
+	}{
+		{nil, "RadiaCode"},
+		{[]string{"RC-101-000027"}, "RC-101"},
+		{[]string{"RadiaCode 103g / serial-10002"}, "RC-103G"},
+		{[]string{"RC_102_001234", "RC-102-001235"}, "RC-102"},
+		{[]string{"RC-110-1000", "RC-103-1024"}, "RadiaCode"},
+		{[]string{"RadiaCode Zero"}, "RC-ZERO"},
+		{[]string{"serial-only-123456"}, "RadiaCode"},
+	} {
+		if got := rctrkDeviceLabel(test.devices); got != test.label {
+			t.Errorf("rctrkDeviceLabel(%q) = %q, want %q", test.devices, got, test.label)
+		}
+	}
+	markers, err := parseTextRCTRK("rctrk-example", []byte("Track: test\tRC-103G-000123\n1 2025-08-03 12:34:56 45 12 4 12 11\n"))
+	if err != nil || len(markers) != 1 {
+		t.Fatalf("read text RCTRK: %d markers, %v", len(markers), err)
+	}
+	marker := markers[0]
+	if marker.DeviceName != "RC-103G" || environment.Value(marker.Original.DeviceID) != "RC-103G-000123" ||
+		marker.Original.Public().DeviceID != nil {
+		t.Fatalf("unexpected text RCTRK metadata: %+v", marker)
+	}
+}
+
+func TestRadexMTrackFormats(t *testing.T) {
+	tests := []struct {
+		name   string
+		source string
+		format string
+		dose   float64
+		rate   float64
+		parse  func(*strings.Reader) ([]database.Marker, error)
+	}{
+		{
+			"Russian CSV", "\ufeffВремя;Широта;Долгота;мкЗв/ч;мкР/ч;имп/с;Комментарий\r\n" +
+				"01.07.2025 15:14;55.75;37.62;0,134;13;4,5;Stop;with semicolon\r\n",
+			"radexm-csv", 0.134, 4.5,
+			func(reader *strings.Reader) ([]database.Marker, error) { return parseTrackCSV("radexm", reader) },
+		},
+		{
+			"English CSV", "Time;Latitude;Longitude;µSv/h;µR/h;CPS;Comment\n01.07.2025 03:14 PM;55.75;37.62;0.134;13;4.5;\n",
+			"radexm-csv", 0.134, 4.5,
+			func(reader *strings.Reader) ([]database.Marker, error) { return parseTrackCSV("radexm", reader) },
+		},
+		{
+			"GPX", `<gpx version="1.1"><trk><name>Test</name><trkseg><trkpt lat="55.75" lon="37.62">
+<time>2025-07-01T15:14:00.123+03:00</time><ele>13</ele></trkpt></trkseg></trk></gpx>`,
+			"radexm-gpx", 0.13, 0,
+			func(reader *strings.Reader) ([]database.Marker, error) { return parseGPX("radexm", reader, true) },
+		},
+		{
+			"KML in KMZ", `<kml><Document><Placemark id="0"><styleUrl>#F0</styleUrl>
+<Point><coordinates>37.62,55.75,0</coordinates></Point><description>2025-07-01 15:14:00
+0.134 µSv/h
+13 µR/h
+4.5 CPS</description></Placemark></Document></kml>`,
+			"radexm-kml", 0.134, 4.5,
+			func(reader *strings.Reader) ([]database.Marker, error) { return parseKML("radexm", reader) },
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			markers, err := test.parse(strings.NewReader(test.source))
+			if err != nil || len(markers) != 1 {
+				t.Fatalf("read RADEX tracks: %d markers, %v", len(markers), err)
+			}
+			marker := markers[0]
+			if marker.Lat != 55.75 || marker.Lon != 37.62 || marker.Date != 1751372040 ||
+				marker.DeviceName != "RADEX" || marker.DoseRate != test.dose || marker.CountRate != test.rate ||
+				marker.Original.Format != test.format || marker.Original.Altitude != nil {
+				t.Fatalf("unexpected RADEX point: %+v, original %+v", marker, marker.Original)
+			}
+			if test.format == "radexm-gpx" &&
+				(environment.Value(marker.Original.TimestampMillis) != 1751372040123 || marker.Original.CountRate != nil) {
+				t.Fatalf("unexpected GPX telemetry: %+v", marker.Original)
+			}
+		})
+	}
+	if _, err := parseGPX("generic", strings.NewReader(tests[2].source), false); err == nil {
+		t.Fatal("ordinary GPX elevation was interpreted as radiation")
+	}
+}
+
+func TestCzechRadSafecastLog(t *testing.T) {
+	logfile := "# format=2.0.0CzechRad\n$CZRA1,0292,2025-07-01T12:14:23Z,59,9,59,A,4858.4233,N,01428.3254,E,447.43,A,3,1020*1c\n"
+	markers, err := parseBGeigieLog(strings.NewReader(logfile))
+	if err != nil || len(markers) != 1 || !isBGeigieSample(logfile) {
+		t.Fatalf("read CzechRad LOG: %d markers, %v", len(markers), err)
+	}
+	point := markers[0]
+	if point.DeviceName != "CzechRad" || point.DoseRate != 108.0/328.5 || point.CountRate != 1.8 ||
+		point.Original.Format != "CZRA1" || environment.Value(point.Original.DeviceID) != "0292" ||
+		environment.Value(point.Original.HDOP) != 10.2 || environment.Value(point.Original.Altitude) != 447.43 {
+		t.Fatalf("unexpected CzechRad point: %+v, original %+v", point, point.Original)
+	}
+}
+
 func TestMetadataRecoveryAndExport(t *testing.T) {
 	for _, driver := range []string{"sqlite", "chai"} {
 		t.Run(driver, func(t *testing.T) {

@@ -200,7 +200,7 @@ func atomNumber(number float64) *float64 {
 }
 
 func atomDeviceName(deviceType byte) string {
-	names := [...]string{"", "AtomTag", "AtomSwift", "AtomFast", "AtomStart", "AtomGamma", "RadiaCode", "AtomSpectra", "Obsidian"}
+	names := [...]string{"", "AtomTag", "AtomSwift", "AtomFast", "AtomStart", "AtomGamma", "RadiaCode", "AtomSpectra", "RADEX Obsidian"}
 	if int(deviceType) >= len(names) {
 		return ""
 	}
