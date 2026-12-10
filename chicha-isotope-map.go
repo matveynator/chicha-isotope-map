@@ -3780,10 +3780,7 @@ func recoverUpstream(db *database.Database, trackID string) error {
 		if err != nil {
 			return err
 		}
-		markers, err = parseAtomFast(entry.Payload, environment.Text(entry.Device.ID))
-		if err != nil {
-			return err
-		}
+		markers = entry.Markers
 	}
 	_, err = recoverOriginalMeasurements(ctx.Done(), db, trackID, source+":"+sourceID, markers)
 	return err
@@ -4827,25 +4824,12 @@ func startAtomFastLoader(ctx context.Context, db *database.Database, dbType stri
 	setImportStatus("AtomFast", "starting")
 
 	const (
-		defaultAtomFastBaseURL      = "http://www.atomfast.net"
-		defaultAtomFastTrackPage    = "/maps/show/%s/?lat=0&lng=0&z=1"
-		defaultAtomFastPageLimit    = 20
 		defaultAtomFastDelayMin     = 500 * time.Millisecond
 		defaultAtomFastDelayMax     = 1500 * time.Millisecond
 		defaultAtomFastPollInterval = 30 * time.Minute
 	)
 
-	base := strings.TrimRight(strings.TrimSpace(defaultAtomFastBaseURL), "/")
-	trackPage := strings.TrimSpace(defaultAtomFastTrackPage)
-	if trackPage != "" && strings.HasPrefix(trackPage, "/") {
-		trackPage = base + trackPage
-	}
-
-	client := atomfastimport.NewClient(atomfastimport.Config{
-		BaseURL:         base,
-		PageLimit:       defaultAtomFastPageLimit,
-		TrackPageFormat: trackPage,
-	})
+	client := atomfastimport.NewClient(atomfastimport.Config{})
 
 	minDelay := defaultAtomFastDelayMin
 	maxDelay := defaultAtomFastDelayMax
@@ -5122,19 +5106,13 @@ func (l *atomfastLoader) requestTrack(ctx context.Context, jobs chan<- atomfastJ
 }
 
 func (l *atomfastLoader) storeTrack(ctx context.Context, track atomfastimport.TrackPayload, author string) error {
-	if len(track.Payload) == 0 {
+	if len(track.Markers) == 0 {
 		return fmt.Errorf("atomfast track %s empty", track.TrackID)
 	}
 
-	deviceName := strings.TrimSpace(track.Device.Model)
+	deviceName := strings.TrimSpace(track.DeviceName)
 	storedTrackID := atomfastStoredTrackID(track.TrackID)
-
-	markers, err := parseAtomFast(track.Payload, environment.Text(track.Device.ID))
-	if err != nil {
-		return err
-	}
-	applyDeviceNameToMarkers(markers, deviceName)
-	_, finalTrackID, err := processAndStoreMarkers(markers, storedTrackID, l.db, l.dbType)
+	_, finalTrackID, err := processAndStoreMarkers(track.Markers, storedTrackID, l.db, l.dbType)
 	if err != nil {
 		return err
 	}
