@@ -525,10 +525,14 @@ func TestRadexMTrackFormats(t *testing.T) {
 			func(reader *strings.Reader) ([]database.Marker, error) { return parseTrackCSV("radexm", reader) },
 		},
 		{
-			"GPX", `<gpx version="1.1"><trk><name>Test</name><trkseg><trkpt lat="55.75" lon="37.62">
-<time>2025-07-01T15:14:00.123+03:00</time><ele>13</ele></trkpt></trkseg></trk></gpx>`,
+			"GPX", radexMExportGPX,
 			"radexm-gpx", 0.13, 0,
-			func(reader *strings.Reader) ([]database.Marker, error) { return parseGPX("radexm", reader, true) },
+			func(reader *strings.Reader) ([]database.Marker, error) { return parseGPX("radexm", reader) },
+		},
+		{
+			"GPX with creator", strings.Replace(radexMExportGPX, `version="1.1"`, `version="1.1" creator="RadexM"`, 1),
+			"radexm-gpx", 0.13, 0,
+			func(reader *strings.Reader) ([]database.Marker, error) { return parseGPX("radexm", reader) },
 		},
 		{
 			"KML in KMZ", `<kml><Document><Placemark id="0"><styleUrl>#F0</styleUrl>
@@ -558,8 +562,52 @@ func TestRadexMTrackFormats(t *testing.T) {
 			}
 		})
 	}
-	if _, err := parseGPX("generic", strings.NewReader(tests[2].source), false); err == nil {
-		t.Fatal("ordinary GPX elevation was interpreted as radiation")
+}
+
+// The Android exporter omits creator and writes the timestamp before its dose field.
+const radexMExportGPX = `<?xml version='1.0' encoding='UTF-8'?>
+<gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.topografix.com/GPX/1/1 http://www.topografix.com/GPX/1/1/gpx.xsd"><trk><name>2025-07-01T15:14:00.123+03:00</name><trkseg><trkpt lat="55.75" lon="37.62"><time>2025-07-01T15:14:00.123+03:00</time><ele>13</ele></trkpt></trkseg></trk></gpx>`
+
+func TestGPXAutoDetectionPreservesOrdinaryElevation(t *testing.T) {
+	tests := []struct {
+		name string
+		file string
+	}{
+		{
+			"creator with Radex-like points",
+			strings.Replace(radexMExportGPX, `version="1.1"`, `version="1.1" creator="Track logger"`, 1),
+		},
+		{
+			"anonymous standard element order",
+			strings.Replace(radexMExportGPX, "<time>2025-07-01T15:14:00.123+03:00</time><ele>13</ele>",
+				"<ele>13</ele><time>2025-07-01T15:14:00.123+03:00</time>", 1),
+		},
+		{
+			"anonymous timestamp without milliseconds",
+			strings.ReplaceAll(radexMExportGPX, "00.123+03:00", "00+03:00"),
+		},
+		{
+			"anonymous arbitrary track name",
+			strings.Replace(radexMExportGPX, "<name>2025-07-01T15:14:00.123+03:00</name>", "<name>Hiking</name>", 1),
+		},
+		{
+			"anonymous mixed point structure",
+			strings.Replace(radexMExportGPX, "</trkseg>", `<trkpt lat="55.76" lon="37.63"><ele>200</ele>
+<time>2025-07-01T15:14:01.123+03:00</time></trkpt></trkseg>`, 1),
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := parseGPX("anonymous", strings.NewReader(test.file)); err == nil {
+				t.Fatal("GPS elevation was incorrectly imported as radiation")
+			}
+		})
+	}
+	ordinary := strings.Replace(radexMExportGPX, "</trkpt>", "<extensions><doserate>0.25</doserate></extensions></trkpt>", 1)
+	points, err := parseGPX("ordinary", strings.NewReader(ordinary))
+	if err != nil || len(points) != 1 || points[0].DeviceName != "" || points[0].DoseRate != 0.25 ||
+		environment.Value(points[0].Original.Altitude) != 13 {
+		t.Fatalf("ordinary GPX: %+v, %v", points, err)
 	}
 }
 

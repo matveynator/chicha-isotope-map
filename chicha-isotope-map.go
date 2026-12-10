@@ -63,6 +63,7 @@ import (
 	"github.com/matveynator/chicha-isotope-map/pkg/jsonarchive"
 	"github.com/matveynator/chicha-isotope-map/pkg/logger"
 	"github.com/matveynator/chicha-isotope-map/pkg/qrlogoext"
+	"github.com/matveynator/chicha-isotope-map/pkg/radeximport"
 	safecastrealtime "github.com/matveynator/chicha-isotope-map/pkg/safecast-realtime"
 	"github.com/matveynator/chicha-isotope-map/pkg/safecastimport"
 	"github.com/matveynator/chicha-isotope-map/pkg/setupwizard"
@@ -2470,7 +2471,18 @@ func parseDate(s string, loc *time.Location) int64 {
 // parseGPX (stream) — token-driven GPX 1.1 parser (AtomSwift).
 // Uses xml.Decoder directly on io.Reader, so we do *zero* extra allocations.
 // =====================================================================================
-func parseGPX(trackID string, r io.Reader, radexM bool) ([]database.Marker, error) {
+func parseGPX(trackID string, r io.ReadSeeker) ([]database.Marker, error) {
+	markers, err := radeximport.ParseGPX(r)
+	if !errors.Is(err, radeximport.ErrNotRadexGPX) {
+		return markers, err
+	}
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	return parseStandardGPX(trackID, r)
+}
+
+func parseStandardGPX(trackID string, r io.Reader) ([]database.Marker, error) {
 	logT(trackID, "GPX", "parser start (stream)")
 
 	type result struct {
@@ -2489,7 +2501,6 @@ func parseGPX(trackID string, r io.Reader, radexM bool) ([]database.Marker, erro
 			tUnix, doseSv float64
 			count, speed  float64
 			original      *environment.Original
-			radexDose     *float64
 		)
 
 		for {
@@ -2505,32 +2516,15 @@ func parseGPX(trackID string, r io.Reader, radexM bool) ([]database.Marker, erro
 			switch el := tok.(type) {
 			case xml.StartElement:
 				switch el.Name.Local {
-				case "gpx":
-					for _, attribute := range el.Attr {
-						if attribute.Name.Local == "creator" && strings.HasPrefix(strings.ToLower(attribute.Value), "radexm") {
-							radexM = true
-						}
-					}
 				case "trkpt":
 					inTrkpt = true
 					original = &environment.Original{Format: "gpx"}
-					if radexM {
-						original.Format = "radexm-gpx"
-					}
-					radexDose = nil
 					lat, lon, tUnix, doseSv, count, speed = 0, 0, 0, 0, 0, 0
-					if radexM {
-						lat, lon = math.NaN(), math.NaN()
-					}
 					for _, a := range el.Attr {
-						coordinate, err := strconv.ParseFloat(a.Value, 64)
-						if radexM && err != nil {
-							coordinate = math.NaN()
-						}
 						if a.Name.Local == "lat" {
-							lat = coordinate
+							lat = parseFloat(a.Value)
 						} else if a.Name.Local == "lon" {
-							lon = coordinate
+							lon = parseFloat(a.Value)
 						}
 					}
 				case "ele", "geoidheight", "fix", "sat", "hdop", "vdop", "atemp", "temp", "humidity", "pressure", "deviceid", "horizontalaccuracy", "verticalaccuracy", "counts", "integrationtime":
@@ -2540,12 +2534,7 @@ func parseGPX(trackID string, r io.Reader, radexM bool) ([]database.Marker, erro
 							out <- result{err: err}
 							return
 						}
-						if radexM && el.Name.Local == "ele" {
-							// RadexM writes µR/h into the elevation element of its GPX export.
-							radexDose = environment.Number(raw)
-						} else {
-							setOriginalField(original, el.Name.Local, raw)
-						}
+						setOriginalField(original, el.Name.Local, raw)
 					}
 				case "time":
 					if inTrkpt {
@@ -2553,10 +2542,6 @@ func parseGPX(trackID string, r io.Reader, radexM bool) ([]database.Marker, erro
 						_ = dec.DecodeElement(&ts, &el)
 						if tt, err := time.Parse(time.RFC3339, ts); err == nil {
 							tUnix = float64(tt.Unix())
-							if radexM {
-								milliseconds := tt.UnixMilli()
-								original.TimestampMillis = &milliseconds
-							}
 						}
 					}
 				case "doserate":
@@ -2585,26 +2570,17 @@ func parseGPX(trackID string, r io.Reader, radexM bool) ([]database.Marker, erro
 			case xml.EndElement:
 				if el.Name.Local == "trkpt" && inTrkpt {
 					inTrkpt = false
-					deviceName := ""
-					if radexM {
-						if radexDose == nil || *radexDose < 0 || !validRadexCoordinates(lat, lon) || tUnix <= 0 {
-							continue
-						}
-						deviceName = "RADEX"
-						doseSv = *radexDose / 100
-					} else if doseSv == 0 && count == 0 && environment.CPS(*original) == nil {
+					if doseSv == 0 && count == 0 && environment.CPS(*original) == nil {
 						continue
 					}
 					out <- result{marker: database.Marker{
-						Original:      original,
-						DeviceName:    deviceName,
-						DoseRateValid: radexM,
-						Lat:           lat,
-						Lon:           lon,
-						Date:          int64(tUnix),
-						DoseRate:      doseSv,
-						CountRate:     count,
-						Speed:         speed,
+						Original:  original,
+						Lat:       lat,
+						Lon:       lon,
+						Date:      int64(tUnix),
+						DoseRate:  doseSv,
+						CountRate: count,
+						Speed:     speed,
 					}}
 				}
 			}
@@ -3028,14 +3004,13 @@ func processTrackCSVFile(
 // processGPXFile handles plain *.gpx uploads in streaming mode.
 func processGPXFile(
 	file multipart.File,
-	filename string,
 	trackID string,
 	db *database.Database,
 	dbType string,
 ) (database.Bounds, string, error) {
 	logT(trackID, "GPX", "▶ start (stream)")
 
-	markers, err := parseGPX(trackID, file, strings.HasSuffix(strings.ToLower(filename), ".radex.gpx"))
+	markers, err := parseGPX(trackID, file)
 	if err != nil {
 		return database.Bounds{}, trackID, fmt.Errorf("parse GPX: %w", err)
 	}
@@ -3724,7 +3699,7 @@ func recoverMetadataFile(done <-chan struct{}, db *database.Database, trackID, p
 	case ".log", ".txt":
 		markers, err = parseBGeigieLog(file)
 	case ".gpx":
-		markers, err = parseGPX(trackID, file, strings.HasSuffix(strings.ToLower(name), ".radex.gpx"))
+		markers, err = parseGPX(trackID, file)
 	case ".kml":
 		markers, err = parseKML(trackID, file)
 	case ".csv":
@@ -6231,7 +6206,7 @@ func uploadLocalFiles(ctx context.Context, filePaths []string, emitProgress func
 		case ".kmz":
 			bbox, trackID, err = processKMZFile(openedFile, trackID, db, *dbType)
 		case ".gpx":
-			bbox, trackID, err = processGPXFile(openedFile, filename, trackID, db, *dbType)
+			bbox, trackID, err = processGPXFile(openedFile, trackID, db, *dbType)
 		case ".csv":
 			bbox, trackID, err = processTrackCSVFile(openedFile, trackID, db, *dbType)
 		case ".atom":
@@ -6778,7 +6753,7 @@ func uploadHandler(w http.ResponseWriter, r *http.Request) {
 		case ".kmz":
 			bbox, trackID, err = processKMZFile(f, trackID, db, *dbType)
 		case ".gpx":
-			bbox, trackID, err = processGPXFile(f, fh.Filename, trackID, db, *dbType)
+			bbox, trackID, err = processGPXFile(f, trackID, db, *dbType)
 		case ".csv":
 			bbox, trackID, err = processTrackCSVFile(f, trackID, db, *dbType)
 		case ".atom":
