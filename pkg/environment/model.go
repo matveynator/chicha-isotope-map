@@ -12,6 +12,7 @@ type Original struct {
 	Source          string            `json:"source,omitempty"`
 	DeviceID        *string           `json:"deviceID"`
 	PublicDeviceID  bool              `json:"publicDeviceID,omitempty"`
+	TimestampMillis *int64            `json:"timestampMillis,omitempty"`
 	Altitude        *float64          `json:"altitude"`
 	Datum           string            `json:"altitudeDatum,omitempty"`
 	GeoidHeight     *float64          `json:"geoidHeight"`

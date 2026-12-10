@@ -134,7 +134,7 @@
   "title": "Mapa de Radiación Online: [[domain]]",
   "track_id": "ID de trayectoria",
   "upload_button": "Subir",
-  "upload_button_tooltip": "Añada su recorrido de mediciones al mapa. Se admiten .kml, .kmz, .gpx, .csv, .rctrk, .json, .log, así como los dosímetros RadiaCode, AtomFast y SafeCast.\nSi tiene otro dosímetro o su propio formato de registro, escríbanos en el GitHub del proyecto Chicha Isotope Map — añadiremos compatibilidad para que sus mediciones puedan cargarse en el mapa.",
+  "upload_button_tooltip": "Añada su recorrido de mediciones al mapa. Se admiten .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log, así como los dosímetros RadiaCode, AtomFast y SafeCast.\nSi tiene otro dosímetro o su propio formato de registro, escríbanos en el GitHub del proyecto Chicha Isotope Map — añadiremos compatibilidad para que sus mediciones puedan cargarse en el mapa.",
   "upload_error": "Error",
   "waiting_for_server": "Esperando al servidor...",
   "your_location": "Tu ubicación",

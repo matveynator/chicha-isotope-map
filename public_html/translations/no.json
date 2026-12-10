@@ -134,7 +134,7 @@
   "title": "Online strålingskart: [[domain]]",
   "track_id": "Spor-ID",
   "upload_button": "Last opp",
-  "upload_button_tooltip": "Legg til målesporet ditt på kartet. Vi støtter .kml, .kmz, .gpx, .csv, .rctrk, .json, .log samt dosimetrene RadiaCode, AtomFast og SafeCast.\nHvis du har et annet dosimeter eller ditt eget loggformat, skriv til oss på GitHub for Chicha Isotope Map-prosjektet — vi legger til støtte slik at målingene dine kan lastes opp til kartet.",
+  "upload_button_tooltip": "Legg til målesporet ditt på kartet. Vi støtter .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log samt dosimetrene RadiaCode, AtomFast og SafeCast.\nHvis du har et annet dosimeter eller ditt eget loggformat, skriv til oss på GitHub for Chicha Isotope Map-prosjektet — vi legger til støtte slik at målingene dine kan lastes opp til kartet.",
   "upload_error": "Feil",
   "waiting_for_server": "Venter på serveren...",
   "your_location": "Din posisjon",

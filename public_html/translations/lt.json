@@ -138,7 +138,7 @@
   "title": "Radiacijos žemėlapis internete: [[domain]]",
   "track_id": "Maršruto ID",
   "upload_button": "Įkelti",
-  "upload_button_tooltip": "Pridėkite savo matavimų maršrutą į žemėlapį. Palaikome .kml, .kmz, .gpx, .csv, .rctrk, .json, .log, taip pat RadiaCode, AtomFast ir SafeCast dozimetrus.\nJei turite kitą dozimetrą ar savo žurnalo formatą, parašykite mums Chicha Isotope Map projekto GitHub puslapyje — pridėsime palaikymą, kad jūsų matavimus būtų galima įkelti į žemėlapį.",
+  "upload_button_tooltip": "Pridėkite savo matavimų maršrutą į žemėlapį. Palaikome .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log, taip pat RadiaCode, AtomFast ir SafeCast dozimetrus.\nJei turite kitą dozimetrą ar savo žurnalo formatą, parašykite mums Chicha Isotope Map projekto GitHub puslapyje — pridėsime palaikymą, kad jūsų matavimus būtų galima įkelti į žemėlapį.",
   "upload_error": "Klaida",
   "waiting_for_server": "Laukiama serverio...",
   "your_location": "Jūsų vieta",

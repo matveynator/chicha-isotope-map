@@ -134,7 +134,7 @@
   "title": "세계 방さ능 지도 온라인: [[domain]]",
   "track_id": "트랙 ID",
   "upload_button": "업로드",
-  "upload_button_tooltip": "측정 트랙을 지도에 추가하세요. .kml, .kmz, .gpx, .csv, .rctrk, .json, .log와 RadiaCode, AtomFast, SafeCast 선량계를 지원합니다.\n다른 선량계나 자체 로그 형식이 있다면 Chicha Isotope Map 프로젝트 GitHub에 알려 주세요. 측정값을 지도에 업로드할 수 있도록 지원을 추가하겠습니다.",
+  "upload_button_tooltip": "측정 트랙을 지도에 추가하세요. .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log와 RadiaCode, AtomFast, SafeCast 선량계를 지원합니다.\n다른 선량계나 자체 로그 형식이 있다면 Chicha Isotope Map 프로젝트 GitHub에 알려 주세요. 측정값을 지도에 업로드할 수 있도록 지원을 추가하겠습니다.",
   "upload_error": "오류",
   "waiting_for_server": "서버 대기 중...",
   "your_location": "내 위치",

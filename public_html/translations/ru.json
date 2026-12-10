@@ -134,7 +134,7 @@
   "title": "Карта радиации мира онлайн: [[domain]]",
   "track_id": "ID трека",
   "upload_button": "Загрузить",
-  "upload_button_tooltip": "Добавьте свой трек замеров на карту. Поддерживаются .kml, .kmz, .gpx, .csv, .rctrk, .json, .log, а также дозиметры RadiaCode, AtomFast и SafeCast.\nЕсли у вас другой дозиметр или свой формат лога, напишите нам в GitHub проекта Chicha Isotope Map — мы добавим поддержку, чтобы ваши измерения можно было загрузить на карту.",
+  "upload_button_tooltip": "Добавьте свой трек замеров на карту. Поддерживаются .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log, а также дозиметры RadiaCode, AtomFast и SafeCast.\nЕсли у вас другой дозиметр или свой формат лога, напишите нам в GitHub проекта Chicha Isotope Map — мы добавим поддержку, чтобы ваши измерения можно было загрузить на карту.",
   "upload_error": "Ошибка",
   "waiting_for_server": "Ожидание сервера...",
   "your_location": "Ваше местоположение",

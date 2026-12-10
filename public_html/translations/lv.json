@@ -138,7 +138,7 @@
   "title": "Radiācijas karte tiešsaistē: [[domain]]",
   "track_id": "Maršruta ID",
   "upload_button": "Augšupielādēt",
-  "upload_button_tooltip": "Pievienojiet savu mērījumu maršrutu kartei. Atbalstām .kml, .kmz, .gpx, .csv, .rctrk, .json, .log, kā arī RadiaCode, AtomFast un SafeCast dozimetrus.\nJa jums ir cits dozimetrs vai savs žurnāla formāts, rakstiet mums Chicha Isotope Map projekta GitHub lapā — pievienosim atbalstu, lai jūsu mērījumus varētu augšupielādēt kartē.",
+  "upload_button_tooltip": "Pievienojiet savu mērījumu maršrutu kartei. Atbalstām .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log, kā arī RadiaCode, AtomFast un SafeCast dozimetrus.\nJa jums ir cits dozimetrs vai savs žurnāla formāts, rakstiet mums Chicha Isotope Map projekta GitHub lapā — pievienosim atbalstu, lai jūsu mērījumus varētu augšupielādēt kartē.",
   "upload_error": "Kļūda",
   "waiting_for_server": "Gaida serveri...",
   "your_location": "Jūsu atrašanās vieta",

@@ -138,7 +138,7 @@
   "title": "آنلاین د وړانګو نقشه: [[domain]]",
   "track_id": "د ټرېک ID",
   "upload_button": "پورته کول",
-  "upload_button_tooltip": "خپل د اندازه‌ګیرۍ ټرېک نقشې ته ورزیات کړئ. موږ .kml, .kmz, .gpx, .csv, .rctrk, .json, .log او RadiaCode, AtomFast, SafeCast دوزیمترونه ملاتړ کوو.\nکه بل دوزیمتر یا خپل log format لرئ، د Chicha Isotope Map په GitHub کې موږ ته ولیکئ — د پورته کولو ملاتړ به ورزیات کړو.",
+  "upload_button_tooltip": "خپل د اندازه‌ګیرۍ ټرېک نقشې ته ورزیات کړئ. موږ .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log او RadiaCode, AtomFast, SafeCast دوزیمترونه ملاتړ کوو.\nکه بل دوزیمتر یا خپل log format لرئ، د Chicha Isotope Map په GitHub کې موږ ته ولیکئ — د پورته کولو ملاتړ به ورزیات کړو.",
   "upload_error": "تېروتنه",
   "waiting_for_server": "سرور ته انتظار...",
   "your_location": "ستاسو موقعیت",

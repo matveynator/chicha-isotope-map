@@ -138,7 +138,7 @@
   "title": "Spletni zemljevid sevanja: [[domain]]",
   "track_id": "ID sledi",
   "upload_button": "Naloži",
-  "upload_button_tooltip": "Dodajte svojo merilno sled na zemljevid. Podpiramo .kml, .kmz, .gpx, .csv, .rctrk, .json, .log ter dozimetre RadiaCode, AtomFast in SafeCast.\nČe imate drug dozimeter ali lasten format dnevnika, nam pišite na GitHub projekta Chicha Isotope Map — dodali bomo podporo, da boste lahko meritve naložili na zemljevid.",
+  "upload_button_tooltip": "Dodajte svojo merilno sled na zemljevid. Podpiramo .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log ter dozimetre RadiaCode, AtomFast in SafeCast.\nČe imate drug dozimeter ali lasten format dnevnika, nam pišite na GitHub projekta Chicha Isotope Map — dodali bomo podporo, da boste lahko meritve naložili na zemljevid.",
   "upload_error": "Napaka",
   "waiting_for_server": "Čakanje na strežnik...",
   "your_location": "Vaša lokacija",

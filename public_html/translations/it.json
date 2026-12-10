@@ -134,7 +134,7 @@
   "title": "Mappa della Radiazione Online: [[domain]]",
   "track_id": "ID traccia",
   "upload_button": "Carica",
-  "upload_button_tooltip": "Aggiungi la tua traccia di misurazioni alla mappa. Sono supportati .kml, .kmz, .gpx, .csv, .rctrk, .json, .log, oltre ai dosimetri RadiaCode, AtomFast e SafeCast.\nSe hai un altro dosimetro o un formato di log personalizzato, scrivici sul GitHub del progetto Chicha Isotope Map — aggiungeremo il supporto per caricare le tue misurazioni sulla mappa.",
+  "upload_button_tooltip": "Aggiungi la tua traccia di misurazioni alla mappa. Sono supportati .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log, oltre ai dosimetri RadiaCode, AtomFast e SafeCast.\nSe hai un altro dosimetro o un formato di log personalizzato, scrivici sul GitHub del progetto Chicha Isotope Map — aggiungeremo il supporto per caricare le tue misurazioni sulla mappa.",
   "upload_error": "Errore",
   "waiting_for_server": "In attesa del server...",
   "your_location": "La tua posizione",

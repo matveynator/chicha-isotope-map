@@ -134,7 +134,7 @@
   "title": "वैश्विक विकिरण मानचित्र ऑनलाइन: [[domain]]",
   "track_id": "ट्रैक आईडी",
   "upload_button": "अपलोड करें",
-  "upload_button_tooltip": "अपना मापन ट्रैक मानचित्र में जोड़ें। .kml, .kmz, .gpx, .csv, .rctrk, .json, .log और RadiaCode, AtomFast व SafeCast डोज़ीमीटर समर्थित हैं।\nअगर आपके पास कोई दूसरा डोज़ीमीटर या अपना लॉग फ़ॉर्मैट है, तो Chicha Isotope Map प्रोजेक्ट के GitHub पर हमें लिखें — हम समर्थन जोड़ेंगे ताकि आपके माप मानचित्र पर अपलोड किए जा सकें।",
+  "upload_button_tooltip": "अपना मापन ट्रैक मानचित्र में जोड़ें। .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log और RadiaCode, AtomFast व SafeCast डोज़ीमीटर समर्थित हैं।\nअगर आपके पास कोई दूसरा डोज़ीमीटर या अपना लॉग फ़ॉर्मैट है, तो Chicha Isotope Map प्रोजेक्ट के GitHub पर हमें लिखें — हम समर्थन जोड़ेंगे ताकि आपके माप मानचित्र पर अपलोड किए जा सकें।",
   "upload_error": "त्रुटि",
   "waiting_for_server": "सर्वर की प्रतीक्षा कर रहे हैं...",
   "your_location": "आपका स्थान",

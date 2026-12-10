@@ -138,7 +138,7 @@
   "title": "Mapu a radiation pa intaneti: [[domain]]",
   "track_id": "Track ID",
   "upload_button": "Kwezani",
-  "upload_button_tooltip": "Onjezani track yanu ya miyeso pa mapu. Timathandiza .kml, .kmz, .gpx, .csv, .rctrk, .json, .log komanso ma dosimeter a RadiaCode, AtomFast ndi SafeCast.\nNgati muli ndi dosimeter ina kapena log format yanu, lembani pa GitHub ya Chicha Isotope Map — tidzawonjezera support kuti miyeso yanu ikwezedwe pa mapu.",
+  "upload_button_tooltip": "Onjezani track yanu ya miyeso pa mapu. Timathandiza .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log komanso ma dosimeter a RadiaCode, AtomFast ndi SafeCast.\nNgati muli ndi dosimeter ina kapena log format yanu, lembani pa GitHub ya Chicha Isotope Map — tidzawonjezera support kuti miyeso yanu ikwezedwe pa mapu.",
   "upload_error": "Cholakwika",
   "waiting_for_server": "Kudikira seva...",
   "your_location": "Malo anu",

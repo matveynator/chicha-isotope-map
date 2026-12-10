@@ -138,7 +138,7 @@
   "title": "Onlayn radiatsiya xaritasi: [[domain]]",
   "track_id": "Trek ID",
   "upload_button": "Yuklash",
-  "upload_button_tooltip": "O‘lchov trekingizni xaritaga qo‘shing. Biz .kml, .kmz, .gpx, .csv, .rctrk, .json, .log hamda RadiaCode, AtomFast va SafeCast dozimetrlarini qo‘llaymiz.\nAgar boshqa dozimetr yoki o‘z log formatingiz bo‘lsa, Chicha Isotope Map loyihasining GitHub sahifasiga yozing — o‘lchovlarni xaritaga yuklash qo‘llovini qo‘shamiz.",
+  "upload_button_tooltip": "O‘lchov trekingizni xaritaga qo‘shing. Biz .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log hamda RadiaCode, AtomFast va SafeCast dozimetrlarini qo‘llaymiz.\nAgar boshqa dozimetr yoki o‘z log formatingiz bo‘lsa, Chicha Isotope Map loyihasining GitHub sahifasiga yozing — o‘lchovlarni xaritaga yuklash qo‘llovini qo‘shamiz.",
   "upload_error": "Xato",
   "waiting_for_server": "Server kutilmoqda...",
   "your_location": "Sizning joylashuvingiz",

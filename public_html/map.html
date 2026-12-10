@@ -5631,7 +5631,7 @@ function renderLiveExtras(extra) {
 function buildDeviceMeta(marker) {
   const rows = [];
   if (marker.deviceName) {
-    rows.push('<div><strong>' + translate('live_marker_device_label') + ':</strong> ' + escapeHtml(marker.deviceName) + '</div>');
+    rows.push('<div><strong>' + translate('live_marker_device_label') + ':</strong> ' + renderDetectorName(marker.deviceName, marker.trackID, true) + '</div>');
   }
   if (marker.deviceID) {
     rows.push('<div><strong>' + translate('live_marker_device_id') + ':</strong> ' + escapeHtml(marker.deviceID) + '</div>');
@@ -10348,6 +10348,62 @@ function createDateRangeSlider(){
 // Function definitions
 
 // ---------- Marker popups and tooltips ----------
+function atomDetectorStoreURL(detectorName, trackID) {
+  const detector = detectorName.toLowerCase().replace(/[\s_-]+/g, '');
+  const fromAtomFast = String(trackID || '').startsWith('atomfast-');
+  const russianMap = /^ru(?:[-_]|$)/i.test(currentLang);
+  const atomFastFallback = russianMap
+    ? '/dosimeters/atom-fast-8850-for-android/'
+    : '/products/atom-fast?variant=50395906015387';
+  let productPath;
+  if (detector.startsWith('atomfast') || (fromAtomFast && /^(?:77100|8816|8850|4735)(?:new2?|old)?$/.test(detector))) {
+    const fastModel = detector.match(/^(?:atomfast[^0-9]*)?(77100|8816|4735)(?:\D|$)/);
+    const fast40 = /^atomfast[^0-9]*(?:40[×xх*]40|4040)(?:\D|$)/.test(detector);
+    if (!russianMap) {
+      productPath = fastModel || fast40 ? '/products/atom-fast' : atomFastFallback;
+    } else if (fast40) {
+      productPath = '/dosimeters/atom-fast-40-40-pro-дозиметр-радиации-на-сцинтилляторе-для-смартфона-copy-0/';
+    } else if (fastModel && fastModel[1] !== '4735') {
+      productPath = '/dosimeters/atom-fast-' + fastModel[1] + '-for-android/';
+    } else {
+      productPath = atomFastFallback;
+    }
+  } else if (detector.startsWith('atomswift')) {
+    const swiftPath = /^atomswift[^0-9]*4730(?:\D|$)/.test(detector)
+      ? '/dosimeters/atom-swift-4730-for-android/'
+      : '/dosimeters/atom-swift-5530-for-android/';
+    productPath = russianMap ? swiftPath : '/products/atom-swift';
+  } else if (detector.startsWith('atomtag')) {
+    productPath = russianMap ? '/dosimeters/atom-tag-for-android/' : '/products/atom-tag';
+  } else if (detector.startsWith('atomsimple')) {
+    productPath = russianMap ? '/dosimeters/atom-simple-smb20-for-android/' : '/';
+  } else if (detector.startsWith('atommini2')) {
+    productPath = russianMap ? '/dosimeters/atom-mini2-smb10-1/' : '/';
+  } else if (detector.startsWith('atomgamma')) {
+    productPath = russianMap ? '/dosimeters/atom-gamma-look-speedy/' : '/';
+  } else if (detector.startsWith('atomspectra')) {
+    productPath = russianMap ? '/gamma-ray-spectrometers-atom-spectra/' : '/collections/all';
+  } else if (detector.startsWith('atomstart')) {
+    productPath = russianMap ? atomFastFallback : '/';
+  } else if (fromAtomFast && (!detector || /^(?:unknown(?:device)?|atom)$/.test(detector))) {
+    productPath = atomFastFallback;
+  } else {
+    return '';
+  }
+  const storeURL = new URL(productPath, russianMap ? 'https://kbradar.org' : 'https://atomspectra.com');
+  storeURL.searchParams.set('utm_source', 'chicha-isotope-map');
+  return storeURL.href;
+}
+
+function renderDetectorName(detectorName, trackID, clickable) {
+  const storeURL = atomDetectorStoreURL(detectorName, trackID);
+  const label = escapeHtml(detectorName || (storeURL ? 'AtomFast' : ''));
+  if (clickable && storeURL) {
+    return `<a href="${escapeHtml(storeURL)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+  }
+  return label;
+}
+
 // Build HTML once so popups and tooltips share identical content.
   function buildLiveMarkerPopup(marker) {
     const doseRate = marker.doseRate || 0;
@@ -10457,10 +10513,11 @@ function createDateRangeSlider(){
     const statusLabel = translate(doseCategory(doseRate));
     const trackID = marker.trackID ? String(marker.trackID) : '';
     const fixedClass = fixed ? ' is-fixed' : '';
-    const detectorType = marker.detector || marker.deviceName || marker.tube || '';
-    const detectorBlock = detectorType
+    const detectorName = marker.deviceName || marker.detector || marker.tube || '';
+    const detectorLabel = renderDetectorName(detectorName, trackID, fixed);
+    const detectorBlock = detectorLabel
       ? `<span class="track-marker-row-icon" aria-hidden="true">${buildTrackBubbleIcon('filters_settings')}</span>
-          <div class="track-marker-row-text">${translate('live_marker_detector')}: ${escapeHtml(detectorType)}</div>`
+          <div class="track-marker-row-text">${translate('live_marker_detector')}: ${detectorLabel}</div>`
       : '';
     const markerMonthYear = formatMarkerMonthYear(marker.date);
     const markerDateBlock = markerMonthYear

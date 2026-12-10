@@ -134,7 +134,7 @@
   "title": "Bản đồ phóng xạ thế giới online: [[domain]]",
   "track_id": "ID hành trình",
   "upload_button": "Tải lên",
-  "upload_button_tooltip": "Thêm track đo đạc của bạn vào bản đồ. Hỗ trợ .kml, .kmz, .gpx, .csv, .rctrk, .json, .log, cũng như các máy đo liều RadiaCode, AtomFast và SafeCast.\nNếu bạn có máy đo liều khác hoặc định dạng log riêng, hãy viết cho chúng tôi trên GitHub của dự án Chicha Isotope Map — chúng tôi sẽ bổ sung hỗ trợ để có thể tải các phép đo của bạn lên bản đồ.",
+  "upload_button_tooltip": "Thêm track đo đạc của bạn vào bản đồ. Hỗ trợ .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log, cũng như các máy đo liều RadiaCode, AtomFast và SafeCast.\nNếu bạn có máy đo liều khác hoặc định dạng log riêng, hãy viết cho chúng tôi trên GitHub của dự án Chicha Isotope Map — chúng tôi sẽ bổ sung hỗ trợ để có thể tải các phép đo của bạn lên bản đồ.",
   "upload_error": "Lỗi",
   "waiting_for_server": "Đang chờ máy chủ...",
   "your_location": "Vị trí của bạn",

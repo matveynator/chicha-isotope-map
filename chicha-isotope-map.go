@@ -3138,6 +3138,14 @@ func processAtomFastData(
 	return processAndStoreMarkers(markers, trackID, db, dbType)
 }
 
+func processAtomArchiveFile(file multipart.File, trackID string, db *database.Database, dbType string) (database.Bounds, string, error) {
+	markers, err := atomfastimport.ParseAtom(file)
+	if err != nil {
+		return database.Bounds{}, trackID, err
+	}
+	return processAndStoreMarkers(markers, trackID, db, dbType)
+}
+
 func parseAtomFast(data []byte, deviceID *string) ([]database.Marker, error) {
 	var records []struct {
 		Altitude    *float64 `json:"altitude"`
@@ -3165,12 +3173,13 @@ func parseAtomFast(data []byte, deviceID *string) ([]database.Marker, error) {
 			original.DeviceID = deviceID
 		}
 		markers = append(markers, database.Marker{
-			Original:  original,
-			DoseRate:  r.D,
-			CountRate: r.D, // AtomFast stores cps in same field
-			Lat:       r.Lat,
-			Lon:       r.Lng,
-			Date:      r.T / 1000, // ms → s
+			Original:   original,
+			DeviceName: "AtomFast",
+			DoseRate:   r.D,
+			CountRate:  r.D, // AtomFast stores cps in same field
+			Lat:        r.Lat,
+			Lon:        r.Lng,
+			Date:       r.T / 1000, // ms → s
 		})
 	}
 
@@ -3464,6 +3473,7 @@ func fillOriginal(target *environment.Original, source environment.Original, ori
 		provenance["countStatus"] = origin
 	}
 	recoverField(&target.DeviceID, source.DeviceID, "deviceID", origin, provenance)
+	recoverField(&target.TimestampMillis, source.TimestampMillis, "timestampMillis", origin, provenance)
 	recoverField(&target.Altitude, source.Altitude, "altitude", origin, provenance)
 	recoverField(&target.GeoidHeight, source.GeoidHeight, "geoidHeight", origin, provenance)
 	recoverField(&target.Temperature, source.Temperature, "temperature", origin, provenance)
@@ -3537,6 +3547,8 @@ func recoverMetadataFile(done <-chan struct{}, db *database.Database, trackID, p
 		markers, err = parseKML(trackID, file)
 	case ".csv":
 		markers, err = parseAtomSwiftCSV(trackID, file)
+	case ".atom":
+		markers, err = atomfastimport.ParseAtom(file)
 	case ".tgz", ".gz":
 		gzipReader, err := gzip.NewReader(file)
 		if err != nil {
@@ -6040,6 +6052,8 @@ func uploadLocalFiles(ctx context.Context, filePaths []string, emitProgress func
 			bbox, trackID, err = processGPXFile(openedFile, trackID, db, *dbType)
 		case ".csv":
 			bbox, trackID, err = processAtomSwiftCSVFile(openedFile, trackID, db, *dbType)
+		case ".atom":
+			bbox, trackID, err = processAtomArchiveFile(openedFile, trackID, db, *dbType)
 		case ".rctrk":
 			bbox, trackID, err = processRCTRKFile(openedFile, trackID, db, *dbType)
 		case ".xml":
@@ -6585,6 +6599,8 @@ func uploadHandler(w http.ResponseWriter, r *http.Request) {
 			bbox, trackID, err = processGPXFile(f, trackID, db, *dbType)
 		case ".csv":
 			bbox, trackID, err = processAtomSwiftCSVFile(f, trackID, db, *dbType)
+		case ".atom":
+			bbox, trackID, err = processAtomArchiveFile(f, trackID, db, *dbType)
 		case ".rctrk":
 			bbox, trackID, err = processRCTRKFile(f, trackID, db, *dbType)
 		case ".xml":

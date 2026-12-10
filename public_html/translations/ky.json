@@ -138,7 +138,7 @@
   "title": "Радиация картасы онлайн: [[domain]]",
   "track_id": "Маршрут ID",
   "upload_button": "Жүктөө",
-  "upload_button_tooltip": "Өлчөө маршрутуңузду картага кошуңуз. Биз .kml, .kmz, .gpx, .csv, .rctrk, .json, .log жана RadiaCode, AtomFast, SafeCast дозиметрлерин колдойбуз.\nЭгер башка дозиметр же өз лог форматыңыз болсо, Chicha Isotope Map долбоорунун GitHub'ына жазыңыз — картага жүктөөнү колдоону кошобуз.",
+  "upload_button_tooltip": "Өлчөө маршрутуңузду картага кошуңуз. Биз .kml, .kmz, .gpx, .atom, .csv, .rctrk, .json, .log жана RadiaCode, AtomFast, SafeCast дозиметрлерин колдойбуз.\nЭгер башка дозиметр же өз лог форматыңыз болсо, Chicha Isotope Map долбоорунун GitHub'ына жазыңыз — картага жүктөөнү колдоону кошобуз.",
   "upload_error": "Ката",
   "waiting_for_server": "Сервер күтүлүүдө...",
   "your_location": "Сиздин жайгашкан жериңиз",
