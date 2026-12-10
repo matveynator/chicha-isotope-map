@@ -53,6 +53,10 @@ DEM по умолчанию — SRTM и ASTER с нативной сеткой �
 
 Для Safecast и bGeigie карточка открывает магазин bGeigieZen. Для RadiaCode используются страницы моделей 102, 103, 103G, 110 и Zero. Для неизвестных моделей и 101 ссылка ведёт на 110. Выбор этих магазинов одинаков для всех языков и использует тот же `utm_source`. [Магазин Safecast](https://bgeigiezen.safecast.jp/store-2/?utm_source=chicha-isotope-map) · [Каталог RadiaCode](https://radiacode.com/products?utm_source=chicha-isotope-map).
 
+### Онлайн-треки AtomCloud
+
+`-import=atomfast` читает карточку трека и замеры через публичный API AtomCloud. В исходных замерах и JSON/TGZ сохраняются высота, CPS, температура, точность GPS и скорость в м/с. `original.atomCloud` содержит код и модель прибора для точки, режим поиска, чувствительность, погрешность в процентах и данные магнитометра, если источник их передал. Скорость из источника хранится отдельно от скорости, вычисленной по координатам маршрута. [Карточка трека](https://atomfast.net/api/v2/tracks/4089) · [Замеры AtomCloud](https://atomfast.net/api/v2/tracks/4089/points).
+
 ## Треки RADEX и CzechRad
 
 - **RADEX.** В RadexM сохраните трек в CSV, KMZ или GPX. CSV и KMZ поддерживают русские и английские единицы из экспорта Android. Для CSV и KMZ без часового пояса карта приближённо определяет его по долготе начала маршрута. Для точного времени используйте GPX с часовым смещением. [RadexM для Android](https://www.rustore.ru/catalog/app/ru.quartarad.radexm) · [История форматов RadexM на iOS](https://apps.apple.com/ru/app/radexm/id1524841479).

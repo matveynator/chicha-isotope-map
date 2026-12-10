@@ -18,9 +18,9 @@ func TestAtomCloudPublicAPI(t *testing.T) {
 		case "/api/v2/catalog/tracks?sort=uploaded&offset=2&limit=1":
 			fmt.Fprint(out, `{"total":2,"items":[]}`)
 		case "/api/v2/tracks/42":
-			fmt.Fprint(out, `{"id":42,"devices":["AtomSwift"]}`)
+			fmt.Fprint(out, `{"id":42,"devices":["AtomSwift","AtomFast"]}`)
 		case "/api/v2/tracks/42/points":
-			fmt.Fprint(out, `{"t":[1734048000007,1734048002010,1734048004010],"dose":[0.0358,null,0],"lat":[50,50.01,50.02],"lng":[12,12.01,12.02],"cps":[2.5,4,null],"alt":[100.5,101,0],"acc":[3.5,0,null],"temp":[18,20,null]}`)
+			fmt.Fprint(out, `{"t":[1734048000007,1734048002010,1734048004010],"dose":[0.0358,null,0],"lat":[50,50.01,50.02],"lng":[12,12.01,12.02],"cps":[2.5,4,null],"alt":[100.5,101,0],"acc":[3.5,0,null],"temp":[18,20,null],"speed":[12.6,15,0],"dv":[2,6,3],"sm":[2,1,0],"sens":[2250,300,7350],"err":[11.547,20,null],"mag":[null,200,74787.125],"magAcc":[null,1,0]}`)
 		default:
 			http.NotFound(out, request)
 		}
@@ -42,18 +42,28 @@ func TestAtomCloudPublicAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if track.DeviceName != "AtomSwift" || len(track.Markers) != 2 {
+	if track.DeviceName != "AtomSwift, AtomFast" || len(track.Markers) != 2 {
 		t.Fatalf("track device or marker count wrong: %+v", track)
 	}
 	first, last := track.Markers[0], track.Markers[1]
 	if first.DoseRate != 0.0358 || first.CountRate != 2.5 || first.Date != 1734048000 ||
 		*first.Original.TimestampMillis != 1734048000007 || *first.Original.HorizontalError != 3.5 ||
-		*first.Original.Temperature != 18 || first.DeviceName != "AtomSwift" {
+		*first.Original.Temperature != 18 || first.Detector != "AtomSwift" || *first.Original.Speed != 12.6 {
 		t.Fatalf("first marker = %+v, original = %+v", first, first.Original)
 	}
-	if last.Lat != 50.02 || last.DoseRate != 0 || !last.DoseRateValid ||
+	if last.Lat != 50.02 || last.DoseRate != 0 || !last.DoseRateValid || last.Detector != "AtomFast" || *last.Original.Speed != 0 ||
 		last.Original.CountRate != nil || last.Original.Altitude == nil || *last.Original.Altitude != 0 {
 		t.Fatalf("optional values shifted or replaced: %+v, original = %+v", last, last.Original)
+	}
+	firstInstrument, lastInstrument := first.Original.AtomCloud, last.Original.AtomCloud
+	if firstInstrument == nil || firstInstrument.DeviceModel != "AtomSwift" || *firstInstrument.DeviceCode != 2 ||
+		*firstInstrument.SearchMode != 2 || *firstInstrument.Sensitivity != 2250 || *firstInstrument.SearchErrorPercent != 11.547 {
+		t.Fatalf("first instrument telemetry = %+v", firstInstrument)
+	}
+	if lastInstrument == nil || lastInstrument.DeviceModel != "AtomFast" || *lastInstrument.DeviceCode != 3 ||
+		*lastInstrument.SearchMode != 0 || *lastInstrument.Sensitivity != 7350 || lastInstrument.SearchErrorPercent != nil ||
+		*lastInstrument.MagneticField != 74787.125 || *lastInstrument.MagneticAccuracyCode != 0 {
+		t.Fatalf("last instrument telemetry = %+v", lastInstrument)
 	}
 }
 

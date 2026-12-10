@@ -641,13 +641,25 @@ func TestMetadataRecoveryAndExport(t *testing.T) {
 			}
 			ctx := context.Background()
 			raw := database.Marker{Date: 1700000000, Lat: 45, Lon: 10, TrackID: "archive-example", DoseRate: .1, CountRate: 3}
+			raw.Original = &environment.Original{
+				Format:    "legacy",
+				AtomCloud: &environment.AtomCloudTelemetry{Sensitivity: environment.Number("42")},
+			}
 			display := raw
 			display.Zoom = 10
 			if err := store.InsertMarkersBulk(ctx, nil, []database.Marker{raw, display}, driver, 100, nil, database.WorkloadUserUpload); err != nil {
 				t.Fatal(err)
 			}
 			original := raw
-			original.Original = &environment.Original{Format: "test", Altitude: environment.Number("0"), Datum: "EGM96", DeviceID: environment.Text("private-serial")}
+			deviceCode, searchMode := 2, 0
+			original.Original = &environment.Original{
+				Format: "test", Altitude: environment.Number("0"), Datum: "EGM96",
+				DeviceID: environment.Text("private-serial"), Speed: environment.Number("12.6"),
+				AtomCloud: &environment.AtomCloudTelemetry{
+					DeviceCode: &deviceCode, DeviceModel: "AtomSwift", SearchMode: &searchMode,
+					Sensitivity: environment.Number("2250"), SearchErrorPercent: environment.Number("11.547"),
+				},
+			}
 			for attempt, want := range []int{1, 0} {
 				got, err := recoverOriginalMeasurements(ctx.Done(), store, raw.TrackID, "sample", []database.Marker{original})
 				if err != nil || got != want {
@@ -666,6 +678,14 @@ func TestMetadataRecoveryAndExport(t *testing.T) {
 				}
 				if telemetry.Altitude == nil || *telemetry.Altitude != 0 || telemetry.DeviceID != nil || telemetry.Provenance["altitude"] != "sample" {
 					t.Fatalf("unexpected exported telemetry %+v", telemetry)
+				}
+				instrument := telemetry.AtomCloud
+				if environment.Value(telemetry.Speed) != 12.6 || instrument == nil ||
+					environment.Value(instrument.DeviceCode) != 2 || instrument.DeviceModel != "AtomSwift" ||
+					instrument.SearchMode == nil || *instrument.SearchMode != 0 ||
+					environment.Value(instrument.Sensitivity) != 42 || environment.Value(instrument.SearchErrorPercent) != 11.547 ||
+					telemetry.Provenance["atomCloud.searchMode"] != "sample" || telemetry.Provenance["atomCloud.sensitivity"] != "" {
+					t.Fatalf("unexpected recovered AtomCloud instrument %+v, provenance %+v", instrument, telemetry.Provenance)
 				}
 			}
 			if err := <-failures; err != nil {

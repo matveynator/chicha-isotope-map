@@ -8,32 +8,45 @@ import (
 
 // Original contains observations supplied by the recording device or file.
 type Original struct {
-	Format          string            `json:"format,omitempty"`
-	Source          string            `json:"source,omitempty"`
-	DeviceID        *string           `json:"deviceID"`
-	PublicDeviceID  bool              `json:"publicDeviceID,omitempty"`
-	TimestampMillis *int64            `json:"timestampMillis,omitempty"`
-	Altitude        *float64          `json:"altitude"`
-	Datum           string            `json:"altitudeDatum,omitempty"`
-	GeoidHeight     *float64          `json:"geoidHeight"`
-	Temperature     *float64          `json:"temperature"`
-	Humidity        *float64          `json:"humidity"`
-	Pressure        *float64          `json:"pressure"`
-	Speed           *float64          `json:"speed"`
-	FixQuality      *int              `json:"gpsFixQuality"`
-	Fix             string            `json:"gpsFix,omitempty"`
-	Satellites      *int              `json:"satellites"`
-	HDOP            *float64          `json:"hdop"`
-	VDOP            *float64          `json:"vdop"`
-	HorizontalError *float64          `json:"horizontalAccuracy"`
-	VerticalError   *float64          `json:"verticalAccuracy"`
-	Counts          *float64          `json:"rawCounts"`
-	Integration     *float64          `json:"integrationSeconds"`
-	MinuteCounts    *float64          `json:"minuteCounts"`
-	TotalCounts     *float64          `json:"totalCounts"`
-	CountRate       *float64          `json:"reportedCPS"`
-	CountStatus     string            `json:"countStatus,omitempty"`
-	Provenance      map[string]string `json:"provenance,omitempty"`
+	Format          string              `json:"format,omitempty"`
+	Source          string              `json:"source,omitempty"`
+	DeviceID        *string             `json:"deviceID"`
+	PublicDeviceID  bool                `json:"publicDeviceID,omitempty"`
+	TimestampMillis *int64              `json:"timestampMillis,omitempty"`
+	Altitude        *float64            `json:"altitude"`
+	Datum           string              `json:"altitudeDatum,omitempty"`
+	GeoidHeight     *float64            `json:"geoidHeight"`
+	Temperature     *float64            `json:"temperature"`
+	Humidity        *float64            `json:"humidity"`
+	Pressure        *float64            `json:"pressure"`
+	Speed           *float64            `json:"speed"`
+	FixQuality      *int                `json:"gpsFixQuality"`
+	Fix             string              `json:"gpsFix,omitempty"`
+	Satellites      *int                `json:"satellites"`
+	HDOP            *float64            `json:"hdop"`
+	VDOP            *float64            `json:"vdop"`
+	HorizontalError *float64            `json:"horizontalAccuracy"`
+	VerticalError   *float64            `json:"verticalAccuracy"`
+	Counts          *float64            `json:"rawCounts"`
+	Integration     *float64            `json:"integrationSeconds"`
+	MinuteCounts    *float64            `json:"minuteCounts"`
+	TotalCounts     *float64            `json:"totalCounts"`
+	CountRate       *float64            `json:"reportedCPS"`
+	CountStatus     string              `json:"countStatus,omitempty"`
+	AtomCloud       *AtomCloudTelemetry `json:"atomCloud,omitempty"`
+	Provenance      map[string]string   `json:"provenance,omitempty"`
+}
+
+// AtomCloudTelemetry retains the public device codes and instrument readings
+// that have no equivalent field in the shared observation model.
+type AtomCloudTelemetry struct {
+	DeviceCode           *int     `json:"deviceCode,omitempty"`
+	DeviceModel          string   `json:"deviceModel,omitempty"`
+	SearchMode           *int     `json:"searchMode,omitempty"`
+	Sensitivity          *float64 `json:"sensitivity,omitempty"`
+	SearchErrorPercent   *float64 `json:"searchErrorPercent,omitempty"`
+	MagneticField        *float64 `json:"magneticField,omitempty"`
+	MagneticAccuracyCode *int     `json:"magneticAccuracyCode,omitempty"`
 }
 
 // Public removes private telemetry identifiers before serving portable records.

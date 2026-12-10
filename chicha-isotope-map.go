@@ -3639,6 +3639,9 @@ func fillOriginal(target *environment.Original, source environment.Original, ori
 	recoverField(&target.MinuteCounts, source.MinuteCounts, "minuteCounts", origin, provenance)
 	recoverField(&target.TotalCounts, source.TotalCounts, "totalCounts", origin, provenance)
 	recoverField(&target.CountRate, source.CountRate, "reportedCPS", origin, provenance)
+	if source.AtomCloud != nil {
+		recoverAtomCloudTelemetry(target, *source.AtomCloud, origin, provenance)
+	}
 	if len(provenance) == before {
 		return false
 	}
@@ -3647,6 +3650,25 @@ func fillOriginal(target *environment.Original, source environment.Original, ori
 		target.Format = source.Format
 	}
 	return true
+}
+
+func recoverAtomCloudTelemetry(target *environment.Original, source environment.AtomCloudTelemetry, origin string, provenance map[string]string) {
+	telemetry := environment.Value(target.AtomCloud)
+	before := len(provenance)
+	recoverField(&telemetry.DeviceCode, source.DeviceCode, "atomCloud.deviceCode", origin, provenance)
+	recoverField(&telemetry.SearchMode, source.SearchMode, "atomCloud.searchMode", origin, provenance)
+	recoverField(&telemetry.Sensitivity, source.Sensitivity, "atomCloud.sensitivity", origin, provenance)
+	recoverField(&telemetry.SearchErrorPercent, source.SearchErrorPercent, "atomCloud.searchErrorPercent", origin, provenance)
+	recoverField(&telemetry.MagneticField, source.MagneticField, "atomCloud.magneticField", origin, provenance)
+	recoverField(&telemetry.MagneticAccuracyCode, source.MagneticAccuracyCode, "atomCloud.magneticAccuracyCode", origin, provenance)
+	if telemetry.DeviceModel == "" && source.DeviceModel != "" &&
+		(telemetry.DeviceCode == nil || source.DeviceCode != nil && *telemetry.DeviceCode == *source.DeviceCode) {
+		telemetry.DeviceModel = source.DeviceModel
+		provenance["atomCloud.deviceModel"] = origin
+	}
+	if len(provenance) > before {
+		target.AtomCloud = &telemetry
+	}
 }
 
 // The manifest binds original files to existing tracks without filename inference.
