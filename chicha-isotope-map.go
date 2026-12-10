@@ -9625,10 +9625,10 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 	defer listener.Close()
 	var tlsListener net.Listener
 	if *domain != "" {
+		// #nosec G102 -- domain mode serves public HTTPS on port 443.
 		tlsListener, err = net.Listen("tcp", ":443")
 		if err != nil {
-			listener.Close()
-			log.Fatalf("listen on :443: %v", err)
+			log.Fatalf("listen on :443: %v", errors.Join(err, listener.Close()))
 		}
 		defer tlsListener.Close()
 		go serveWithDomain(*domain, rootHandler, listener, tlsListener)
@@ -9691,9 +9691,12 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 	case <-serviceStop:
 		log.Print("service stop requested")
 	}
-	listener.Close()
+	closeErr := listener.Close()
 	if tlsListener != nil {
-		tlsListener.Close()
+		closeErr = errors.Join(closeErr, tlsListener.Close())
+	}
+	if closeErr != nil {
+		log.Printf("close service listeners: %v", closeErr)
 	}
 	if analyticsCancel != nil {
 		analyticsCancel()

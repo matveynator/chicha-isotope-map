@@ -96,6 +96,10 @@ func Run(in io.Reader, out io.Writer, defaults Defaults) error {
 	answers = enrichDefaults(answers)
 outer:
 	for {
+		defaultPort := answers.Port
+		if answers.NeedCert {
+			defaultPort = 443
+		}
 		answers.NeedCert = promptYesNo(reader, out, theme, "Issue HTTPS certificate", answers.NeedCert)
 		if answers.NeedCert {
 			fmt.Fprintf(out, "%sKeeps 80 and 443 reserved for TLS challenges and traffic.%s\n", theme.AccentIfEnabled(), theme.ResetIfEnabled())
@@ -104,6 +108,17 @@ outer:
 		} else {
 			answers.Domain = ""
 			answers.Port = promptPort(reader, out, theme, "HTTP port", suggestPort(false, answers.Port))
+		}
+
+		if answers.Port != defaultPort {
+			selected := defaults
+			selected.Port, selected.Domain = answers.Port, answers.Domain
+			stored, err := existingDefaults(selected)
+			if err != nil {
+				return err
+			}
+			stored.Domain, stored.NeedCert = answers.Domain, answers.NeedCert
+			answers = enrichDefaults(stored)
 		}
 
 		options := availableDBTypes()
@@ -168,6 +183,7 @@ outer:
 				return errors.New("setup wizard cancelled by user")
 			}
 
+			previousPort := port
 			switch action {
 			case "1":
 				answers.NeedCert = promptYesNo(reader, out, theme, "Issue HTTPS certificate", answers.NeedCert)
@@ -205,6 +221,14 @@ outer:
 					answers.ImportTGZURL = promptWithDefault(reader, out, theme, "Import .tgz URL", defaultOr(answers.ImportTGZURL, "https://pelora.org/api/json/weekly.tgz"))
 				} else {
 					answers.ImportTGZURL = ""
+				}
+			}
+			if port != previousPort {
+				if answers.DBPath == suggestFileDBPath(answers.DBType, previousPort, "") {
+					answers.DBPath = suggestFileDBPath(answers.DBType, port, "")
+				}
+				if answers.ArchivePath == suggestArchivePath("", previousPort) {
+					answers.ArchivePath = suggestArchivePath("", port)
 				}
 			}
 		}
@@ -383,7 +407,7 @@ func promptDatabaseConfig(reader *wizardInput, out io.Writer, theme colorTheme, 
 		}
 		dbname := promptWithDefault(reader, out, theme, "Database name", defaultOr(answers.PGDatabase, "chicha"))
 		answers.PGHost, answers.PGPort, answers.PGUser, answers.PGPassword, answers.PGDatabase = host, port, user, password, dbname
-		return "", buildPostgresURI(host, port, user, password, dbname)
+		return "", buildPostgresURI(answers.DBConn, host, port, user, password, dbname)
 	}
 
 	if answers.DBType == "clickhouse" {
@@ -400,12 +424,15 @@ func promptDatabaseConfig(reader *wizardInput, out io.Writer, theme colorTheme, 
 // buildPostgresURI assembles a connection string while omitting the colon when
 // the password is empty. Keeping the string builder here avoids surprises in
 // the calling flow.
-func buildPostgresURI(host, port, user, password, dbname string) string {
+func buildPostgresURI(previousURI, host, port, user, password, dbname string) string {
 	credentials := url.User(user)
 	if password != "" {
 		credentials = url.UserPassword(user, password)
 	}
 	connection := url.URL{Scheme: "postgres", User: credentials, Host: net.JoinHostPort(host, port), Path: "/" + dbname}
+	if previous, err := url.Parse(previousURI); err == nil && (previous.Scheme == "postgres" || previous.Scheme == "postgresql") {
+		connection.RawQuery = previous.RawQuery
+	}
 	return connection.String()
 }
 
