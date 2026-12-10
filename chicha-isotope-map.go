@@ -3493,6 +3493,7 @@ func fillOriginal(target *environment.Original, source environment.Original, ori
 
 // The manifest binds original files to existing tracks without filename inference.
 func recoverMetadataManifest(done <-chan struct{}, db *database.Database, manifestPath string) error {
+	// #nosec G304 -- the local operator selects the manifest with -recover-metadata.
 	file, err := os.Open(manifestPath)
 	if err != nil {
 		return err
@@ -3519,6 +3520,7 @@ func recoverMetadataManifest(done <-chan struct{}, db *database.Database, manife
 }
 
 func recoverMetadataFile(done <-chan struct{}, db *database.Database, trackID, path string) error {
+	// #nosec G304 -- a local operator manifest explicitly names each original file.
 	file, err := os.Open(path)
 	if err != nil {
 		return err

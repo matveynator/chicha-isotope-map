@@ -492,6 +492,7 @@ func pageTerrain(stop <-chan struct{}, db *database.Database, cfg Config, jobs c
 		}
 		if location(marker).Valid() {
 			pending = append(pending, location(marker))
+			positions = append(positions, index)
 		}
 	}
 	if len(pending) == 0 {
@@ -513,14 +514,18 @@ func pageTerrain(stop <-chan struct{}, db *database.Database, cfg Config, jobs c
 		if response.Err != nil {
 			return nil, response.Err
 		}
+		if len(response.Terrain) != len(positions) {
+			return nil, fmt.Errorf("terrain response has %d samples for %d requested positions", len(response.Terrain), len(positions))
+		}
 		records := make([]database.EnvironmentRecord, 0, len(pending))
 		seen := make(map[string]bool, len(pending))
-		for index, markerIndex := range positions {
-			results[markerIndex] = response.Terrain[index]
+		for index, sample := range response.Terrain {
+			markerIndex := positions[index]
+			results[markerIndex] = sample
 			recordKey := keys[markerIndex]
 			if !seen[recordKey] {
 				seen[recordKey] = true
-				records = append(records, database.EnvironmentRecord{Key: recordKey, Payload: response.Terrain[index]})
+				records = append(records, database.EnvironmentRecord{Key: recordKey, Payload: sample})
 			}
 		}
 		return results, db.SaveEnvironmentRecords(context.Background(), kind, records)

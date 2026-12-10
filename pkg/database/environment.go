@@ -91,14 +91,18 @@ func (db *Database) EnvironmentRecords(ctx context.Context, kind string, keys []
 		return out, nil
 	}
 	next := newPlaceholderGenerator(db.Driver)
-	query := "SELECT record_key,payload FROM environment_records WHERE kind = " + next()
+	kindPlaceholder := next()
 	args := []any{kind}
 	var keyPlaceholders []string
 	for _, key := range keys {
 		args = append(args, key)
 		keyPlaceholders = append(keyPlaceholders, next())
 	}
-	query += " AND record_key IN (" + strings.Join(keyPlaceholders, ",") + ") ORDER BY version DESC"
+	query := formatSQL(
+		"SELECT record_key,payload FROM environment_records WHERE kind = %s AND record_key IN (%s) ORDER BY version DESC",
+		kindPlaceholder, strings.Join(keyPlaceholders, ","),
+	)
+
 	err := db.withSerializedConnectionFor(ctx, lane, func(boundary context.Context, connection *sql.DB) error {
 		rows, err := connection.QueryContext(boundary, query, args...)
 		if err != nil {
@@ -141,7 +145,7 @@ func (db *Database) SaveEnvironmentRecords(ctx context.Context, kind string, rec
 		groups = append(groups, "("+next()+","+next()+","+next()+","+next()+")")
 		args = append(args, kind, record.Key, string(payload), version)
 	}
-	query := "INSERT INTO environment_records (kind,record_key,payload,version) VALUES " + strings.Join(groups, ",")
+	query := formatSQL("INSERT INTO environment_records (kind,record_key,payload,version) VALUES %s", strings.Join(groups, ","))
 	if db.Driver != "clickhouse" {
 		query += " ON CONFLICT (kind,record_key) DO UPDATE SET payload=excluded.payload,version=excluded.version WHERE environment_records.version <= excluded.version"
 	}
@@ -311,8 +315,13 @@ func (db *Database) EnvironmentAirborne(ctx context.Context, track string, bound
 		latest = "(SELECT record_key,argMax(payload,version) AS payload FROM environment_records WHERE kind='flight' GROUP BY record_key)"
 		id = "toString(markers.id)"
 	}
-	query := "SELECT id,doseRate,date,lon,lat,countRate,speed,trackID FROM markers JOIN " + latest + " AS flights ON " + id + "=flights.record_key WHERE zoom=0 AND flights.payload LIKE '%\"status\":\"airborne\"%'"
-	query += " AND lat BETWEEN " + next() + " AND " + next() + " AND lon BETWEEN " + next() + " AND " + next()
+	latitudeFrom, latitudeTo, longitudeFrom, longitudeTo := next(), next(), next(), next()
+	query := formatSQL(`SELECT id,doseRate,date,lon,lat,countRate,speed,trackID
+FROM markers JOIN %s AS flights ON %s=flights.record_key
+WHERE zoom=0 AND flights.payload LIKE '%%"status":"airborne"%%'
+AND lat BETWEEN %s AND %s AND lon BETWEEN %s AND %s`,
+		latest, id, latitudeFrom, latitudeTo, longitudeFrom, longitudeTo)
+
 	args := []any{bounds.MinLat, bounds.MaxLat, bounds.MinLon, bounds.MaxLon}
 	if track != "" {
 		query += " AND trackID=" + next()
@@ -326,7 +335,7 @@ func (db *Database) EnvironmentAirborne(ctx context.Context, track string, bound
 		query += " AND date <= " + next()
 		args = append(args, to)
 	}
-	query += " ORDER BY date,id LIMIT " + next()
+	query = formatSQL("%s ORDER BY date,id LIMIT %s", query, next())
 	args = append(args, limit)
 	var markers []Marker
 	err := db.withSerializedConnectionFor(ctx, WorkloadWebRead, func(boundary context.Context, connection *sql.DB) error {
@@ -388,7 +397,7 @@ func originalRealtime(measurement RealtimeMeasurement) *environment.Original {
 
 func (db *Database) EnvironmentLiveMarkers(ctx context.Context, afterID int64, limit int) ([]Marker, error) {
 	next := newPlaceholderGenerator(db.Driver)
-	query := "SELECT id,measured_at,lat,lon,device_id,value,unit,COALESCE(extra,'') FROM realtime_measurements WHERE id > " + next() + " ORDER BY id LIMIT " + next()
+	query := formatSQL("SELECT id,measured_at,lat,lon,device_id,value,unit,COALESCE(extra,'') FROM realtime_measurements WHERE id > %s ORDER BY id LIMIT %s", next(), next())
 	var markers []Marker
 	err := db.withSerializedConnectionFor(ctx, WorkloadEnvironment, func(boundary context.Context, connection *sql.DB) error {
 		rows, err := connection.QueryContext(boundary, query, afterID, limit)
