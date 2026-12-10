@@ -115,11 +115,19 @@ func parseAtomFrame(frame []byte) (database.Marker, error) {
 
 func parseAtomRecord(record []byte, version byte) (database.Marker, error) {
 	// AtomSwift versions 1–5 store coordinates as float32, versions 6–7 as float64.
-	timestamp := int64(binary.BigEndian.Uint64(record[1:9]))
+	rawTimestamp := binary.BigEndian.Uint64(record[1:9])
+	if rawTimestamp == 0 || rawTimestamp > math.MaxInt64 {
+		return database.Marker{}, errors.New("invalid measurement time")
+	}
+	timestamp := int64(rawTimestamp)
 	dose := atomFloat(record[9:13])
 	accuracy := atomFloat(record[17:21])
 	if version < 3 {
-		accuracy = float64(int32(binary.BigEndian.Uint32(record[17:21])))
+		legacyAccuracy := binary.BigEndian.Uint32(record[17:21])
+		accuracy = -1
+		if legacyAccuracy <= math.MaxInt32 {
+			accuracy = float64(legacyAccuracy)
+		}
 	}
 	deviceType := record[26]
 	lat, lon := atomFloat(record[27:31]), atomFloat(record[31:35])
@@ -129,9 +137,9 @@ func parseAtomRecord(record []byte, version byte) (database.Marker, error) {
 		lon = math.Float64frombits(binary.BigEndian.Uint64(record[35:43]))
 		altitudeOffset = 44
 	}
-	if timestamp <= 0 || atomNumber(dose) == nil || dose < 0 ||
+	if atomNumber(dose) == nil || dose < 0 ||
 		atomNumber(lat) == nil || math.Abs(lat) > 90 || atomNumber(lon) == nil || math.Abs(lon) > 180 {
-		return database.Marker{}, errors.New("invalid time, dose rate or coordinates")
+		return database.Marker{}, errors.New("invalid dose rate or coordinates")
 	}
 	original := &environment.Original{Format: "atomswift-atom", TimestampMillis: &timestamp}
 	if accuracy >= 0 {

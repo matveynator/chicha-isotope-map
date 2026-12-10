@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/matveynator/chicha-isotope-map/pkg/environment"
@@ -25,6 +26,9 @@ func TestParseAtom(t *testing.T) {
 		copy(record[13:17], []byte{0xfd, 0xfe, 0xa5, 0})
 		record[25], record[26] = 2, 3
 		accuracy := uint32(9)
+		if version == 1 {
+			accuracy = math.MaxUint32 // Signed -1 represents unavailable accuracy.
+		}
 		if version >= 3 {
 			accuracy = math.Float32bits(9.25)
 		}
@@ -64,7 +68,8 @@ func TestParseAtom(t *testing.T) {
 		if version >= 3 {
 			expectedAccuracy = 9.25
 		}
-		if environment.Value(original.HorizontalError) != expectedAccuracy {
+		if version == 1 && original.HorizontalError != nil ||
+			version > 1 && environment.Value(original.HorizontalError) != expectedAccuracy {
 			t.Fatalf("version %d accuracy: %v", version, original.HorizontalError)
 		}
 		if version == 1 {
@@ -106,6 +111,16 @@ func TestParseAtomRejectsInvalidArchive(t *testing.T) {
 				t.Fatalf("invalid archive accepted: %v, %v", markers, err)
 			}
 		})
+	}
+}
+
+func TestParseAtomRejectsOverflowTimestamp(t *testing.T) {
+	record := make([]byte, 48)
+	record[0] = 2
+	binary.BigEndian.PutUint64(record[1:9], math.MaxUint64)
+	archive := atomTestZIP(t, "map_test", encodeAtomTestFrame(record))
+	if _, err := ParseAtom(bytes.NewReader(archive)); err == nil || !strings.Contains(err.Error(), "invalid measurement time") {
+		t.Fatalf("out-of-range timestamp: %v", err)
 	}
 }
 
