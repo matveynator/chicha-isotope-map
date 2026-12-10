@@ -78,9 +78,9 @@ jobs:
           - { goos: linux,  goarch: amd64, goversion: "1.26.12", runner: "ubuntu-22.04" }
           - { goos: linux,  goarch: arm64, goversion: "1.26.12", runner: "ubuntu-22.04" }
           - { goos: linux,  goarch: 386,   goversion: "1.26.12", runner: "ubuntu-22.04" }
-          # macOS
-          - { goos: darwin, goarch: amd64, goversion: "1.26.12", runner: "macos-15" }
-          - { goos: darwin, goarch: arm64, goversion: "1.26.12", runner: "macos-15" }
+          # Pure Go macOS binaries can be cross-compiled on Linux.
+          - { goos: darwin, goarch: amd64, goversion: "1.26.12", runner: "ubuntu-22.04" }
+          - { goos: darwin, goarch: arm64, goversion: "1.26.12", runner: "ubuntu-22.04" }
           # *BSD
           - { goos: freebsd, goarch: amd64, goversion: "1.26.12", runner: "ubuntu-22.04" }
           - { goos: freebsd, goarch: arm64, goversion: "1.26.12", runner: "ubuntu-22.04" }
@@ -166,10 +166,10 @@ jobs:
           - { goos: linux, goarch: amd64, goversion: "1.26.12", runner: "ubuntu-24.04", desktop_variant: "gtk41" }
           - { goos: linux, goarch: arm64, goversion: "1.26.12", runner: "ubuntu-22.04-arm", desktop_variant: "gtk40" }
           - { goos: linux, goarch: arm64, goversion: "1.26.12", runner: "ubuntu-24.04-arm", desktop_variant: "gtk41" }
-          # Build both macOS desktop targets on macos-15 to avoid queue stalls on scarce macos-13 runners.
-          # AMD64 output is cross-compiled with explicit x86_64 toolchain flags.
-          - { goos: darwin, goarch: amd64, goversion: "1.26.12", runner: "macos-15", desktop_variant: "default" }
-          - { goos: darwin, goarch: arm64, goversion: "1.26.12", runner: "macos-15", desktop_variant: "default" }
+          # The Intel runner pool avoids ARM runner starvation. Clang targets
+          # each architecture explicitly, including arm64 on the Intel host.
+          - { goos: darwin, goarch: amd64, goversion: "1.26.12", runner: "macos-15-intel", desktop_variant: "default" }
+          - { goos: darwin, goarch: arm64, goversion: "1.26.12", runner: "macos-15-intel", desktop_variant: "default" }
           - { goos: windows, goarch: amd64, goversion: "1.26.12", runner: "windows-latest", desktop_variant: "default" }
           - { goos: windows, goarch: arm64, goversion: "1.26.12", runner: "windows-latest", desktop_variant: "default" }
 
@@ -245,7 +245,7 @@ jobs:
           mkdir -p dist
           BIN="chicha-isotope-map_${GOOS}_${GOARCH}_desktop"
           if [ "${GOOS}" = "darwin" ] && [ "${GOARCH}" = "amd64" ]; then
-            # Build Intel output on Apple Silicon with the same minimum OS as Go.
+            # Use the same minimum OS as Go for the Intel build.
             export MACOSX_DEPLOYMENT_TARGET=12.0
             export CC="clang -arch x86_64"
             export CXX="clang++ -arch x86_64"
@@ -380,7 +380,7 @@ jobs:
   build_macos_universal:
     needs: [verify_release, build_portable, build_desktop]
     if: ${{ !cancelled() && needs.verify_release.outputs.publish == 'true' }}
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
