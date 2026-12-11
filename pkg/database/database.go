@@ -3076,10 +3076,10 @@ func (db *Database) StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 				}
 			}
 			var trackWhere strings.Builder
-				trackWhere.WriteString(baseWhere)
-				trackArgs := append([]any(nil), baseArgs...)
-				appendPlaybackTrackSpeedFilter(&trackWhere, &trackArgs, speedRanges, dbType, aircraft, statuses[trackID])
-				trackArgs = append(trackArgs, trackID)
+			trackWhere.WriteString(baseWhere)
+			trackArgs := append([]any(nil), baseArgs...)
+			appendPlaybackTrackSpeedFilter(&trackWhere, &trackArgs, speedRanges, dbType, aircraft, statuses[trackID])
+			trackArgs = append(trackArgs, trackID)
 			trackPlaceholder := placeholder(dbType, len(trackArgs))
 			baseQuery := formatSQL(`SELECT id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,
                                      COALESCE(altitude, 0) AS altitude,
