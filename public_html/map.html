@@ -1854,7 +1854,6 @@ body, html {
           margin: 2px 0;
         }
 
-        .leaflet-tooltip.track-marker-tooltip,
         .leaflet-popup.track-marker-popup .leaflet-popup-content-wrapper {
           background: transparent;
           border: 0;
@@ -1863,8 +1862,12 @@ body, html {
         }
 
         .leaflet-tooltip.track-marker-tooltip {
+          background: var(--track-marker-bubble-bg);
+          border: 0;
+          box-shadow: none;
           min-inline-size: 0;
           max-width: none;
+          padding: 0;
         }
 
         .leaflet-popup.track-marker-popup .leaflet-popup-content {
