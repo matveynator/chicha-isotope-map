@@ -45,21 +45,51 @@ func appendMarkerSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []
 		return
 	}
 	qualified := "SELECT record_key FROM environment_records WHERE kind IN ('plane-agl','plane-confirmed') AND payload='true'"
+	ground := "SELECT record_key FROM environment_records WHERE kind='plane-agl' AND payload='false'"
 	if dbType == "clickhouse" {
 		qualified = "SELECT record_key FROM environment_records WHERE kind IN ('plane-agl','plane-confirmed') GROUP BY kind,record_key HAVING argMax(payload,version)='true'"
+		ground = "SELECT record_key FROM environment_records WHERE kind='plane-agl' GROUP BY record_key HAVING argMax(payload,version)='false'"
 	}
+	// Once a track has been reviewed using elevation, speed alone cannot turn
+	// a ground track into an aircraft. Keep the legacy speed fallback only
+	// for tracks without a usable height.
+	var groundRanges, planeRanges []SpeedRange
+	for _, speedRange := range ranges {
+		if aircraft[0] == AircraftInclude && speedRange.Min >= 70 {
+			planeRanges = append(planeRanges, speedRange)
+		} else {
+			groundRanges = append(groundRanges, speedRange)
+		}
+	}
+	sb.WriteString(" AND (")
 	if aircraft[0] == AircraftInclude {
-		sb.WriteString(" AND (trackID IN (" + qualified + ")")
-		if len(ranges) > 0 {
-			sb.WriteString(" OR (1=1")
-			appendSpeedRangeClause(sb, args, ranges, dbType)
+		sb.WriteString("trackID IN (" + qualified + ")")
+		if len(planeRanges) > 0 {
+			sb.WriteString(" OR (trackID NOT IN (" + ground + ")")
+			appendSpeedRangeClause(sb, args, planeRanges, dbType)
 			sb.WriteString(")")
 		}
-		sb.WriteString(")")
-		return
 	}
-	appendSpeedRangeClause(sb, args, ranges, dbType)
-	sb.WriteString(" AND trackID NOT IN (" + qualified + ")")
+	if len(groundRanges) > 0 {
+		if aircraft[0] == AircraftInclude {
+			sb.WriteString(" OR ")
+		}
+		sb.WriteString("(trackID NOT IN (" + qualified + ") AND ((1=1")
+		appendSpeedRangeClause(sb, args, groundRanges, dbType)
+		// The car filter also contains reviewed ground tracks above the
+		// historical speed-only aircraft threshold.
+		sb.WriteString(")")
+		for _, speedRange := range groundRanges {
+			if speedRange.Max == 70 {
+				sb.WriteString(" OR (trackID IN (" + ground + ") AND speed >= 70)")
+				break
+			}
+		}
+		sb.WriteString("))")
+	} else if aircraft[0] == AircraftExclude {
+		sb.WriteString("trackID NOT IN (" + qualified + ")")
+	}
+	sb.WriteString(")")
 }
 
 // StreamMarkersByZoomAndBounds streams markers row by row through a channel.
