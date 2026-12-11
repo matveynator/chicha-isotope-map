@@ -65,6 +65,7 @@ func parseTIFF(raw []byte) (tiffDirectory, error) {
 
 func (directory tiffDirectory) integers(tag uint16) []int {
 	raw:=directory.entries[tag]
+	if len(raw)>1<<20 { return nil }
 	var result []int
 	switch directory.types[tag] {
 	case 3:
@@ -73,6 +74,7 @@ func (directory tiffDirectory) integers(tag uint16) []int {
 		for len(raw)>=4 {
 			number:=directory.order.Uint32(raw)
 			if number>math.MaxInt32 { return nil }
+			// #nosec G115 -- number was checked against MaxInt32 for every platform.
 			result=append(result,int(number)); raw=raw[4:]
 		}
 	}
@@ -113,6 +115,9 @@ func readTIFFBytes(raw []byte, model Model, name string) (raster,error) {
 	// tiepoints refer to a corner, while pixel-is-point refers to a sample.
 	south,west,err:=tileOrigin(name)
 	if err!=nil { return raster{},err }
+	for _, coordinate := range tie[:6] {
+		if math.IsNaN(coordinate) || math.IsInf(coordinate,0) { return raster{},fmt.Errorf("non-finite TIFF tiepoint") }
+	}
 	pixelShift:=0.5
 	keys:=directory.integers(34735)
 	if len(keys)>=4 {
