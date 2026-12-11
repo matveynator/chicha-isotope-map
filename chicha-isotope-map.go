@@ -8394,25 +8394,6 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request) {
 			log.Printf("resolve track marker zoom: %v", err)
 		}
 	}
-	var (
-		baseSrc <-chan database.Marker
-		errCh   <-chan error
-	)
-	if !liveOnly {
-		if trackID != "" {
-			if len(sr) > 0 {
-				baseSrc, errCh = db.StreamMarkersByTrackIDZoomBoundsSpeed(ctx, trackID, trackStreamZoom, minLat, minLon, maxLat, maxLon, sr, *dbType, aircraft)
-			} else {
-				baseSrc, errCh = db.StreamMarkersByTrackIDZoomAndBounds(ctx, trackID, trackStreamZoom, minLat, minLon, maxLat, maxLon, *dbType)
-			}
-		} else {
-			if len(sr) > 0 {
-				baseSrc, errCh = db.StreamMarkersByZoomBoundsSpeed(ctx, mapStreamZoom, minLat, minLon, maxLat, maxLon, sr, *dbType, aircraft)
-			} else {
-				baseSrc, errCh = db.StreamMarkersByZoomAndBounds(ctx, mapStreamZoom, minLat, minLon, maxLat, maxLon, *dbType)
-			}
-		}
-	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -8437,6 +8418,27 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	flusher.Flush()
+
+	// Resolve the bounds before opening a cursor that waits for this handler to consume it.
+	var (
+		baseSrc <-chan database.Marker
+		errCh   <-chan error
+	)
+	if !liveOnly {
+		if trackID != "" {
+			if len(sr) > 0 {
+				baseSrc, errCh = db.StreamMarkersByTrackIDZoomBoundsSpeed(ctx, trackID, trackStreamZoom, minLat, minLon, maxLat, maxLon, sr, *dbType, aircraft)
+			} else {
+				baseSrc, errCh = db.StreamMarkersByTrackIDZoomAndBounds(ctx, trackID, trackStreamZoom, minLat, minLon, maxLat, maxLon, *dbType)
+			}
+		} else {
+			if len(sr) > 0 {
+				baseSrc, errCh = db.StreamMarkersByZoomBoundsSpeed(ctx, mapStreamZoom, minLat, minLon, maxLat, maxLon, sr, *dbType, aircraft)
+			} else {
+				baseSrc, errCh = db.StreamMarkersByZoomAndBounds(ctx, mapStreamZoom, minLat, minLon, maxLat, maxLon, *dbType)
+			}
+		}
+	}
 
 	var realtime <-chan []database.Marker
 	if includeRealtime && *safecastRealtimeEnabled {

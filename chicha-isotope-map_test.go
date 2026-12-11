@@ -1100,3 +1100,45 @@ func TestTrackPlaybackReleasesConnectionBeforeSendingPage(t *testing.T) {
 		t.Fatalf("playback points = %d, want %d, error = %v", count, len(markers), err)
 	}
 }
+
+func TestConcurrentInitialTrackStreamsReleaseDatabaseConnections(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "initial-map.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	store.DB.SetMaxOpenConns(1)
+	oldDB := db
+	db = store
+	defer func() { db = oldDB }()
+	raw := database.Marker{TrackID: "track", Date: 1700000000, Lat: 45, Lon: 10, DoseRate: .4}
+	display := raw
+	display.Zoom = 12
+	if err := store.InsertMarkersBulk(t.Context(), nil, []database.Marker{raw, display}, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+		t.Fatal(err)
+	}
+	boundary, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	const requests = 12
+	responses := make(chan string, requests)
+	for range requests {
+		go func() {
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodGet, "/stream_markers?trackID=track&initialTrack=1&zoom=10&minLat=44&maxLat=46&minLon=9&maxLon=11&realtime=0", nil)
+			streamMarkersHandler(recorder, request.WithContext(boundary))
+			responses <- recorder.Body.String()
+		}()
+	}
+	for range requests {
+		body := <-responses
+		bounds := strings.Index(body, "event: bounds")
+		marker := strings.Index(body, `"trackID":"track"`)
+		if bounds < 0 || marker <= bounds || !strings.Contains(body, "event: done\ndata: end") {
+			t.Errorf("incomplete or unordered initial stream: %q", body)
+		}
+	}
+}
