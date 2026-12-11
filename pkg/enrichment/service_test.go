@@ -278,3 +278,279 @@ func TestQueuedTerrainCompletesWhenWeatherBudgetIsExhausted(t *testing.T) {
 		t.Fatalf("weather stage did not stay queued: %q, %d, %v", weatherTrack, after, err)
 	}
 }
+
+func TestTerrainQueueLetsReadyTrackPassMissingTiles(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "terrain-queue.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	boundary := t.Context()
+	for _, track := range []string{"a", "b", "c", "ready"} {
+		lat := 45.0
+		if track == "ready" {
+			lat = 46
+		}
+		marker := database.Marker{TrackID: track, Date: 1704150000, Lat: lat, Lon: 10, Speed: 25, DoseRate: .12,
+			Original: &environment.Original{Format: "BNRDD", Datum: "MSL", Fix: "A", Altitude: environment.Number("500")}}
+		if err := store.InsertMarkersBulk(boundary, nil, []database.Marker{marker}, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.QueueTrackRefresh(boundary, track); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stop := make(chan struct{})
+	requests := make(chan dem.Request)
+	demDone := make(chan struct{})
+	go func() {
+		defer close(demDone)
+		for {
+			select {
+			case <-stop:
+				return
+			case request := <-requests:
+				result := dem.Result{Elevations: make([]dem.Elevation, len(request.Points))}
+				for index, point := range request.Points {
+					if point.Lat == 46 {
+						result.Elevations[index] = dem.Elevation{Metres: 385, Valid: true}
+					} else {
+						result.Err = dem.ErrDownloading
+					}
+				}
+				select {
+				case <-request.Session:
+				case request.Reply <- result:
+				}
+			}
+		}
+	}()
+	aircraft := make(chan AircraftRequest)
+	aircraftDone := StartAircraft(stop, store, aircraft, false, t.Logf)
+	terrainDone := startTrackTerrain(stop, store, Config{DEM: requests, Aircraft: aircraft})
+	defer func() { close(stop); <-terrainDone; <-aircraftDone; <-demDone }()
+
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		statuses, err := store.TrackAircraftStatuses(boundary, []string{"ready"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if statuses["ready"] == database.AircraftConfirmed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("an available tile had to wait for other tracks' missing tiles")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	_, waitingTrack, after, err := store.NextTrackRefresh(boundary)
+	if err != nil || waitingTrack != "a" || after != 0 {
+		t.Fatalf("the missing tile lost its retry: %q, %d, %v", waitingTrack, after, err)
+	}
+}
+
+func TestTerrainCardReusesStoredHeightsOnRepeat(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "stored-heights.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	boundary := t.Context()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	const track = "repeat"
+	markers := []database.Marker{{TrackID: track, Date: 1704150000, Lat: 49.5, Lon: 14.5, Speed: 25, DoseRate: .12,
+		Original: &environment.Original{Format: "BNRDD", Datum: "MSL", Fix: "A", Altitude: environment.Number("500")}}}
+	if err := store.InsertMarkersBulk(boundary, nil, markers, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+		t.Fatal(err)
+	}
+	markers, err = store.EnvironmentMarkers(boundary, track, 0, 10)
+	if err != nil || len(markers) != 1 {
+		t.Fatalf("raw markers: %d, %v", len(markers), err)
+	}
+
+	stop := make(chan struct{})
+	requests := make(chan dem.Request, 1)
+	elevations := []dem.Elevation{{Metres: 385, Valid: true}}
+	go func() {
+		select {
+		case <-stop:
+		case request := <-requests:
+			request.Reply <- dem.Result{Elevations: elevations}
+		}
+	}()
+	cfg := Config{DEM: requests, DEMModel: dem.SRTM90}
+	if _, clearance, err := saveLocalTerrain(stop, store, cfg, markers, 0, false); err != nil || clearance != 1 {
+		t.Fatalf("first terrain calculation: %d, %v", clearance, err)
+	}
+	close(stop)
+	if _, clearance, err := saveLocalTerrain(stop, store, cfg, markers, 0, false); err != nil || clearance != 1 {
+		t.Fatalf("stored terrain was not reused: %d, %v", clearance, err)
+	}
+	if err := store.LoadMarkerCards(boundary, markers); err != nil {
+		t.Fatal(err)
+	}
+	altitude := markers[0].PopupAltitude
+	if altitude == nil || environment.Value(altitude.SeaLevel) != 500 || environment.Value(altitude.AboveGround) != 115 {
+		t.Fatalf("incorrect saved card: %+v", altitude)
+	}
+}
+
+func TestLiveTerrainUsesIndependentCursor(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "live-terrain.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InsertRealtimeMeasurement(database.RealtimeMeasurement{
+		DeviceID: "test-sensor", Lat: 49, Lon: 14, Value: 12, Unit: "cpm",
+		MeasuredAt: 1704150000, FetchedAt: 1704150001,
+	}, store.Driver); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	requests := make(chan dem.Request)
+	responded := make(chan struct{})
+	go func() {
+		defer close(responded)
+		select {
+		case request := <-requests:
+			request.Reply <- dem.Result{Elevations: []dem.Elevation{{Metres: 385, Valid: true}}}
+		case <-stop:
+		}
+	}()
+	terrainDone := startTrackTerrain(stop, store, Config{Live: true, DEM: requests})
+	defer func() { close(stop); <-terrainDone; <-responded }()
+
+	boundary := t.Context()
+	markers, err := store.EnvironmentLiveMarkers(boundary, 0, 10)
+	if err != nil || len(markers) != 1 {
+		t.Fatalf("live markers: %d, %v", len(markers), err)
+	}
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	timeout := time.After(4 * time.Second)
+	for {
+		select {
+		case <-timeout:
+			t.Fatal("live terrain did not run without the weather worker")
+		case <-ticker.C:
+		}
+		if err := store.HydrateEnvironment(boundary, markers); err != nil {
+			t.Fatal(err)
+		}
+		result := markers[0].Environmental.Environment
+		if result != nil && result.Ground != nil {
+			if *result.Ground != 385 || result.Dataset != "srtm90m" {
+				t.Fatalf("wrong terrain for realtime marker: %+v", result.Terrain)
+			}
+			break
+		}
+	}
+}
+
+func TestTerrainRefreshReanalyzesStoredWeatherAfterTileArrives(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "deferred-analysis.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	boundary := t.Context()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	const track = "deferred-terrain"
+	var markers []database.Marker
+	for index := range 5 {
+		markers = append(markers, database.Marker{
+			TrackID: track, Date: 1704150000 + int64(index)*15, Lat: 49.5,
+			Lon: 14.5 + float64(index)*.006, Speed: 25, DoseRate: .12,
+			Original: &environment.Original{Format: "BNRDD", Datum: "MSL", Fix: "A", Altitude: environment.Number("500"), VerticalError: environment.Number("3")},
+		})
+	}
+	if err := store.InsertMarkersBulk(boundary, nil, markers, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+		t.Fatal(err)
+	}
+	markers, err = store.EnvironmentMarkers(boundary, track, 0, 10)
+	if err != nil || len(markers) != 5 {
+		t.Fatalf("raw markers: %d, %v", len(markers), err)
+	}
+	stop := make(chan struct{})
+	weatherJobs := make(chan weatherJob)
+	weatherDone := make(chan struct{})
+	go func() {
+		defer close(weatherDone)
+		select {
+		case job := <-weatherJobs:
+			results := make([]environment.Weather, len(job.Queries))
+			for index := range results {
+				results[index] = environment.Weather{AirTemperature: environment.Number("-2")}
+			}
+			job.Reply <- weatherReply{Weather: results}
+		case <-stop:
+		}
+	}()
+	demRequests := make(chan dem.Request)
+	demDone := make(chan struct{})
+	go func() {
+		defer close(demDone)
+		select {
+		case request := <-demRequests:
+			results := make([]dem.Elevation, len(request.Points))
+			for index := range results {
+				results[index] = dem.Elevation{Metres: 370, Valid: true}
+			}
+			request.Reply <- dem.Result{Elevations: results}
+		case <-stop:
+		}
+	}()
+	aircraftRequests := make(chan AircraftRequest)
+	aircraftDone := StartAircraft(stop, store, aircraftRequests, false, t.Logf)
+	defer func() { close(stop); <-weatherDone; <-demDone; <-aircraftDone }()
+
+	cfg := Config{DEM: demRequests, Aircraft: aircraftRequests}
+	if err := refreshObservations(stop, store, cfg, weatherJobs, nil, markers, time.Now(), false); err != nil {
+		t.Fatal(err)
+	}
+	bounds := database.Bounds{MinLat: 49, MinLon: 14, MaxLat: 50, MaxLon: 15}
+	airborne, err := store.EnvironmentAirborne(boundary, track, bounds, 0, 0, 10)
+	if err != nil || len(airborne) != 0 {
+		t.Fatalf("classified before the tile arrived: %d, %v", len(airborne), err)
+	}
+
+	result := refreshLocalTrack(stop, store, cfg, track, 0)
+	if result.Err != nil || result.After == 0 {
+		t.Fatalf("saved the terrain page: %+v", result)
+	}
+	result = refreshLocalTrack(stop, store, cfg, track, result.After)
+	if result.Err != nil || !result.Complete {
+		t.Fatalf("finished the terrain job: %+v", result)
+	}
+	if _, err := processTerrainAnalysis(stop, store, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	airborne, err = store.EnvironmentAirborne(boundary, track, bounds, 0, 0, 10)
+	if err != nil || len(airborne) != 5 {
+		t.Fatalf("deferred flight analysis classified %d markers: %v", len(airborne), err)
+	}
+	if err := store.HydrateEnvironment(boundary, markers); err != nil {
+		t.Fatal(err)
+	}
+	if weather := markers[0].Environmental.Environment; weather == nil || environment.Value(weather.AirTemperature) != -2 {
+		t.Fatalf("stored weather was lost: %+v", weather)
+	}
+}

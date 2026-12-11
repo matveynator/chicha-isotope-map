@@ -87,40 +87,50 @@ PRIMARY KEY (kind, record_key))`)
 // EnvironmentRecords fetches a bounded set of current records with one database job.
 func (db *Database) EnvironmentRecords(ctx context.Context, kind string, keys []string, lane WorkloadKind) (map[string]json.RawMessage, error) {
 	out := make(map[string]json.RawMessage, len(keys))
+	err := db.readEnvironmentRecords(ctx, []string{kind}, keys, lane, func(_ string, key, payload string) {
+		if _, found := out[key]; !found {
+			out[key] = json.RawMessage(payload)
+		}
+	})
+	return out, err
+}
+
+func (db *Database) readEnvironmentRecords(ctx context.Context, kinds, keys []string, lane WorkloadKind, receive func(kind, key, payload string)) error {
 	if len(keys) == 0 {
-		return out, nil
+		return nil
 	}
 	next := newPlaceholderGenerator(db.Driver)
-	kindPlaceholder := next()
-	args := []any{kind}
-	var keyPlaceholders []string
-	for _, key := range keys {
+	args := make([]any, 0, len(kinds)+len(keys))
+	kindPlaceholders := make([]string, len(kinds))
+	for index, kind := range kinds {
+		args = append(args, kind)
+		kindPlaceholders[index] = next()
+	}
+	keyPlaceholders := make([]string, len(keys))
+	for index, key := range keys {
 		args = append(args, key)
-		keyPlaceholders = append(keyPlaceholders, next())
+		keyPlaceholders[index] = next()
 	}
 	query := formatSQL(
-		"SELECT record_key,payload FROM environment_records WHERE kind = %s AND record_key IN (%s) ORDER BY version DESC",
-		kindPlaceholder, strings.Join(keyPlaceholders, ","),
+		"SELECT kind,record_key,payload FROM environment_records WHERE kind IN (%s) AND record_key IN (%s) ORDER BY version DESC",
+		strings.Join(kindPlaceholders, ","), strings.Join(keyPlaceholders, ","),
 	)
 
-	err := db.withSerializedConnectionFor(ctx, lane, func(boundary context.Context, connection *sql.DB) error {
+	return db.withSerializedConnectionFor(ctx, lane, func(boundary context.Context, connection *sql.DB) error {
 		rows, err := connection.QueryContext(boundary, query, args...)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var key, payload string
-			if err := rows.Scan(&key, &payload); err != nil {
+			var kind, key, payload string
+			if err := rows.Scan(&kind, &key, &payload); err != nil {
 				return err
 			}
-			if _, found := out[key]; !found {
-				out[key] = json.RawMessage(payload)
-			}
+			receive(kind, key, payload)
 		}
 		return rows.Err()
 	})
-	return out, err
 }
 
 type EnvironmentRecord struct {
@@ -155,12 +165,20 @@ func (db *Database) SaveEnvironmentRecords(ctx context.Context, kind string, rec
 	})
 }
 
-const environmentMarkerColumns = "id,date,lat,lon,speed,trackID,COALESCE(device_name,''),COALESCE(detector,''),COALESCE(transport,''),altitude,temperature,humidity,COALESCE(original_metadata,'')"
+const environmentMarkerColumns = "id,date,lat,lon,speed,trackID,doseRate,countRate,COALESCE(device_name,''),COALESCE(detector,''),COALESCE(transport,''),altitude,temperature,humidity,COALESCE(original_metadata,'')"
 
 func (db *Database) EnvironmentMarkers(ctx context.Context, track string, afterID int64, limit int) ([]Marker, error) {
+	return db.EnvironmentMarkersThrough(ctx, track, afterID, 0, limit)
+}
+
+func (db *Database) EnvironmentMarkersThrough(ctx context.Context, track string, afterID, throughID int64, limit int) ([]Marker, error) {
 	next := newPlaceholderGenerator(db.Driver)
 	query := "SELECT " + environmentMarkerColumns + " FROM markers WHERE zoom=0 AND id > " + next()
 	args := []any{afterID}
+	if throughID > 0 {
+		query += " AND id <= " + next()
+		args = append(args, throughID)
+	}
 	if track != "" {
 		query += " AND trackID=" + next()
 		args = append(args, track)
@@ -207,7 +225,7 @@ func (db *Database) queryEnvironmentMarkers(ctx context.Context, lane WorkloadKi
 			var marker Marker
 			var altitude, temperature, humidity sql.NullFloat64
 			var raw string
-			if err := rows.Scan(&marker.ID, &marker.Date, &marker.Lat, &marker.Lon, &marker.Speed, &marker.TrackID, &marker.DeviceName, &marker.Detector, &marker.Transport, &altitude, &temperature, &humidity, &raw); err != nil {
+			if err := rows.Scan(&marker.ID, &marker.Date, &marker.Lat, &marker.Lon, &marker.Speed, &marker.TrackID, &marker.DoseRate, &marker.CountRate, &marker.DeviceName, &marker.Detector, &marker.Transport, &altitude, &temperature, &humidity, &raw); err != nil {
 				return err
 			}
 			marker.Altitude, marker.AltitudeValid = altitude.Float64, altitude.Valid
@@ -271,21 +289,22 @@ func (db *Database) LoadEnvironmentDetails(ctx context.Context, markers []Marker
 		for index, marker := range markers[start:end] {
 			keys[index] = EnvironmentMarkerKey(marker)
 		}
-		saved, err := db.EnvironmentRecords(ctx, "measurement", keys, lane)
-		if err != nil {
-			return nil, err
+		kinds := []string{"measurement", "recovered-original", LocalTerrainKind}
+		records := make(map[string]map[string]json.RawMessage, len(kinds))
+		for _, kind := range kinds {
+			records[kind] = make(map[string]json.RawMessage, len(keys))
 		}
-		recovered, err := db.EnvironmentRecords(ctx, "recovered-original", keys, lane)
-		if err != nil {
-			return nil, err
-		}
-		terrain, err := db.EnvironmentRecords(ctx, LocalTerrainKind, keys, lane)
-		if err != nil {
+		if err := db.readEnvironmentRecords(ctx, kinds, keys, lane, func(kind, key, payload string) {
+			projection := records[kind]
+			if _, found := projection[key]; !found {
+				projection[key] = json.RawMessage(payload)
+			}
+		}); err != nil {
 			return nil, err
 		}
 		for index, marker := range markers[start:end] {
 			details := &out[start+index]
-			if payload := saved[keys[index]]; payload != nil {
+			if payload := records["measurement"][keys[index]]; payload != nil {
 				if err := json.Unmarshal(payload, details); err != nil {
 					return nil, err
 				}
@@ -296,14 +315,14 @@ func (db *Database) LoadEnvironmentDetails(ctx context.Context, markers []Marker
 			if details.Archived == nil && marker.Environmental != nil {
 				details.Archived = marker.Environmental.Archived
 			}
-			if payload := recovered[keys[index]]; payload != nil {
+			if payload := records["recovered-original"][keys[index]]; payload != nil {
 				var original environment.Original
 				if err := json.Unmarshal(payload, &original); err != nil {
 					return nil, err
 				}
 				details.Original = &original
 			}
-			if payload := terrain[keys[index]]; payload != nil {
+			if payload := records[LocalTerrainKind][keys[index]]; payload != nil {
 				result := environment.Value(details.Environment)
 				result.Terrain = environment.Terrain{}
 				if err := json.Unmarshal(payload, &result.Terrain); err != nil {

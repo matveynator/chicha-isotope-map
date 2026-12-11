@@ -81,6 +81,7 @@
   "live_marker_desc_transport_walk": "while travelling on foot",
   "live_marker_desc_tube": "using the [[tube]] detector.",
   "live_marker_detector": "Detector",
+  "marker_detector_get_one": "Tôi muốn một cái như vậy",
   "live_marker_device_id": "Device ID",
   "live_marker_device_label": "Device",
   "live_marker_extra_intro": "Environment",

@@ -81,6 +81,8 @@
   "live_marker_desc_transport_walk": "步行时",
   "live_marker_desc_tube": "使用 [[tube]] 探测器。",
   "live_marker_detector": "探测器",
+  "marker_detector_get_one": "我也想要一个",
+  "marker_detector_get_one_traditional": "我也想要一個",
   "live_marker_device_id": "设备 ID",
   "live_marker_device_label": "设备",
   "live_marker_extra_intro": "环境",

@@ -85,6 +85,7 @@
   "live_marker_desc_transport_walk": "явган зорчих үед",
   "live_marker_desc_tube": "[[tube]] детектор ашиглаж байна.",
   "live_marker_detector": "Детектор",
+  "marker_detector_get_one": "Иймийг авмаар байна",
   "live_marker_device_id": "Төхөөрөмжийн ID",
   "live_marker_device_label": "Төхөөрөмж",
   "live_marker_extra_intro": "Орчин",

@@ -903,7 +903,7 @@ func TestAircraftWebSocketMapAndPlayback(t *testing.T) {
 	if err := store.SaveEnvironmentRecords(t.Context(), "plane-agl", []database.EnvironmentRecord{{Key: "slow-aircraft", Payload: true}}); err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(websocketEnvironmentHandler(store, nil))
+	server := httptest.NewServer(websocketEnvironmentHandler(store))
 	defer server.Close()
 	for _, playback := range []bool{false, true} {
 		endpoint := "ws" + strings.TrimPrefix(server.URL, "http") +
@@ -981,9 +981,15 @@ func TestMarkerAltitudeWebSocketFindsExactRawMeasurement(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	server := httptest.NewServer(websocketEnvironmentHandler(store, func(environment.Location) *float64 {
-		return environment.Number("15")
-	}))
+	if err := store.SaveEnvironmentRecords(t.Context(), database.MarkerCardTerrainKind, []database.EnvironmentRecord{
+		{Key: database.MarkerCardKey(selected), Payload: environment.AltitudeForMarker(environment.Details{
+			Original: &recovered, Environment: details.Environment,
+		}, environment.Number("15"))},
+		{Key: database.MarkerCardKey(neighbour), Payload: environment.AltitudeForMarker(environment.Details{Original: neighbour.Original}, nil)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(websocketEnvironmentHandler(store))
 	defer server.Close()
 	endpoint := "ws" + strings.TrimPrefix(server.URL, "http") +
 		"?marker_altitude=1&trackID=flight&date=1700000000&lat=45&lon=10&speed=90&countRate=42&doseRate="

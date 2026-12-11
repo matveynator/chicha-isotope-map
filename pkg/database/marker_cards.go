@@ -1,0 +1,147 @@
+package database
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math"
+	"strings"
+
+	"github.com/matveynator/chicha-isotope-map/pkg/environment"
+)
+
+const MarkerCardTerrainKind = "marker-card-terrain"
+const MarkerCardWeatherKind = "marker-card-weather"
+
+// The zoom layers retain the selected raw point's measurement fields but
+// assign a different row ID. Both layers therefore look up the same card.
+func MarkerCardKey(marker Marker) string {
+	if marker.RealtimeSource {
+		return EnvironmentMarkerKey(marker)
+	}
+	key := make([]byte, 0, len(marker.TrackID)+48)
+	key = append(key, marker.TrackID...)
+	key = binary.BigEndian.AppendUint64(key, uint64(marker.Date)) // #nosec G115 -- use the timestamp's bit representation for identity.
+	for _, number := range [5]float64{marker.Lat, marker.Lon, marker.DoseRate, marker.CountRate, marker.Speed} {
+		key = binary.BigEndian.AppendUint64(key, math.Float64bits(number+0))
+	}
+	digest := sha256.Sum256(key)
+	return hex.EncodeToString(digest[:])
+}
+
+// LoadMarkerCards attaches stored readings to the page before it can reach
+// the browser. The two workers own independent projections of the same card.
+func (db *Database) LoadMarkerCards(ctx context.Context, markers []Marker) error {
+	keys := make([]string, len(markers))
+	for index, marker := range markers {
+		keys[index] = MarkerCardKey(marker)
+	}
+	terrain := make(map[string]string, len(keys))
+	weather := make(map[string]string, len(keys))
+	err := db.readEnvironmentRecords(ctx, []string{MarkerCardTerrainKind, MarkerCardWeatherKind}, keys, WorkloadWebRead, func(kind, key, payload string) {
+		projection := terrain
+		if kind == MarkerCardWeatherKind {
+			projection = weather
+		}
+		if _, exists := projection[key]; !exists {
+			projection[key] = payload
+		}
+	})
+	if err != nil {
+		return err
+	}
+	for index, key := range keys {
+		if terrain[key] == "" && weather[key] == "" {
+			continue
+		}
+		var altitude environment.MarkerAltitude
+		if payload := terrain[key]; payload != "" {
+			if err := json.Unmarshal([]byte(payload), &altitude); err != nil {
+				return err
+			}
+		}
+		if payload := weather[key]; payload != "" {
+			if err := json.Unmarshal([]byte(payload), &altitude); err != nil {
+				return err
+			}
+		}
+		if altitude.AirTemperature != nil {
+			altitude.DeviceTemperature = nil
+		}
+		markers[index].PopupAltitude = &altitude
+	}
+	return nil
+}
+
+// StreamMarkerCards uses bounded keyset pages. Each cursor closes before its
+// card lookup, so concurrent streams cannot hold all available connections
+// while waiting for a second query.
+func (db *Database) StreamMarkerCards(ctx context.Context, track string, zoom int, bounds Bounds, speeds []SpeedRange, aircraft AircraftSelection) (<-chan Marker, <-chan error) {
+	out := make(chan Marker)
+	failures := make(chan error, 1)
+	go func() {
+		defer close(out)
+		defer close(failures)
+		next := newPlaceholderGenerator(db.Driver)
+		var where strings.Builder
+		where.WriteString("zoom = " + next() + " AND lat BETWEEN " + next() + " AND " + next() + " AND lon BETWEEN " + next() + " AND " + next())
+		args := []any{zoom, bounds.MinLat, bounds.MaxLat, bounds.MinLon, bounds.MaxLon}
+		if track != "" {
+			where.WriteString(" AND trackID = " + next())
+			args = append(args, track)
+		}
+		appendMarkerSpeedFilter(&where, &args, speeds, db.Driver, []AircraftSelection{aircraft}, track == "" && wideMarkerViewport(bounds.MinLat, bounds.MinLon, bounds.MaxLat, bounds.MaxLon))
+		base := "SELECT id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,COALESCE(device_name, '') FROM markers WHERE " + where.String()
+		query := base + " ORDER BY date, id LIMIT 32"
+		pageArgs := args
+		pageSize := 32
+		const nextPageSize = 256
+		nextPage := formatSQL("%s AND (date > %s OR (date = %s AND id > %s)) ORDER BY date, id LIMIT %d",
+			base, placeholder(db.Driver, len(args)+1), placeholder(db.Driver, len(args)+2), placeholder(db.Driver, len(args)+3), nextPageSize)
+		for {
+			page, err := db.markerCardPage(ctx, query, pageArgs)
+			if err == nil {
+				err = db.LoadMarkerCards(ctx, page)
+			}
+			if err != nil {
+				failures <- err
+				return
+			}
+			for _, marker := range page {
+				select {
+				case out <- marker:
+				case <-ctx.Done():
+					return
+				}
+			}
+			if len(page) < pageSize {
+				return
+			}
+			last := page[len(page)-1]
+			query, pageSize = nextPage, nextPageSize
+			pageArgs = append(args, last.Date, last.Date, last.ID)
+		}
+	}()
+	return out, failures
+}
+
+func (db *Database) markerCardPage(ctx context.Context, query string, args []any) ([]Marker, error) {
+	rows, err := db.DB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query marker cards: %w", err)
+	}
+	defer rows.Close()
+	var page []Marker
+	for rows.Next() {
+		var marker Marker
+		if err := rows.Scan(&marker.ID, &marker.DoseRate, &marker.Date, &marker.Lon, &marker.Lat,
+			&marker.CountRate, &marker.Zoom, &marker.Speed, &marker.TrackID, &marker.DeviceName); err != nil {
+			return nil, fmt.Errorf("scan marker card: %w", err)
+		}
+		page = append(page, marker)
+	}
+	return page, rows.Err()
+}

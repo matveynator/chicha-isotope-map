@@ -751,6 +751,7 @@ func desiredIndexesPortable(dbType string) []struct{ name, sql string } {
 			{"idx_markers_raw_track_id", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_markers_raw_track_id ON markers (trackID,id) WHERE zoom=0`},
 			{"idx_environment_pending_refresh_cover", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_environment_pending_refresh_cover ON environment_records (kind,record_key,payload) WHERE kind='track-refresh' AND payload<>'-1'`},
 			{"idx_environment_pending_weather_cover", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_environment_pending_weather_cover ON environment_records (kind,record_key,payload) WHERE kind='track-weather' AND payload<>'-1'`},
+			{"idx_environment_pending_terrain_analysis_cover", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_environment_pending_terrain_analysis_cover ON environment_records (kind,record_key,payload) WHERE kind='track-terrain-analysis' AND payload<>'-1'`},
 			{"idx_environment_plane_agl", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_environment_plane_agl ON environment_records (payload,record_key) WHERE kind='plane-agl'`},
 			{"idx_environment_plane_confirmed", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_environment_plane_confirmed ON environment_records (payload,record_key) WHERE kind='plane-confirmed'`},
 			{"idx_analytics_fingerprint_seen", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_analytics_fingerprint_seen ON analytics_sessions (fingerprint,last_seen_at DESC)`},
@@ -814,6 +815,7 @@ func desiredIndexesPortable(dbType string) []struct{ name, sql string } {
 				struct{ name, sql string }{"idx_markers_raw_track_id", `CREATE INDEX IF NOT EXISTS idx_markers_raw_track_id ON markers (trackID,id) WHERE zoom=0`},
 				struct{ name, sql string }{"idx_environment_pending_refresh_cover", `CREATE INDEX IF NOT EXISTS idx_environment_pending_refresh_cover ON environment_records (kind,record_key,payload) WHERE kind='track-refresh' AND payload<>'-1'`},
 				struct{ name, sql string }{"idx_environment_pending_weather_cover", `CREATE INDEX IF NOT EXISTS idx_environment_pending_weather_cover ON environment_records (kind,record_key,payload) WHERE kind='track-weather' AND payload<>'-1'`},
+				struct{ name, sql string }{"idx_environment_pending_terrain_analysis_cover", `CREATE INDEX IF NOT EXISTS idx_environment_pending_terrain_analysis_cover ON environment_records (kind,record_key,payload) WHERE kind='track-terrain-analysis' AND payload<>'-1'`},
 				struct{ name, sql string }{"idx_environment_plane_agl", `CREATE INDEX IF NOT EXISTS idx_environment_plane_agl ON environment_records (payload,record_key) WHERE kind='plane-agl'`},
 				struct{ name, sql string }{"idx_environment_plane_confirmed", `CREATE INDEX IF NOT EXISTS idx_environment_plane_confirmed ON environment_records (payload,record_key) WHERE kind='plane-confirmed'`},
 			)
@@ -3083,18 +3085,7 @@ func (db *Database) StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 			appendPlaybackTrackSpeedFilter(&trackWhere, &trackArgs, speedRanges, dbType, aircraft, statuses[trackID])
 			trackArgs = append(trackArgs, trackID)
 			trackPlaceholder := placeholder(dbType, len(trackArgs))
-			baseQuery := formatSQL(`SELECT id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,
-                                     COALESCE(altitude, 0) AS altitude,
-                                     COALESCE(detector, '') AS detector,
-                                     COALESCE(radiation, '') AS radiation,
-                                     COALESCE(temperature, 0) AS temperature,
-                                     COALESCE(humidity, 0) AS humidity,
-                                     COALESCE(device_id, '') AS device_id,
-                                     COALESCE(transport, '') AS transport,
-                                     COALESCE(device_name, '') AS device_name,
-                                     COALESCE(tube, '') AS tube,
-                                     COALESCE(country, '') AS country
-                              FROM markers WHERE %s AND trackID = %s`, trackWhere.String(), trackPlaceholder)
+			baseQuery := formatSQL("SELECT %s FROM markers WHERE %s AND trackID = %s", mapMarkerColumns, trackWhere.String(), trackPlaceholder)
 			firstPage := formatSQL("%s ORDER BY date, id LIMIT %d", baseQuery, pageSize)
 			date1 := placeholder(dbType, len(trackArgs)+1)
 			date2 := placeholder(dbType, len(trackArgs)+2)
@@ -3104,6 +3095,10 @@ func (db *Database) StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 			for {
 				page, err := db.playbackMarkerPage(ctx, query, pageArgs)
 				if err != nil {
+					errCh <- err
+					return
+				}
+				if err := db.LoadMarkerCards(ctx, page); err != nil {
 					errCh <- err
 					return
 				}
@@ -3147,6 +3142,18 @@ GROUP BY trackID ORDER BY start_date, trackID`, where)
 	}
 	return trackIDs, rows.Err()
 }
+
+const mapMarkerColumns = `id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,
+                                     COALESCE(altitude, 0) AS altitude,
+                                     COALESCE(detector, '') AS detector,
+                                     COALESCE(radiation, '') AS radiation,
+                                     COALESCE(temperature, 0) AS temperature,
+                                     COALESCE(humidity, 0) AS humidity,
+                                     COALESCE(device_id, '') AS device_id,
+                                     COALESCE(transport, '') AS transport,
+                                     COALESCE(device_name, '') AS device_name,
+                                     COALESCE(tube, '') AS tube,
+                                     COALESCE(country, '') AS country`
 
 // A reader never holds a cursor or a serialized workload slot while the peer drains a page.
 func (db *Database) playbackMarkerPage(ctx context.Context, query string, args []any) ([]Marker, error) {
