@@ -81,7 +81,7 @@ func StartDownloader(stop <-chan struct{}, directory string, model Model, logf f
 }
 
 func downloadCatalogue(boundary context.Context, stop <-chan struct{}, priority <-chan string, client *http.Client, directory string, model Model, logf func(string, ...any)) error {
-	if err := os.MkdirAll(directory, 0o750); err != nil { return err }
+	if err := os.MkdirAll(directory, 0o700); err != nil { return err }
 	if model == Copernicus30 {
 		if err := downloadGeoid(boundary, client, directory); err != nil { return err }
 	}
@@ -156,7 +156,7 @@ func tileCatalogue(boundary context.Context, client *http.Client, model Model) (
 			match := names.FindStringSubmatch(filepath.Base(endpoint.Path))
 			if len(match) != 2 || seen[match[1]] { continue }
 			seen[match[1]] = true
-			catalogue = append(catalogue, tileDownload{match[1], endpoint.String()})
+			catalogue = append(catalogue, tileDownload{match[1], "https://data.lpdaac.earthdatacloud.nasa.gov/lp-prod-protected/ASTGTM.003/ASTGTMV003_"+match[1]+"_dem.tif"})
 		}
 		return catalogue, nil
 	}
