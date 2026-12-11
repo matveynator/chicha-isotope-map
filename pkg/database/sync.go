@@ -70,7 +70,9 @@ func (db *Database) NextTrackRefresh(ctx context.Context) (key, track string, af
 		query = `SELECT record_key,argMax(payload,version) AS latest FROM environment_records WHERE kind='track-refresh' GROUP BY record_key HAVING latest<>'-1' ORDER BY record_key LIMIT 1`
 	}
 	var payload string
-	err = db.DB.QueryRowContext(ctx, query).Scan(&key, &payload)
+	err = db.withSerializedConnectionFor(ctx, WorkloadEnvironment, func(boundary context.Context, connection *sql.DB) error {
+		return connection.QueryRowContext(boundary, query).Scan(&key, &payload)
+	})
 	if err == sql.ErrNoRows {
 		return "", "", 0, nil
 	}
