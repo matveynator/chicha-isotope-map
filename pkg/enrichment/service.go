@@ -37,7 +37,7 @@ type Config struct {
 	Recover      func(string) error
 	Providers    environment.Providers
 	DEM          chan<- dem.Request
-	HighResolution bool
+	DEMModel dem.Model
 	Radius       float64
 	Geoid        func(environment.Location) *float64
 	Log          func(string, ...any)
@@ -801,14 +801,22 @@ func localTerrain(stop <-chan struct{}, cfg Config, markers []database.Marker) (
 		return nil, context.Canceled
 	case result := <-reply:
 		terrain := make([]environment.Terrain, len(result.Elevations))
-		dataset, resolution := "srtm90m", "3 arc-seconds"
-		if cfg.HighResolution {
-			dataset, resolution = "mapzen30m", "1 arc-second"
+		model := cfg.DEMModel
+		if model == "" {
+			model = dem.DefaultModel
 		}
+		dataset, resolution := model.Dataset(), model.Resolution()
 		for index, elevation := range result.Elevations {
 			if elevation.Valid {
 				height := elevation.Metres
-				terrain[index] = environment.Terrain{Ground: &height, Dataset: dataset, Datum: "EGM96", Resolution: resolution}
+				datum := model.Datum()
+				if datum == "EGM2008" && elevation.Geoid != nil && cfg.Geoid != nil {
+					if egm96 := cfg.Geoid(location(markers[index])); egm96 != nil {
+						height += *elevation.Geoid - *egm96
+						datum = "EGM96"
+					}
+				}
+				terrain[index] = environment.Terrain{Ground: &height, Dataset: dataset, Datum: datum, Resolution: resolution}
 			}
 		}
 		return terrain, result.Err
