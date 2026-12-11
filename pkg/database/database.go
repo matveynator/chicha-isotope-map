@@ -748,6 +748,8 @@ func desiredIndexesPortable(dbType string) []struct{ name, sql string } {
 		// PostgreSQL: primary composite indexes that accelerate map/bounds queries.
 		return []struct{ name, sql string }{
 			{"idx_markers_environment_id", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_markers_environment_id ON markers (zoom,id)`},
+			{"idx_markers_raw_track_id", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_markers_raw_track_id ON markers (trackID,id) WHERE zoom=0`},
+			{"idx_environment_pending_refresh", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_environment_pending_refresh ON environment_records (record_key) WHERE kind='track-refresh' AND payload<>'-1'`},
 			{"idx_analytics_fingerprint_seen", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_analytics_fingerprint_seen ON analytics_sessions (fingerprint,last_seen_at DESC)`},
 			// 1) Composite first — biggest wins for rendering/bounds
 			{"idx_markers_zoom_bounds",
@@ -802,8 +804,17 @@ func desiredIndexesPortable(dbType string) []struct{ name, sql string } {
 		}
 
 	case "sqlite", "chai":
-		// SQLite/Chai: keep a UNIQUE index (no table-level UNIQUE constraint there).
-		return []struct{ name, sql string }{
+		// SQLite uses small partial indexes; Chai retains portable composite indexes.
+		var backgroundIndexes []struct{ name, sql string }
+		if low == "sqlite" {
+			backgroundIndexes = append(backgroundIndexes,
+				struct{ name, sql string }{"idx_markers_raw_track_id", `CREATE INDEX IF NOT EXISTS idx_markers_raw_track_id ON markers (trackID,id) WHERE zoom=0`},
+				struct{ name, sql string }{"idx_environment_pending_refresh", `CREATE INDEX IF NOT EXISTS idx_environment_pending_refresh ON environment_records (record_key) WHERE kind='track-refresh' AND payload<>'-1'`},
+			)
+		} else {
+			backgroundIndexes = append(backgroundIndexes, struct{ name, sql string }{"idx_markers_raw_track_id", `CREATE INDEX IF NOT EXISTS idx_markers_raw_track_id ON markers (trackID,zoom,id)`})
+		}
+		return append(backgroundIndexes, []struct{ name, sql string }{
 			{"idx_markers_environment_id", `CREATE INDEX IF NOT EXISTS idx_markers_environment_id ON markers (zoom,id)`},
 			{"idx_analytics_fingerprint_seen", `CREATE INDEX IF NOT EXISTS idx_analytics_fingerprint_seen ON analytics_sessions (fingerprint,last_seen_at DESC)`},
 			{"idx_markers_unique",
@@ -853,7 +864,7 @@ func desiredIndexesPortable(dbType string) []struct{ name, sql string } {
 				`CREATE INDEX IF NOT EXISTS idx_realtime_device_fetched_desc ON realtime_measurements (device_id, fetched_at DESC)`},
 			{"idx_realtime_bounds",
 				`CREATE INDEX IF NOT EXISTS idx_realtime_bounds ON realtime_measurements (lat, lon, fetched_at)`},
-		}
+		}...)
 
 	case "clickhouse":
 		// MergeTree handles ordering internally; explicit secondary indexes are unnecessary here.
