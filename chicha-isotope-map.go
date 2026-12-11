@@ -170,7 +170,7 @@ var cliUsageSections = []usageSection{
 	{Key: cliSectionGeneral, Flags: []string{"version", "domain", "port", "desktop", "install", "uninstall", "setup"}},
 	{Key: cliSectionDatabase, Flags: []string{"db-type", "db-path", "db-conn"}},
 	{Key: cliSectionAppearance, Flags: []string{"default-lat", "default-lon", "default-zoom", "default-layer", "osm-vector-light-style-url", "osm-vector-dark-style-url", "auto-locate-default", "support-email", "logo-path", "logo-link"}},
-	{Key: cliSectionPlugins, Flags: []string{"safecast-realtime", "safecast-realtime-default"}},
+	{Key: cliSectionPlugins, Flags: []string{"safecast-realtime", "safecast-realtime-default", "dem"}},
 	{Key: cliSectionImport, Flags: []string{"import", "import-tgz-url", "import-tgz-file"}},
 	{Key: cliSectionExport, Flags: []string{"json-archive-path", "json-archive-frequency"}},
 }
@@ -623,6 +623,9 @@ func writeFlagUsage(out io.Writer, f *flag.Flag, theme cliColorTheme) {
 		return
 	}
 	name, usage := flag.UnquoteUsage(f)
+	if f.Name == "dem" {
+		name = "<model>"
+	}
 	if theme.Enabled {
 		fmt.Fprintf(out, "  %s-%s%s", theme.Flag, f.Name, theme.Reset)
 	} else {
@@ -9588,7 +9591,7 @@ func startLocalDEM(stop <-chan struct{}, config *enrichment.Config) (<-chan stru
 }
 
 func newSyncRunner(store *database.Database, refresh chan<- enrichment.RefreshRequest, safecastClient *safecastimport.Client, atomClient *atomfastimport.Client) tracksync.Runner {
-	return tracksync.Runner{DB: store, Refresh: refresh, Recover: func(stop <-chan struct{}, track string) error {
+	return tracksync.Runner{DB: store, Refresh: refresh, DEM: *demModel, Recover: func(stop <-chan struct{}, track string) error {
 		return syncUpstream(stop, store, track, safecastClient, atomClient)
 	}, Link: func(ctx context.Context, track, source, id string) error {
 		return linkSyncSource(ctx, store, track, source, id, safecastClient, atomClient)
@@ -9815,6 +9818,9 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 		defer release()
 		syncStop = stop
 		if control.Active() {
+			if isFlagExplicitlySet("dem") {
+				log.Fatal("the running service selects the DEM; change its -dem setting and restart it before --sync")
+			}
 			if err := syncCommand(stop, string(syncMode), func(mode string, out io.Writer) error { return control.Call(stop, mode, out) }); err != nil {
 				log.Fatal(err)
 			}
