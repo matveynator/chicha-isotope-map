@@ -37,9 +37,15 @@ const (
 	AircraftExclude
 )
 
+// A world-scale viewport benefits from building the classification sets once.
+// Local views use primary-key lookups rather than scanning all known tracks.
+func wideMarkerViewport(minLat, minLon, maxLat, maxLon float64) bool {
+	return (maxLat-minLat)*(maxLon-minLon) >= 15000
+}
+
 // Aircraft membership is projected by the enrichment worker so map reads never
 // have to scan raw measurements or request terrain.
-func appendMarkerSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []SpeedRange, dbType string, aircraft []AircraftSelection) {
+func appendMarkerSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []SpeedRange, dbType string, aircraft []AircraftSelection, wide bool) {
 	if len(aircraft) == 0 || aircraft[0] == AircraftUnfiltered {
 		appendSpeedRangeClause(sb, args, ranges, dbType)
 		return
@@ -50,9 +56,12 @@ func appendMarkerSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []
 		qualified = "SELECT record_key FROM environment_records WHERE kind IN ('plane-agl','plane-confirmed') GROUP BY kind,record_key HAVING argMax(payload,version)='true'"
 		ground = "SELECT record_key FROM environment_records WHERE kind='plane-agl' GROUP BY record_key HAVING argMax(payload,version)='false'"
 	}
+	if dbType == "sqlite" || dbType == "pgx" {
+		qualified = "SELECT record_key FROM environment_records WHERE kind='plane-agl' AND payload='true' UNION ALL SELECT record_key FROM environment_records WHERE kind='plane-confirmed' AND payload='true'"
+	}
 	airborne := "trackID IN (" + qualified + ")"
 	reviewedGround := "trackID IN (" + ground + ")"
-	if dbType == "sqlite" || dbType == "pgx" {
+	if !wide && (dbType == "sqlite" || dbType == "pgx") {
 		// The composite primary key resolves membership for visible markers
 		// without materializing the entire global track classification.
 		airborne = "(EXISTS (SELECT 1 FROM environment_records WHERE kind='plane-agl' AND record_key=markers.trackID AND payload='true') OR EXISTS (SELECT 1 FROM environment_records WHERE kind='plane-confirmed' AND record_key=markers.trackID AND payload='true'))"
@@ -187,7 +196,7 @@ func (db *Database) StreamMarkersByZoomBoundsSpeed(ctx context.Context, zoom int
 		args = append(args, minLat, maxLat)
 		sb.WriteString(" AND lon BETWEEN " + placeholder(dbType, len(args)+1) + " AND " + placeholder(dbType, len(args)+2))
 		args = append(args, minLon, maxLon)
-		appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft)
+		appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft, wideMarkerViewport(minLat, minLon, maxLat, maxLon))
 
 		query := formatSQL(`
                 SELECT id, doseRate, date, lon, lat, countRate, zoom, speed, trackID,
@@ -321,7 +330,7 @@ func (db *Database) StreamMarkersByTrackIDZoomBoundsSpeed(ctx context.Context, t
 		args = append(args, minLat, maxLat)
 		sb.WriteString(" AND lon BETWEEN " + placeholder(dbType, len(args)+1) + " AND " + placeholder(dbType, len(args)+2))
 		args = append(args, minLon, maxLon)
-		appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft)
+		appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft, false)
 
 		query := formatSQL(`
                 SELECT id, doseRate, date, lon, lat, countRate, zoom, speed, trackID,
