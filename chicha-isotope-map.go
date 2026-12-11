@@ -58,6 +58,7 @@ import (
 	"github.com/matveynator/chicha-isotope-map/pkg/database/drivers"
 	"github.com/matveynator/chicha-isotope-map/pkg/desktop"
 	"github.com/matveynator/chicha-isotope-map/pkg/enrichment"
+	"github.com/matveynator/chicha-isotope-map/pkg/dem"
 	"github.com/matveynator/chicha-isotope-map/pkg/environment"
 	"github.com/matveynator/chicha-isotope-map/pkg/importhttp"
 	"github.com/matveynator/chicha-isotope-map/pkg/jsonarchive"
@@ -99,6 +100,7 @@ var osmVectorLightStyleURL = flag.String("osm-vector-light-style-url", "https://
 var osmVectorDarkStyleURL = flag.String("osm-vector-dark-style-url", "https://vector.openstreetmap.org/styles/shortbread/eclipse.json", "MapLibre style URL for the dark OpenStreetMap vector base layer; empty uses the raster fallback")
 var autoLocateDefault = flag.Bool("auto-locate-default", true, "Auto-center initial map view using browser or GeoIP fallbacks when no URL bounds are provided.")
 var environmentRecovery = flag.String("recover-metadata", "", "Recover original metadata using a track ID and file CSV manifest, then exit")
+var highResolution = flag.Bool("high-resolution", false, "Use the higher resolution 30 m terrain model instead of SRTM90")
 var environmentEnabled = flag.Bool("environment", true, "Enrich measurement history in the background")
 var environmentSnowRadius = flag.Float64("snow-radius-m", 35, "Maximum snow comparison distance (20–50 metres)")
 var environmentWeatherArchive = flag.String("environment-weather-url", environment.DefaultArchive, "Open-Meteo compatible weather archive")
@@ -9541,6 +9543,24 @@ func trackEnrichmentConfig(refresh <-chan enrichment.RefreshRequest, aircraft ch
 		Providers: environment.Providers{Archive: *environmentWeatherArchive, Forecast: *environmentWeatherForecast, Elevation: *environmentElevation, APIKey: os.Getenv("CHICHA_WEATHER_API_KEY"), Client: httpClient}}
 }
 
+func startLocalDEM(stop <-chan struct{}, config *enrichment.Config) (<-chan struct{}, <-chan struct{}) {
+	directory, err := dem.Directory(*desktopMode, *highResolution)
+	if err != nil {
+		log.Printf("DEM directory: %v", err)
+		// Keep elevation local even if the configured application directory is unavailable.
+		directory = filepath.Join("dem", "srtm90")
+		if *highResolution {
+			directory = filepath.Join("dem", "mapzen30")
+		}
+	}
+	log.Printf("DEM: %s", directory)
+	priority, complete, downloadDone := dem.StartDownloader(stop, directory, *highResolution, log.Printf)
+	requests, serviceDone := dem.Start(stop, directory, *highResolution, priority, complete)
+	config.DEM = requests
+	config.HighResolution = *highResolution
+	return serviceDone, downloadDone
+}
+
 func newSyncRunner(store *database.Database, refresh chan<- enrichment.RefreshRequest, safecastClient *safecastimport.Client, atomClient *atomfastimport.Client) tracksync.Runner {
 	return tracksync.Runner{DB: store, Refresh: refresh, Recover: func(stop <-chan struct{}, track string) error {
 		return syncUpstream(stop, store, track, safecastClient, atomClient)
@@ -9562,8 +9582,9 @@ func runStandaloneSync(stop <-chan struct{}, store *database.Database, mode stri
 	}
 	config := trackEnrichmentConfig(refresh, aircraft, weatherHTTP, geoid)
 	config.ExplicitOnly = true
+	demDone, downloadDone := startLocalDEM(workersStop, &config)
 	done := enrichment.Start(workersStop, store, config)
-	defer func() { close(workersStop); <-done; <-aircraftDone; <-archiveDone; <-weatherDone }()
+	defer func() { close(workersStop); <-done; <-aircraftDone; <-archiveDone; <-weatherDone; <-demDone; <-downloadDone }()
 	safecastClient := safecastimport.NewClient(safecastimport.Config{HTTPClient: archiveHTTP})
 	atomClient := atomfastimport.NewClient(atomfastimport.Config{HTTPClient: archiveHTTP})
 	runner := newSyncRunner(store, refresh, safecastClient, atomClient)
@@ -9571,6 +9592,7 @@ func runStandaloneSync(stop <-chan struct{}, store *database.Database, mode stri
 }
 
 func main() {
+	flag.BoolVar(highResolution, "hight-resolution", false, "Alias for --high-resolution")
 	flag.Var(&syncMode, "sync", "Recalculate altitude, weather and snow for all tracks; resume or use --sync=restart")
 	flag.Parse()
 	if syncMode != "" {
@@ -9939,6 +9961,7 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 	config := trackEnrichmentConfig(refresh, aircraft, weatherHTTP, geoid)
 	config.ExplicitOnly = !*environmentEnabled
 	config.Recover = func(track string) error { return recoverUpstream(db, track, safecastClient, atomFastClient) }
+	demDone, downloadDone := startLocalDEM(environmentStop, &config)
 	environmentDone := enrichment.Start(environmentStop, db, config)
 	var syncDone <-chan struct{}
 	if controlErr == nil {
@@ -9955,6 +9978,8 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 		<-aircraftDone
 		<-environmentDone
 		<-weatherDone
+		<-demDone
+		<-downloadDone
 	}()
 
 	http.Handle("/ws/environment", websocketEnvironmentHandler(db, geoid))
