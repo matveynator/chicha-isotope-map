@@ -354,3 +354,52 @@ func TestTerrainQueueLetsReadyTrackPassMissingTiles(t *testing.T) {
 		t.Fatalf("the missing tile lost its retry: %q, %d, %v", waitingTrack, after, err)
 	}
 }
+
+func TestTerrainCardReusesStoredHeightsOnRepeat(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "stored-heights.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	boundary := t.Context()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	const track = "repeat"
+	markers := []database.Marker{{TrackID: track, Date: 1704150000, Lat: 49.5, Lon: 14.5, Speed: 25, DoseRate: .12,
+		Original: &environment.Original{Format: "BNRDD", Datum: "MSL", Fix: "A", Altitude: environment.Number("500")}}}
+	if err := store.InsertMarkersBulk(boundary, nil, markers, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+		t.Fatal(err)
+	}
+	markers, err = store.EnvironmentMarkers(boundary, track, 0, 10)
+	if err != nil || len(markers) != 1 {
+		t.Fatalf("raw markers: %d, %v", len(markers), err)
+	}
+
+	stop := make(chan struct{})
+	requests := make(chan dem.Request, 1)
+	elevations := []dem.Elevation{{Metres: 385, Valid: true}}
+	go func() {
+		select {
+		case <-stop:
+		case request := <-requests:
+			request.Reply <- dem.Result{Elevations: elevations}
+		}
+	}()
+	cfg := Config{DEM: requests, DEMModel: dem.SRTM90}
+	if _, clearance, err := saveLocalTerrain(stop, store, cfg, markers); err != nil || clearance != 1 {
+		t.Fatalf("first terrain calculation: %d, %v", clearance, err)
+	}
+	close(stop)
+	if _, clearance, err := saveLocalTerrain(stop, store, cfg, markers); err != nil || clearance != 1 {
+		t.Fatalf("stored terrain was not reused: %d, %v", clearance, err)
+	}
+	if err := store.LoadMarkerCards(boundary, markers); err != nil {
+		t.Fatal(err)
+	}
+	altitude := markers[0].PopupAltitude
+	if altitude == nil || environment.Value(altitude.SeaLevel) != 500 || environment.Value(altitude.AboveGround) != 115 {
+		t.Fatalf("incorrect saved card: %+v", altitude)
+	}
+}

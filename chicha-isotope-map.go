@@ -7950,7 +7950,7 @@ type environmentMessage struct {
 	Error     string                      `json:"error,omitempty"`
 }
 
-func websocketEnvironmentHandler(store *database.Database, geoid func(environment.Location) *float64) http.Handler {
+func websocketEnvironmentHandler(store *database.Database) http.Handler {
 	return websocket.Server{
 		Handshake: func(config *websocket.Config, request *http.Request) error {
 			origin, err := websocket.Origin(config, request)
@@ -7967,7 +7967,7 @@ func websocketEnvironmentHandler(store *database.Database, geoid func(environmen
 			request := connection.Request()
 			query := request.URL.Query()
 			if query.Get("marker_altitude") == "1" {
-				markerAltitudeWebSocket(store, geoid, connection, query)
+				markerAltitudeWebSocket(store, connection, query)
 				return
 			}
 			if query.Has("speeds") {
@@ -8020,7 +8020,7 @@ func parseAltitudeMarker(query url.Values) (database.Marker, bool) {
 	return marker, marker.Speed >= 0 && (environment.Location{Lat: marker.Lat, Lon: marker.Lon}).Valid()
 }
 
-func markerAltitudeWebSocket(store *database.Database, geoid func(environment.Location) *float64, connection *websocket.Conn, query url.Values) {
+func markerAltitudeWebSocket(store *database.Database, connection *websocket.Conn, query url.Values) {
 	const lookupTimeout = 5 * time.Second
 	_ = connection.SetDeadline(time.Now().Add(lookupTimeout))
 	marker, valid := parseAltitudeMarker(query)
@@ -8041,22 +8041,15 @@ func markerAltitudeWebSocket(store *database.Database, geoid func(environment.Lo
 	defer cancel()
 	go cancelOnSessionClose(session, boundary.Done(), cancel)
 
-	details, err := store.MapMarkerEnvironment(boundary, marker)
-	select {
-	case <-session:
-		return
-	default:
-	}
-	if err != nil {
-		log.Printf("marker altitude lookup: %v", err)
-		_ = websocket.JSON.Send(connection, environmentMessage{Event: "error", Error: "marker altitude lookup failed"})
+	markers := []database.Marker{marker}
+	if err := store.LoadMarkerCards(boundary, markers); err != nil {
+		if boundary.Err() == nil {
+			log.Printf("marker altitude lookup: %v", err)
+			_ = websocket.JSON.Send(connection, environmentMessage{Event: "error", Error: "marker altitude lookup failed"})
+		}
 		return
 	}
-	var geoidHeight *float64
-	if geoid != nil && details.Original != nil && strings.EqualFold(strings.TrimSpace(details.Original.Datum), "WGS84") {
-		geoidHeight = geoid(environment.Location{Lat: marker.Lat, Lon: marker.Lon})
-	}
-	altitude := environment.AltitudeForMarker(details, geoidHeight)
+	altitude := environment.Value(markers[0].PopupAltitude)
 	statuses, err := store.TrackAircraftStatuses(boundary, []string{marker.TrackID})
 	if err != nil {
 		log.Printf("marker transport lookup: %v", err)
@@ -8102,8 +8095,8 @@ func streamFilteredMarkersWebSocket(store *database.Database, connection *websoc
 		markers, failures = store.StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 			boundary, zoom, minLat, minLon, maxLat, maxLon, dateFrom, dateTo, ranges, store.Driver, aircraft)
 	} else {
-		markers, failures = store.StreamMarkersByZoomBoundsSpeed(
-			boundary, zoom, minLat, minLon, maxLat, maxLon, ranges, store.Driver, aircraft)
+		markers, failures = store.StreamMarkerCards(
+			boundary, "", zoom, database.Bounds{MinLat: minLat, MinLon: minLon, MaxLat: maxLat, MaxLon: maxLon}, ranges, aircraft)
 		markers, summaries = summarizeMarkerStream(boundary, markers, parseMarkerStreamVisibleBounds(query))
 		markers = aggregateMarkers(boundary, markers, nil, zoom)
 	}
@@ -8656,19 +8649,12 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request) {
 		errCh   <-chan error
 	)
 	if !liveOnly {
+		streamZoom := mapStreamZoom
 		if trackID != "" {
-			if len(sr) > 0 {
-				baseSrc, errCh = db.StreamMarkersByTrackIDZoomBoundsSpeed(ctx, trackID, trackStreamZoom, minLat, minLon, maxLat, maxLon, sr, *dbType, aircraft)
-			} else {
-				baseSrc, errCh = db.StreamMarkersByTrackIDZoomAndBounds(ctx, trackID, trackStreamZoom, minLat, minLon, maxLat, maxLon, *dbType)
-			}
-		} else {
-			if len(sr) > 0 {
-				baseSrc, errCh = db.StreamMarkersByZoomBoundsSpeed(ctx, mapStreamZoom, minLat, minLon, maxLat, maxLon, sr, *dbType, aircraft)
-			} else {
-				baseSrc, errCh = db.StreamMarkersByZoomAndBounds(ctx, mapStreamZoom, minLat, minLon, maxLat, maxLon, *dbType)
-			}
+			streamZoom = trackStreamZoom
 		}
+		baseSrc, errCh = db.StreamMarkerCards(ctx, trackID, streamZoom,
+			database.Bounds{MinLat: minLat, MinLon: minLon, MaxLat: maxLat, MaxLon: maxLon}, sr, aircraft)
 	}
 
 	var realtime <-chan []database.Marker
@@ -10041,7 +10027,7 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 		<-downloadDone
 	}()
 
-	http.Handle("/ws/environment", websocketEnvironmentHandler(db, geoid))
+	http.Handle("/ws/environment", websocketEnvironmentHandler(db))
 	http.HandleFunc("/get_markers", getMarkersHandler)
 	http.HandleFunc("/stream_playback", streamPlaybackHandler)
 	http.HandleFunc("/stream_markers", streamMarkersHandler)

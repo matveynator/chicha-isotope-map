@@ -1982,7 +1982,7 @@ body, html {
 
         .track-marker-primary {
           white-space: nowrap;
-          font-size: 13px;
+          font-size: 15px;
           font-weight: 400;
           line-height: 1.04;
           letter-spacing: 0;
@@ -1992,13 +1992,14 @@ body, html {
         .track-marker-secondary {
           margin-top: 0;
           white-space: nowrap;
-          font-size: 10px;
+          font-size: 12px;
           font-weight: 400;
           line-height: 1.04;
           color: var(--track-marker-text);
         }
 
         .track-marker-dose-number {
+          font-size: 1.15em;
           font-weight: 700;
         }
 
@@ -2017,7 +2018,7 @@ body, html {
           color: var(--track-marker-muted);
         }
 
-        .track-marker-status {
+        .track-marker-bubble .track-marker-status {
           display: inline-flex;
           align-items: center;
           align-self: flex-start;
@@ -2028,7 +2029,7 @@ body, html {
           border-radius: 999px;
           background: color-mix(in srgb, var(--marker-level-color) 13%, transparent);
           color: var(--marker-level-color);
-          font-size: 7px;
+          font-size: 9px;
           font-weight: 700;
           line-height: 1;
           text-decoration: none;
@@ -2099,12 +2100,12 @@ body, html {
           object-fit: contain;
         }
 
-        .track-marker-symbols {
+        .track-marker-track-row {
           display: flex;
-          flex-direction: column;
           align-items: center;
-          gap: 5px;
+          justify-content: space-between;
           min-width: 0;
+          gap: 5px;
         }
 
         .track-marker-transport-icon {
@@ -2186,12 +2187,6 @@ body, html {
           text-align: end;
         }
 
-        .track-marker-altitude-status {
-          grid-column: 1 / -1;
-          color: var(--track-marker-muted);
-          font-size: 10px;
-        }
-
         .track-marker-track-pill {
           display: inline-flex;
           align-items: center;
@@ -2259,11 +2254,11 @@ body, html {
           }
 
           .track-marker-primary {
-            font-size: 11px;
+            font-size: 13px;
           }
 
           .track-marker-secondary {
-            font-size: 9px;
+            font-size: 11px;
           }
 
           .track-marker-symbol {
@@ -10615,7 +10610,7 @@ function renderDetectorName(detectorName, trackID, clickable) {
     return rows.length ? `<dl class="track-marker-altitude">${rows.join('')}</dl>` : '';
   }
 
-  function buildTrackMarkerBubble(marker, fixed, altitude, altitudeUnavailable) {
+  function buildTrackMarkerBubble(marker, fixed, altitude) {
     const speedText = (typeof marker.speed === 'number' && isFinite(marker.speed))
       ? `${(marker.speed * 3.6).toFixed(1)} km/h`
       : '—';
@@ -10623,7 +10618,7 @@ function renderDetectorName(detectorName, trackID, clickable) {
     const doseColor = getGradientColor(doseRate);
     const statusLabel = translate(doseCategory(doseRate));
     const trackID = marker.trackID ? String(marker.trackID) : '';
-    const markerTrackType = altitude?.trackType || marker.trackType ||
+    const markerTrackType = marker.trackType ||
       (marker.speed >= 70 ? 'plane' : marker.speed >= 7 ? 'car' : 'ped');
     const trackTypeIcon = {ped: 'pedestrian', car: 'car', plane: 'airplane'}[markerTrackType];
     const trackTypeLabel = translate('speed_filter_button_' + markerTrackType + '_title');
@@ -10635,9 +10630,6 @@ function renderDetectorName(detectorName, trackID, clickable) {
     const groundMetres = altitude?.aboveGround;
     const showGroundAltitude = Number.isFinite(groundMetres) && (groundMetres > 10 || groundMetres <= -0.5);
     const altitudeBlock = buildTrackMarkerAltitude(altitude, showGroundAltitude ? groundMetres : undefined);
-    const altitudeStatus = altitudeUnavailable
-      ? `<div class="track-marker-altitude-status" role="status">${escapeHtml(translate('marker_altitude_unavailable'))}</div>`
-      : '';
     const detectorName = markerDetectorName(marker) || marker.tube || '';
     const detectorLabel = renderDetectorName(detectorName, trackID, fixed);
     const detectorBlock = detectorLabel
@@ -10671,10 +10663,7 @@ function renderDetectorName(detectorName, trackID, clickable) {
           <div class="track-marker-limit">${annualExposureLimitLabel()}</div>
           <a href="#" class="track-marker-status risk-link">${escapeHtml(statusLabel)}</a>
         </div>
-        <div class="track-marker-symbols">
-          <div class="track-marker-symbol" aria-hidden="true">${buildRadiationSymbolSvg()}</div>
-          ${trackTypeBlock}
-        </div>
+        <div class="track-marker-symbol" aria-hidden="true">${buildRadiationSymbolSvg()}</div>
         <div class="track-marker-footer">
           ${detectorBlock}
           <div class="track-marker-meta">
@@ -10685,134 +10674,32 @@ function renderDetectorName(detectorName, trackID, clickable) {
             </div>
             ${altitudeBlock}
           </div>
-          ${altitudeStatus}
-          <span class="track-marker-row-icon" aria-hidden="true">${buildTrackBubbleIcon('link')}</span>
-          <div class="track-marker-row-text">${trackIDBlock}</div>
           ${qualitativeBlock}
+          <span class="track-marker-row-icon" aria-hidden="true">${buildTrackBubbleIcon('link')}</span>
+          <div class="track-marker-track-row">${trackIDBlock}${trackTypeBlock}</div>
         </div>
       </div>`;
   }
 
-  function buildMarkerContent(marker, fixed, altitude, altitudeUnavailable) {
+  function buildMarkerContent(marker, fixed, altitude) {
     if (marker.speed < 0) {
       return buildLiveMarkerPopup(marker);
     }
-    return buildTrackMarkerBubble(marker, fixed, altitude, altitudeUnavailable);
+    return buildTrackMarkerBubble(marker, fixed, altitude);
   }
 
 // Popup uses fixed marker content, so track IDs become links only after click.
-function getPopupContent(marker, altitude, altitudeUnavailable) {
-  return buildMarkerContent(marker, true, altitude, altitudeUnavailable);
+function getPopupContent(marker) {
+  return buildMarkerContent(marker, true, marker.popupAltitude);
 }
 
-// Tooltip uses preview content; it never exposes fixed-popup actions.
 function getTooltipContent(marker) {
   return buildMarkerContent(marker, false, marker.popupAltitude);
 }
 
 function bindTrackMarkerPopup(layer, marker) {
   layer.sourceMarker = marker;
-  layer.bindPopup(() => getPopupContent(marker, marker.popupAltitude), { className: 'track-marker-popup' });
-  layer.on('popupopen tooltipopen', scheduleTrackMarkerAltitude);
-  layer.on('popupclose tooltipclose', closeTrackMarkerAltitude);
-}
-
-function closeTrackMarkerAltitude(event) {
-  const layer = event.target;
-  // Leaflet emits the close event before clearing the closing overlay.
-  const otherCardOpen = event.type === 'popupclose' ? layer.isTooltipOpen() : layer.isPopupOpen();
-  if (otherCardOpen) return;
-  clearTimeout(layer.markerAltitudeTimer);
-  layer.markerAltitudeTimer = null;
-  const socket = layer.markerAltitudeSocket;
-  if (socket) {
-    layer.markerAltitudeSocket = null;
-    socket.close();
-  }
-}
-
-function markerTerrainMayChange(markerAltitude) {
-  return Number.isFinite(markerAltitude?.seaLevel) && (markerAltitude.aboveGround == null ||
-    (markerAltitude.aboveGround > 10 && markerAltitude.trackType !== 'plane'));
-}
-
-function scheduleTrackMarkerAltitude(event) {
-  const layer = event.target;
-  const marker = layer.sourceMarker;
-  if (event.type === 'popupopen') {
-    layer.markerAltitudeRefreshUntil = Date.now() + 120000;
-  }
-  clearTimeout(layer.markerAltitudeTimer);
-  layer.markerAltitudeTimer = null;
-  if (!marker.trackID || layer.markerAltitudeSocket) return;
-  const cacheAge = Date.now() - (marker.popupAltitudeReadAt || 0);
-  const retryDelay = markerTerrainMayChange(marker.popupAltitude) ? 10000 : 60000;
-  if (cacheAge < retryDelay) {
-    if (layer.isPopupOpen() && markerTerrainMayChange(marker.popupAltitude)) {
-      layer.markerAltitudeTimer = setTimeout(() => readTrackMarkerAltitude(layer), retryDelay - cacheAge);
-    }
-    return;
-  }
-  // A brief hover delay avoids making database reads while crossing a cluster.
-  layer.markerAltitudeTimer = setTimeout(() => readTrackMarkerAltitude(layer), event.type === 'tooltipopen' ? 200 : 0);
-}
-
-function readTrackMarkerAltitude(layer) {
-  layer.markerAltitudeTimer = null;
-  if ((!layer.isPopupOpen() && !layer.isTooltipOpen()) || layer.markerAltitudeSocket) return;
-  const marker = layer.sourceMarker;
-  const endpoint = new URL('/ws/environment', window.location.href);
-  endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';
-  endpoint.search = new URLSearchParams({
-    marker_altitude: '1',
-    trackID: marker.trackID,
-    date: marker.date,
-    lat: marker.lat,
-    lon: marker.lon,
-    doseRate: marker.doseRate,
-    countRate: marker.countRate,
-    speed: marker.speed
-  });
-  if (marker.zoom === 0 && Number.isSafeInteger(marker.id) && marker.id > 0) {
-    endpoint.searchParams.set('rawID', marker.id);
-  }
-  const socket = new WebSocket(endpoint);
-  layer.markerAltitudeSocket = socket;
-
-  function finish(altitude, failure) {
-    if (layer.markerAltitudeSocket !== socket) return;
-    layer.markerAltitudeSocket = null;
-    socket.close();
-    if (altitude) {
-      marker.popupAltitude = altitude;
-      marker.popupAltitudeReadAt = Date.now();
-    }
-    if (failure) console.warn('Marker altitude lookup:', failure);
-    if (layer.isTooltipOpen()) {
-      layer.getTooltip().setContent(() => buildMarkerContent(marker, false, marker.popupAltitude, Boolean(failure)));
-    }
-    if (layer.isPopupOpen()) {
-      layer.getPopup().setContent(() => getPopupContent(marker, marker.popupAltitude, Boolean(failure)));
-      if (markerTerrainMayChange(altitude) && Date.now() < layer.markerAltitudeRefreshUntil) {
-        layer.markerAltitudeTimer = setTimeout(() => readTrackMarkerAltitude(layer), 10000);
-      }
-    }
-  }
-
-  socket.addEventListener('message', function(message) {
-    try {
-      const reply = JSON.parse(message.data);
-      if (reply.event === 'altitude' && reply.altitude) {
-        finish({...reply.altitude, trackType: reply.trackType});
-      } else {
-        finish(null, reply.error || 'Invalid altitude reply');
-      }
-    } catch (error) {
-      finish(null, error);
-    }
-  });
-  socket.addEventListener('error', () => finish(null, 'WebSocket error'));
-  socket.addEventListener('close', () => finish(null, 'Connection closed before the altitude reply'));
+  layer.bindPopup(() => getPopupContent(marker), { className: 'track-marker-popup' });
 }
 
 
@@ -11191,7 +11078,7 @@ function startMarkerLayerStream(layerName, params, viewKey, handlers) {
     return;
   }
   const enableMarkerStreamCache = !window.desktopWebViewMode;
-  const streamKey = `v5:${layerName}:${params.toString()}`;
+  const streamKey = `v6:${layerName}:${params.toString()}`;
   const streamQuery = parseMarkerStreamQueryParams(params, layerName);
   if (!state.pendingStreams) {
     state.streamFailed = false;

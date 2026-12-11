@@ -281,6 +281,9 @@ func refreshObservations(stop <-chan struct{}, db *database.Database, cfg Config
 	if err := saveDetails(db, markers, details); err != nil {
 		return err
 	}
+	if err := saveMarkerWeatherCards(db, markers, details); err != nil {
+		return err
+	}
 	flight := make([]database.EnvironmentRecord, 0, len(markers))
 	for index, marker := range markers {
 		select {
@@ -307,6 +310,22 @@ func refreshObservations(stop <-chan struct{}, db *database.Database, cfg Config
 		return err
 	}
 	return errors.Join(weatherErr, terrainErr)
+}
+
+func saveMarkerWeatherCards(db *database.Database, markers []database.Marker, details []environment.Details) error {
+	cards := make([]database.EnvironmentRecord, 0, len(markers))
+	for index, marker := range markers {
+		if marker.RealtimeSource {
+			continue
+		}
+		weather := environment.Value(details[index].Environment).Weather
+		popup := environment.MarkerAltitude{AirTemperature: weather.AirTemperature, SnowDepthMM: weather.SnowDepth}
+		if popup.AirTemperature == nil {
+			popup.DeviceTemperature = environment.Value(details[index].Original).Temperature
+		}
+		cards = append(cards, database.EnvironmentRecord{Key: database.MarkerCardKey(marker), Payload: popup})
+	}
+	return db.SaveEnvironmentRecords(context.Background(), database.MarkerCardWeatherKind, cards)
 }
 
 func readCursor(db *database.Database) cursor {

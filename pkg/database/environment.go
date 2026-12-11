@@ -165,7 +165,7 @@ func (db *Database) SaveEnvironmentRecords(ctx context.Context, kind string, rec
 	})
 }
 
-const environmentMarkerColumns = "id,date,lat,lon,speed,trackID,COALESCE(device_name,''),COALESCE(detector,''),COALESCE(transport,''),altitude,temperature,humidity,COALESCE(original_metadata,'')"
+const environmentMarkerColumns = "id,date,lat,lon,speed,trackID,doseRate,countRate,COALESCE(device_name,''),COALESCE(detector,''),COALESCE(transport,''),altitude,temperature,humidity,COALESCE(original_metadata,'')"
 
 func (db *Database) EnvironmentMarkers(ctx context.Context, track string, afterID int64, limit int) ([]Marker, error) {
 	next := newPlaceholderGenerator(db.Driver)
@@ -217,7 +217,7 @@ func (db *Database) queryEnvironmentMarkers(ctx context.Context, lane WorkloadKi
 			var marker Marker
 			var altitude, temperature, humidity sql.NullFloat64
 			var raw string
-			if err := rows.Scan(&marker.ID, &marker.Date, &marker.Lat, &marker.Lon, &marker.Speed, &marker.TrackID, &marker.DeviceName, &marker.Detector, &marker.Transport, &altitude, &temperature, &humidity, &raw); err != nil {
+			if err := rows.Scan(&marker.ID, &marker.Date, &marker.Lat, &marker.Lon, &marker.Speed, &marker.TrackID, &marker.DoseRate, &marker.CountRate, &marker.DeviceName, &marker.Detector, &marker.Transport, &altitude, &temperature, &humidity, &raw); err != nil {
 				return err
 			}
 			marker.Altitude, marker.AltitudeValid = altitude.Float64, altitude.Valid
