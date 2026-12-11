@@ -8054,28 +8054,13 @@ func markerAltitudeWebSocket(store *database.Database, geoid func(environment.Lo
 		geoidHeight = geoid(environment.Location{Lat: marker.Lat, Lon: marker.Lon})
 	}
 	altitude := environment.AltitudeForMarker(details, geoidHeight)
-	trackType := "ped"
-	if marker.Speed >= 70 {
-		trackType = "plane"
-	} else if marker.Speed >= 7 {
-		trackType = "car"
+	statuses, err := store.TrackAircraftStatuses(boundary, []string{marker.TrackID})
+	if err != nil {
+		log.Printf("marker transport lookup: %v", err)
+		_ = websocket.JSON.Send(connection, environmentMessage{Event: "error", Error: "marker transport lookup failed"})
+		return
 	}
-	for _, kind := range []string{"plane-agl", "plane-confirmed"} {
-		records, err := store.EnvironmentRecords(boundary, kind, []string{marker.TrackID}, database.WorkloadWebRead)
-		if err != nil {
-			log.Printf("marker transport lookup: %v", err)
-			_ = websocket.JSON.Send(connection, environmentMessage{Event: "error", Error: "marker transport lookup failed"})
-			return
-		}
-		switch string(records[marker.TrackID]) {
-		case "true":
-			trackType = "plane"
-		case "false":
-			if kind == "plane-agl" && trackType == "plane" {
-				trackType = "car"
-			}
-		}
-	}
+	trackType := statuses[marker.TrackID].Transport(marker.Speed)
 	_ = websocket.JSON.Send(connection, environmentMessage{Event: "altitude", Altitude: &altitude, TrackType: trackType})
 }
 
@@ -8649,6 +8634,18 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	flusher.Flush()
 
+	// Resolve one track's transport before opening its marker cursor.
+	// Ordinary map streams already identify their transport through the layer.
+	var trackStatus database.AircraftStatus
+	if trackID != "" && !liveOnly {
+		statuses, err := db.TrackAircraftStatuses(ctx, []string{trackID})
+		if err != nil {
+			log.Printf("stream track transport: %v", err)
+		} else {
+			trackStatus = statuses[trackID]
+		}
+	}
+
 	// Resolve the bounds before opening a cursor that waits for this handler to consume it.
 	var (
 		baseSrc <-chan database.Marker
@@ -8710,6 +8707,9 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 	}
 	sendMarker := func(marker database.Marker) error {
+		if trackID != "" && marker.TrackID == trackID && marker.Speed >= 0 {
+			marker.TrackType = trackStatus.Transport(marker.Speed)
+		}
 		encoded, err := json.Marshal(marker)
 		if err != nil {
 			return err
