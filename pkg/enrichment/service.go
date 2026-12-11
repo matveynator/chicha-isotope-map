@@ -338,7 +338,7 @@ func processPage(stop <-chan struct{}, db *database.Database, cfg Config, weathe
 	if cfg.Recover != nil {
 		recoverPage(db, cfg, markers, now)
 	}
-	if err := refreshObservations(stop, db, cfg, weatherJobs, terrainJobs, markers, now, false, false); err != nil {
+	if err := refreshObservations(stop, db, cfg, weatherJobs, terrainJobs, markers, now, false, cfg.DEM != nil); err != nil {
 		return deferProviderRetry(db, state, now, err)
 	}
 	next := *state
