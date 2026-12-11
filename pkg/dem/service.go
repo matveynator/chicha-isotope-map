@@ -153,7 +153,7 @@ func tilePosition(point Point, model Model) (string, float64, float64, bool) {
 		lonPrefix, lonDegrees = 'W', -west
 	}
 	name := fmt.Sprintf("%c%02d%c%03d", latPrefix, latDegrees, lonPrefix, lonDegrees)
-	steps := float64(gridSide(high)-1)
+	steps := float64(model.side()-1)
 	return name, (float64(south+1)-point.Lat)*steps, (point.Lon-float64(west))*steps, true
 }
 
