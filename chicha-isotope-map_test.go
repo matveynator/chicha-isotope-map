@@ -1326,6 +1326,24 @@ func TestRepeatedRawUploadRepairsExistingTrack(t *testing.T) {
 	}
 }
 
+func TestSafecastHelicopterExamplePreservesGPSAltitude(t *testing.T) {
+	example, err := os.Open("rawdata/safecast/24080827_upload_heli_100m.LOG")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer example.Close()
+	markers, err := parseBGeigieLog(example)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(markers) != 1954 {
+		t.Fatalf("helicopter log contains %d parsed measurements, want 1954", len(markers))
+	}
+	first := markers[0].Original
+	if first == nil || first.Datum != "MSL" || first.Altitude == nil || *first.Altitude != 497.1 {
+		t.Fatalf("missing original helicopter GPS altitude: %+v", first)
+	}
+}
 
 func TestSyncRecalculatesLocalDEMAfterSourceRecovery(t *testing.T) {
 	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "local-dem-sync.db")}
@@ -1376,7 +1394,19 @@ func TestSyncRecalculatesLocalDEMAfterSourceRecovery(t *testing.T) {
 	refresh := make(chan enrichment.RefreshRequest)
 	aircraft := make(chan enrichment.AircraftRequest)
 	aircraftDone := enrichment.StartAircraft(stop, store, aircraft, false, t.Logf)
-	worker := enrichment.Start(stop, store, enrichment.Config{ExplicitOnly: true, Refresh: refresh, Aircraft: aircraft, DEM: requests})
+	weatherServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		hour := environment.Hour(point.Date)
+		_, err := fmt.Fprintf(writer, `{"hourly":{"time":[%d],"temperature_2m":[-2.5],"snow_depth":[0.04]}}`, hour)
+		if err != nil {
+			t.Error(err)
+		}
+	}))
+	defer weatherServer.Close()
+	worker := enrichment.Start(stop, store, enrichment.Config{
+		ExplicitOnly: true, Refresh: refresh, Aircraft: aircraft, DEM: requests,
+		Providers: environment.Providers{Archive: weatherServer.URL, Client: weatherServer.Client()},
+	})
 	defer func() { close(stop); <-worker; <-aircraftDone; <-demDone }()
 	runner := tracksync.Runner{DB: store, Refresh: refresh, Recover: func(session <-chan struct{}, track string) error {
 		original := point
@@ -1398,6 +1428,11 @@ func TestSyncRecalculatesLocalDEMAfterSourceRecovery(t *testing.T) {
 	if environment.Value(altitude.SeaLevel) != 500 || environment.Value(altitude.AboveGround) != 115 {
 		t.Fatalf("recovered GPS and local terrain not combined: %+v", altitude)
 	}
+	if altitude.AirTemperature == nil || *altitude.AirTemperature != -2.5 ||
+		altitude.SnowDepthMM == nil || *altitude.SnowDepthMM != 40 {
+		t.Fatalf("weather did not reach the marker popup: %+v", altitude)
+	}
+
 	plane, err := store.EnvironmentRecords(t.Context(), "plane-agl", []string{point.TrackID}, database.WorkloadEnvironment)
 	if err != nil || string(plane[point.TrackID]) != "true" {
 		t.Fatalf("classification: %v %v", plane, err)

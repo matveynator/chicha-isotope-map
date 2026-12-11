@@ -10665,8 +10665,7 @@ function renderDetectorName(detectorName, trackID, clickable) {
       : '';
     const fixedClass = fixed ? ' is-fixed' : '';
     const groundMetres = altitude?.aboveGround;
-    // Zero and low heights are real measurements, not missing values.
-    const showGroundAltitude = fixed && Number.isFinite(groundMetres);
+    const showGroundAltitude = fixed && Number.isFinite(groundMetres) && (groundMetres > 10 || groundMetres <= -0.5);
     const altitudeBlock = fixed ? buildTrackMarkerAltitude(altitude, showGroundAltitude ? groundMetres : undefined) : '';
     const altitudeClass = altitudeBlock ? ' has-altitude' : '';
     const terrainClass = showGroundAltitude ? ' has-terrain-altitude' : '';

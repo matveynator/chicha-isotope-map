@@ -37,7 +37,7 @@ type Config struct {
 	Recover      func(string) error
 	Providers    environment.Providers
 	DEM          chan<- dem.Request
-	DEMModel dem.Model
+	DEMModel     dem.Model
 	Radius       float64
 	Geoid        func(environment.Location) *float64
 	Log          func(string, ...any)
@@ -158,7 +158,7 @@ func Start(stop <-chan struct{}, db *database.Database, cfg Config) <-chan struc
 					continue
 				default:
 				}
-				result := refreshTrackPage(request.Stop, db, cfg, weatherJobs, terrainJobs, request.Track, request.After, cfg.DEM != nil)
+				result := refreshTrackPage(request.Stop, db, cfg, weatherJobs, terrainJobs, request.Track, request.After)
 				select {
 				case <-stop:
 					return
@@ -170,7 +170,7 @@ func Start(stop <-chan struct{}, db *database.Database, cfg Config) <-chan struc
 				if !time.Now().Before(pendingRetry) && tick%2 == 1 {
 					key, track, after, err := db.NextTrackRefresh(context.Background())
 					if err == nil && key != "" {
-						result := refreshTrackPage(stop, db, cfg, weatherJobs, terrainJobs, track, after, cfg.DEM != nil)
+						result := refreshTrackPage(stop, db, cfg, weatherJobs, terrainJobs, track, after)
 						err = result.Err
 						if err == nil {
 							if result.Complete {
@@ -200,12 +200,8 @@ func Start(stop <-chan struct{}, db *database.Database, cfg Config) <-chan struc
 	return done
 }
 
-func refreshTrackPage(stop <-chan struct{}, db *database.Database, cfg Config, weatherJobs chan<- weatherJob, terrainJobs chan<- terrainJob, track string, after int64, terrainOnly bool) RefreshResult {
-	limit := 24
-	if terrainOnly {
-		limit = 100
-	}
-	markers, err := db.EnvironmentMarkers(context.Background(), track, after, limit)
+func refreshTrackPage(stop <-chan struct{}, db *database.Database, cfg Config, weatherJobs chan<- weatherJob, terrainJobs chan<- terrainJob, track string, after int64) RefreshResult {
+	markers, err := db.EnvironmentMarkers(context.Background(), track, after, 24)
 	if err != nil {
 		return RefreshResult{After: after, Err: err}
 	}
@@ -227,15 +223,16 @@ func refreshTrackPage(stop <-chan struct{}, db *database.Database, cfg Config, w
 		}
 		return RefreshResult{After: after, Complete: err == nil, Err: err}
 	}
-	if err := refreshObservations(stop, db, cfg, weatherJobs, terrainJobs, markers, time.Now().UTC(), true, terrainOnly); err != nil {
+	if err := refreshObservations(stop, db, cfg, weatherJobs, terrainJobs, markers, time.Now().UTC(), true); err != nil {
 		return RefreshResult{After: after, Err: err}
 	}
 	return RefreshResult{After: markers[len(markers)-1].ID}
 }
 
-func refreshObservations(stop <-chan struct{}, db *database.Database, cfg Config, weatherJobs chan<- weatherJob, terrainJobs chan<- terrainJob, markers []database.Marker, now time.Time, recheckWeather, terrainOnly bool) error {
+func refreshObservations(stop <-chan struct{}, db *database.Database, cfg Config, weatherJobs chan<- weatherJob, terrainJobs chan<- terrainJob, markers []database.Marker, now time.Time, recheckWeather bool) error {
 	boundary := context.Background()
 	terrain, terrainErr := pageTerrain(stop, db, cfg, terrainJobs, markers, now)
+	weather, weatherErr := pageWeather(stop, db, cfg, weatherJobs, markers, now, recheckWeather)
 	details, err := getDetails(db, markers)
 	if err != nil {
 		return err
@@ -253,6 +250,9 @@ func refreshObservations(stop <-chan struct{}, db *database.Database, cfg Config
 			geoid = cfg.Geoid(location(marker))
 		}
 		result := environment.Value(detail.Environment)
+		if weatherErr == nil {
+			result.Weather = environment.PreferWeather(weather[index], result.Weather)
+		}
 		if index < len(terrain) && (terrainErr == nil || terrain[index].Ground != nil) {
 			if cfg.DEM != nil || terrain[index].Ground != nil || result.Ground == nil {
 				result.Terrain = environment.CalculateTerrain(environment.Value(detail.Original), terrain[index], geoid)
@@ -264,16 +264,6 @@ func refreshObservations(stop <-chan struct{}, db *database.Database, cfg Config
 	}
 	if err := saveDetails(db, markers, details); err != nil {
 		return err
-	}
-	if terrainOnly {
-		return terrainErr
-	}
-	// Publish elevation before contacting the optional weather provider.
-	weather, weatherErr := pageWeather(stop, db, cfg, weatherJobs, markers, now, recheckWeather)
-	if weatherErr == nil {
-		for index := range details {
-			details[index].Environment.Weather = environment.PreferWeather(weather[index], details[index].Environment.Weather)
-		}
 	}
 	flight := make([]database.EnvironmentRecord, 0, len(markers))
 	for index, marker := range markers {
@@ -338,7 +328,7 @@ func processPage(stop <-chan struct{}, db *database.Database, cfg Config, weathe
 	if cfg.Recover != nil {
 		recoverPage(db, cfg, markers, now)
 	}
-	if err := refreshObservations(stop, db, cfg, weatherJobs, terrainJobs, markers, now, false, cfg.DEM != nil); err != nil {
+	if err := refreshObservations(stop, db, cfg, weatherJobs, terrainJobs, markers, now, false); err != nil {
 		return deferProviderRetry(db, state, now, err)
 	}
 	next := *state
@@ -470,7 +460,7 @@ func analyzeMarker(db *database.Database, cfg Config, marker database.Marker, de
 			}
 		}
 	}
-	if target.Flight.Status != "ground" || target.Model == "" || environment.CPS(target.Original) == nil || (target.Result.AirTemperature == nil || *target.Result.AirTemperature > 5) && target.Result.SnowDepth == nil {
+	if target.Flight.Status != "ground" || target.Model == "" || environment.CPS(target.Original) == nil || (target.Result.AirTemperature == nil || *target.Result.AirTemperature > 5) && target.Result.SnowDepth == nil && target.Result.SnowCover == nil && target.Result.SnowWaterEquivalent == nil {
 		return nil
 	}
 	neighbors, err := db.EnvironmentNeighbors(context.Background(), marker, cfg.Radius, 600)
@@ -683,9 +673,6 @@ func reserveQuota(db *database.Database, kind string, now time.Time, units, limi
 }
 
 func RetryDelay(err error) time.Duration {
-	if errors.Is(err, dem.ErrDownloading) {
-		return 10 * time.Second
-	}
 	var quota quotaError
 	if errors.As(err, &quota) {
 		return quota.wait
@@ -693,6 +680,9 @@ func RetryDelay(err error) time.Duration {
 	var provider *environment.ProviderError
 	if errors.As(err, &provider) {
 		return max(time.Minute, provider.Delay(time.Now()))
+	}
+	if errors.Is(err, dem.ErrDownloading) {
+		return 10 * time.Second
 	}
 	return time.Minute
 }

@@ -56,9 +56,9 @@ import (
 	"github.com/matveynator/chicha-isotope-map/pkg/cimimport"
 	"github.com/matveynator/chicha-isotope-map/pkg/database"
 	"github.com/matveynator/chicha-isotope-map/pkg/database/drivers"
+	"github.com/matveynator/chicha-isotope-map/pkg/dem"
 	"github.com/matveynator/chicha-isotope-map/pkg/desktop"
 	"github.com/matveynator/chicha-isotope-map/pkg/enrichment"
-	"github.com/matveynator/chicha-isotope-map/pkg/dem"
 	"github.com/matveynator/chicha-isotope-map/pkg/environment"
 	"github.com/matveynator/chicha-isotope-map/pkg/importhttp"
 	"github.com/matveynator/chicha-isotope-map/pkg/jsonarchive"
@@ -7942,12 +7942,12 @@ func airborneMarkers(store *database.Database, request *http.Request, zoom int, 
 }
 
 type environmentMessage struct {
-	Event    string                      `json:"event"`
-	Marker   *database.Marker            `json:"marker,omitempty"`
-	Summary  *markerStreamSummary        `json:"summary,omitempty"`
-	Altitude *environment.MarkerAltitude `json:"altitude,omitempty"`
-	TrackType string                     `json:"trackType,omitempty"`
-	Error    string                      `json:"error,omitempty"`
+	Event     string                      `json:"event"`
+	Marker    *database.Marker            `json:"marker,omitempty"`
+	Summary   *markerStreamSummary        `json:"summary,omitempty"`
+	Altitude  *environment.MarkerAltitude `json:"altitude,omitempty"`
+	TrackType string                      `json:"trackType,omitempty"`
+	Error     string                      `json:"error,omitempty"`
 }
 
 func websocketEnvironmentHandler(store *database.Database, geoid func(environment.Location) *float64) http.Handler {
@@ -8060,10 +8060,11 @@ func markerAltitudeWebSocket(store *database.Database, geoid func(environment.Lo
 	statuses, err := store.TrackAircraftStatuses(boundary, []string{marker.TrackID})
 	if err != nil {
 		log.Printf("marker transport lookup: %v", err)
-		_ = websocket.JSON.Send(connection, environmentMessage{Event: "error", Error: "marker transport lookup failed"})
-		return
 	}
-	trackType := statuses[marker.TrackID].Transport(marker.Speed)
+	var trackType string
+	if err == nil {
+		trackType = statuses[marker.TrackID].Transport(marker.Speed)
+	}
 	_ = websocket.JSON.Send(connection, environmentMessage{Event: "altitude", Altitude: &altitude, TrackType: trackType})
 }
 
@@ -9583,8 +9584,8 @@ func startLocalDEM(stop <-chan struct{}, config *enrichment.Config) (<-chan stru
 		log.Fatalf("DEM directory: %v", err)
 	}
 	log.Printf("DEM %s: %s", model, directory)
-	priority, complete, downloadDone := dem.StartDownloader(stop, directory, model, log.Printf)
-	requests, serviceDone := dem.Start(stop, directory, model, priority, complete)
+	priority, coverage, complete, downloadDone := dem.StartDownloader(stop, directory, model, log.Printf)
+	requests, serviceDone := dem.Start(stop, directory, model, priority, coverage, complete)
 	config.DEM = requests
 	config.DEMModel = model
 	return serviceDone, downloadDone
@@ -9613,7 +9614,15 @@ func runStandaloneSync(stop <-chan struct{}, store *database.Database, mode stri
 	config.ExplicitOnly = true
 	demDone, downloadDone := startLocalDEM(workersStop, &config)
 	done := enrichment.Start(workersStop, store, config)
-	defer func() { close(workersStop); <-done; <-aircraftDone; <-archiveDone; <-weatherDone; <-demDone; <-downloadDone }()
+	defer func() {
+		close(workersStop)
+		<-done
+		<-aircraftDone
+		<-archiveDone
+		<-weatherDone
+		<-demDone
+		<-downloadDone
+	}()
 	safecastClient := safecastimport.NewClient(safecastimport.Config{HTTPClient: archiveHTTP})
 	atomClient := atomfastimport.NewClient(atomfastimport.Config{HTTPClient: archiveHTTP})
 	runner := newSyncRunner(store, refresh, safecastClient, atomClient)
@@ -9621,7 +9630,7 @@ func runStandaloneSync(stop <-chan struct{}, store *database.Database, mode stri
 }
 
 func main() {
-	flag.Var(&syncMode, "sync", "Refresh original track data and recalculate local terrain and altitude for all tracks; resume or use --sync=restart")
+	flag.Var(&syncMode, "sync", "Refresh original track data, local terrain, altitude and weather for all tracks; resume or use --sync=restart")
 	flag.Parse()
 	if _, err := dem.ParseModel(*demModel); err != nil {
 		log.Fatal(err)

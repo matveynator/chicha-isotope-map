@@ -18,8 +18,8 @@ import (
 
 const progressKind = "track-sync"
 
-// A new checkpoint version forces a full pass over tracks processed by the old terrain provider.
-const progressVersion = "v2"
+// Restart older checkpoints because they may have skipped weather enrichment.
+const progressVersion = "v3"
 
 // Progress identifies the completed prefix and the last durable marker page.
 type Progress struct {
