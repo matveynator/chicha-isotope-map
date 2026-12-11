@@ -278,3 +278,79 @@ func TestQueuedTerrainCompletesWhenWeatherBudgetIsExhausted(t *testing.T) {
 		t.Fatalf("weather stage did not stay queued: %q, %d, %v", weatherTrack, after, err)
 	}
 }
+
+func TestTerrainQueueLetsReadyTrackPassMissingTiles(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "terrain-queue.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	boundary := t.Context()
+	for _, track := range []string{"a", "b", "c", "ready"} {
+		lat := 45.0
+		if track == "ready" {
+			lat = 46
+		}
+		marker := database.Marker{TrackID: track, Date: 1704150000, Lat: lat, Lon: 10, Speed: 25, DoseRate: .12,
+			Original: &environment.Original{Format: "BNRDD", Datum: "MSL", Fix: "A", Altitude: environment.Number("500")}}
+		if err := store.InsertMarkersBulk(boundary, nil, []database.Marker{marker}, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.QueueTrackRefresh(boundary, track); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stop := make(chan struct{})
+	requests := make(chan dem.Request)
+	demDone := make(chan struct{})
+	go func() {
+		defer close(demDone)
+		for {
+			select {
+			case <-stop:
+				return
+			case request := <-requests:
+				result := dem.Result{Elevations: make([]dem.Elevation, len(request.Points))}
+				for index, point := range request.Points {
+					if point.Lat == 46 {
+						result.Elevations[index] = dem.Elevation{Metres: 385, Valid: true}
+					} else {
+						result.Err = dem.ErrDownloading
+					}
+				}
+				select {
+				case <-request.Session:
+				case request.Reply <- result:
+				}
+			}
+		}
+	}()
+	aircraft := make(chan AircraftRequest)
+	aircraftDone := StartAircraft(stop, store, aircraft, false, t.Logf)
+	terrainDone := startTrackTerrain(stop, store, Config{DEM: requests, Aircraft: aircraft})
+	defer func() { close(stop); <-terrainDone; <-aircraftDone; <-demDone }()
+
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		statuses, err := store.TrackAircraftStatuses(boundary, []string{"ready"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if statuses["ready"] == database.AircraftConfirmed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("an available tile had to wait for other tracks' missing tiles")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	_, waitingTrack, after, err := store.NextTrackRefresh(boundary)
+	if err != nil || waitingTrack != "a" || after != 0 {
+		t.Fatalf("the missing tile lost its retry: %q, %d, %v", waitingTrack, after, err)
+	}
+}

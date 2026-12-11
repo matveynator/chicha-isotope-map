@@ -1932,7 +1932,8 @@ body, html {
           display: grid;
           grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
           gap: 4px;
-          width: min(166px, calc(100vw - 22px));
+          box-sizing: border-box;
+          width: min(224px, calc(100vw - 22px));
           padding: 8px 8px 7px 10px;
           color: var(--track-marker-text);
           background: var(--track-marker-bubble-bg);
@@ -2132,30 +2133,11 @@ body, html {
           line-height: 1.25;
         }
 
-        .track-marker-bubble.has-altitude {
-          box-sizing: border-box;
-          width: min(260px, calc(100vw - 22px));
-        }
-
-        .track-marker-bubble.has-terrain-altitude,
-        .track-marker-bubble.has-marker-weather {
-          width: min(360px, calc(100vw - 22px));
-        }
-
         .track-marker-meta {
           grid-column: 1 / -1;
           display: grid;
-          gap: 8px;
-          align-items: start;
-        }
-
-        .has-altitude .track-marker-meta {
-          grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
-        }
-
-        .has-terrain-altitude .track-marker-meta,
-        .has-marker-weather .track-marker-meta {
-          grid-template-columns: minmax(0, 3fr) minmax(0, 5fr);
+          grid-template-columns: minmax(0, 1fr);
+          gap: 5px;
         }
 
         .track-marker-motion {
@@ -2166,7 +2148,7 @@ body, html {
           align-items: center;
         }
 
-        .has-altitude .track-marker-motion .track-marker-row-text,
+        .track-marker-motion .track-marker-row-text,
         .track-marker-altitude {
           font-size: 10px;
           line-height: 1.35;
@@ -2179,8 +2161,8 @@ body, html {
           gap: 4px 6px;
           min-width: 0;
           margin: 0;
-          padding-inline-start: 8px;
-          border-inline-start: 1px solid var(--track-marker-soft-line);
+          padding-top: 5px;
+          border-top: 1px solid var(--track-marker-soft-line);
         }
 
         .track-marker-altitude dt {
@@ -2208,19 +2190,6 @@ body, html {
           grid-column: 1 / -1;
           color: var(--track-marker-muted);
           font-size: 10px;
-        }
-
-        @media (max-width: 380px) {
-          .has-altitude .track-marker-meta {
-            grid-template-columns: minmax(0, 1fr);
-          }
-
-          .has-altitude .track-marker-altitude {
-            padding-inline-start: 0;
-            padding-top: 5px;
-            border-inline-start: 0;
-            border-top: 1px solid var(--track-marker-soft-line);
-          }
         }
 
         .track-marker-track-pill {
@@ -2285,7 +2254,6 @@ body, html {
           .track-marker-bubble {
             grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
             gap: 3px;
-            width: min(146px, calc(100vw - 15px));
             padding: 6px 6px 6px 8px;
             border-radius: 8px;
           }
@@ -10667,10 +10635,6 @@ function renderDetectorName(detectorName, trackID, clickable) {
     const groundMetres = altitude?.aboveGround;
     const showGroundAltitude = Number.isFinite(groundMetres) && (groundMetres > 10 || groundMetres <= -0.5);
     const altitudeBlock = buildTrackMarkerAltitude(altitude, showGroundAltitude ? groundMetres : undefined);
-    const altitudeClass = altitudeBlock ? ' has-altitude' : '';
-    const terrainClass = showGroundAltitude ? ' has-terrain-altitude' : '';
-    const weatherClass = altitude && (altitude.snowDepthMM > 0 ||
-      Number.isFinite(altitude.airTemperature) || Number.isFinite(altitude.deviceTemperature)) ? ' has-marker-weather' : '';
     const altitudeStatus = altitudeUnavailable
       ? `<div class="track-marker-altitude-status" role="status">${escapeHtml(translate('marker_altitude_unavailable'))}</div>`
       : '';
@@ -10698,7 +10662,7 @@ function renderDetectorName(detectorName, trackID, clickable) {
       : `<span class="track-marker-track-pill is-inactive">${trackIDContent}</span>`;
 
     return `
-      <div class="track-marker-bubble${altitudeClass}${terrainClass}${weatherClass}" style="--marker-level-color:${doseColor};">
+      <div class="track-marker-bubble" style="--marker-level-color:${doseColor};">
         <div class="track-marker-bubble-main">
           <p class="track-marker-label">${translate('radiation_reading_label')}:</p>
           <div class="track-marker-primary"><span class="track-marker-dose-number">${(doseRate * 100).toFixed(2)}</span> <span class="track-marker-dose-unit">${translate('unit_micro_roentgen_per_hour')}</span></div>

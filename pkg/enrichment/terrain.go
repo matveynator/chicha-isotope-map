@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"time"
 
 	"github.com/matveynator/chicha-isotope-map/pkg/database"
@@ -20,9 +21,11 @@ func startTrackTerrain(stop <-chan struct{}, db *database.Database, cfg Config) 
 	go func() {
 		defer close(done)
 		requests := cfg.Refresh
+		ready := make(chan time.Time)
+		close(ready)
 		var timer <-chan time.Time
 		if !cfg.ExplicitOnly {
-			timer = time.After(0)
+			timer = ready
 		}
 		var afterKey string
 		var nextWaitLog time.Time
@@ -94,7 +97,7 @@ func startTrackTerrain(stop <-chan struct{}, db *database.Database, cfg Config) 
 					// Move past this job for this traversal so another upload
 					// can use its already available tiles.
 					afterKey = key
-					timer = time.After(2 * time.Second)
+					timer = ready
 					continue
 				}
 				if result.Complete {
@@ -115,7 +118,7 @@ func startTrackTerrain(stop <-chan struct{}, db *database.Database, cfg Config) 
 					timer = time.After(2 * time.Second)
 					continue
 				}
-				timer = time.After(100 * time.Millisecond)
+				timer = ready
 			}
 		}
 	}()
@@ -229,6 +232,10 @@ func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, m
 		}
 		if height.Relative != nil {
 			withClearance++
+		}
+		// Avoid updating already current heights on every historical pass.
+		if reflect.DeepEqual(environment.Value(details[index].Environment).Terrain, height) {
+			continue
 		}
 		records = append(records, database.EnvironmentRecord{Key: key(marker), Payload: height})
 	}
