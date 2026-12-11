@@ -1942,6 +1942,7 @@ body, html {
           --track-marker-hazard-dose-number-size: 15.5px;
           --track-marker-reading-gap: 3px;
           --marker-level-color: #2fa344;
+          --marker-level-contrast-color: color-mix(in srgb, var(--marker-level-color) 45%, #1d2b36);
           --track-marker-text: #263142;
           --track-marker-muted: rgba(38, 49, 66, 0.76);
           --track-marker-soft-line: rgba(38, 49, 66, 0.14);
@@ -1976,6 +1977,7 @@ body, html {
         }
 
         :root[data-theme='dark'] .track-marker-bubble {
+          --marker-level-contrast-color: var(--marker-level-color);
           --track-marker-text: rgba(255, 255, 255, 0.92);
           --track-marker-muted: rgba(255, 255, 255, 0.72);
           --track-marker-soft-line: rgba(255, 255, 255, 0.16);
@@ -2050,10 +2052,10 @@ body, html {
           gap: 3px;
           margin-top: 6px;
           padding: 4px 5px;
-          border: 1px solid color-mix(in srgb, var(--marker-level-color) 34%, transparent);
+          border: 1px solid color-mix(in srgb, var(--marker-level-color) 50%, transparent);
           border-radius: 999px;
-          background: color-mix(in srgb, var(--marker-level-color) 13%, transparent);
-          color: var(--marker-level-color);
+          background: color-mix(in srgb, var(--marker-level-color) 20%, transparent);
+          color: var(--marker-level-contrast-color);
           font-size: var(--track-marker-dose-number-size);
           font-weight: 700;
           line-height: 1;
@@ -2065,8 +2067,8 @@ body, html {
           width: 4px;
           height: 4px;
           border-radius: 50%;
-          background: var(--marker-level-color);
-          box-shadow: 0 0 5px color-mix(in srgb, var(--marker-level-color) 52%, transparent);
+          background: var(--marker-level-contrast-color);
+          box-shadow: 0 0 5px color-mix(in srgb, var(--marker-level-contrast-color) 60%, transparent);
         }
 
         .track-marker-symbol {
@@ -2079,17 +2081,17 @@ body, html {
           width: min(100%, 60px);
           height: 60px;
           margin-top: 10px;
-          color: var(--marker-level-color);
+          color: var(--marker-level-contrast-color);
           font-size: 54px;
           line-height: 1;
-          text-shadow: 0 0 6px color-mix(in srgb, var(--marker-level-color) 18%, transparent);
+          text-shadow: 0 0 6px color-mix(in srgb, var(--marker-level-contrast-color) 28%, transparent);
         }
 
         .track-marker-symbol svg {
           display: block;
           width: 100%;
           height: 100%;
-          color: var(--marker-level-color);
+          color: var(--marker-level-contrast-color);
         }
 
         .track-marker-footer {
