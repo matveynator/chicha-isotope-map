@@ -129,7 +129,7 @@ func classifyAircraftTrack(stop <-chan struct{}, db *database.Database, boundary
 	// More than four fifths of all raw measurements must exceed ten metres.
 	// Missing heights count against qualification, and exactly 80% is not enough.
 	minimum := total - (total+4)/5 + 1
-	var after, above, known int64
+	var after, above, known, checked int64
 	for {
 		select {
 		case <-stop:
@@ -176,7 +176,13 @@ func classifyAircraftTrack(stop <-chan struct{}, db *database.Database, boundary
 				}
 			}
 		}
+		checked += int64(len(markers))
 		after = markers[len(markers)-1].ID
+		// Stop once the outcome is mathematically fixed. If no heights are
+		// known yet, keep looking to distinguish unknown from reviewed ground.
+		if above >= minimum || (known > 0 && above+total-checked < minimum) {
+			break
+		}
 	}
 	var classification any
 	if known > 0 {
