@@ -253,3 +253,5 @@ The Chicha Isotope Map finds its roots in the field research of [Dmitry Ignatenk
 Should this work serve to safeguard even a single living being, its purpose shall be fully justified.
 
 [Environmental radiation analysis](docs/environment.md)
+
+Terrain elevation is downloaded automatically. Select one model with `-dem`: `srtm90` (default, ~12–20 GB), `srtm30` (~70–380 GB), `copernicus30` (~600 GB), or `aster30` (~320–380 GB; NASA Earthdata token required). See the environmental documentation for coverage, vertical reference and service setup.
