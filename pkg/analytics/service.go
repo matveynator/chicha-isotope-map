@@ -543,7 +543,7 @@ func (s *Service) enqueueSession(session database.AnalyticsSession) {
 
 func (s *Service) shouldTrackRequest(r *http.Request) bool {
 	path := r.URL.Path
-	if path == "" {
+	if path == "" || path == "/ws/environment" {
 		return false
 	}
 	skipPrefixes := []string{"/static/", "/favicon", "/robots.txt", "/sitemap"}

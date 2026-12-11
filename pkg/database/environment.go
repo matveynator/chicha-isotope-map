@@ -259,35 +259,69 @@ func decodeOriginal(marker *Marker, raw string, driver string) error {
 	return nil
 }
 
-func (db *Database) HydrateEnvironment(ctx context.Context, markers []Marker) error {
-	keys := make([]string, len(markers))
-	for index, marker := range markers {
-		keys[index] = EnvironmentMarkerKey(marker)
-	}
-	details, err := db.EnvironmentRecords(ctx, "measurement", keys, WorkloadWebRead)
-	if err != nil {
-		return err
-	}
-	recovered, err := db.EnvironmentRecords(ctx, "recovered-original", keys, WorkloadWebRead)
-	if err != nil {
-		return err
-	}
+const LocalTerrainKind = "measurement-terrain"
 
-	for index, marker := range markers {
-		existing := environment.Value(marker.Environmental)
-		output := &environment.Details{Original: marker.Original, Archived: existing.Archived}
-		if payload := details[keys[index]]; payload != nil {
-			if err := json.Unmarshal(payload, output); err != nil {
-				return err
+// LoadEnvironmentDetails joins the independently owned terrain and weather
+// projections. Older measurements can still carry terrain in their payload.
+func (db *Database) LoadEnvironmentDetails(ctx context.Context, markers []Marker, lane WorkloadKind) ([]environment.Details, error) {
+	out := make([]environment.Details, len(markers))
+	for start := 0; start < len(markers); start += 100 {
+		end := min(start+100, len(markers))
+		keys := make([]string, end-start)
+		for index, marker := range markers[start:end] {
+			keys[index] = EnvironmentMarkerKey(marker)
+		}
+		saved, err := db.EnvironmentRecords(ctx, "measurement", keys, lane)
+		if err != nil {
+			return nil, err
+		}
+		recovered, err := db.EnvironmentRecords(ctx, "recovered-original", keys, lane)
+		if err != nil {
+			return nil, err
+		}
+		terrain, err := db.EnvironmentRecords(ctx, LocalTerrainKind, keys, lane)
+		if err != nil {
+			return nil, err
+		}
+		for index, marker := range markers[start:end] {
+			details := &out[start+index]
+			if payload := saved[keys[index]]; payload != nil {
+				if err := json.Unmarshal(payload, details); err != nil {
+					return nil, err
+				}
+			}
+			if details.Original == nil {
+				details.Original = marker.Original
+			}
+			if details.Archived == nil && marker.Environmental != nil {
+				details.Archived = marker.Environmental.Archived
+			}
+			if payload := recovered[keys[index]]; payload != nil {
+				var original environment.Original
+				if err := json.Unmarshal(payload, &original); err != nil {
+					return nil, err
+				}
+				details.Original = &original
+			}
+			if payload := terrain[keys[index]]; payload != nil {
+				result := environment.Value(details.Environment)
+				result.Terrain = environment.Terrain{}
+				if err := json.Unmarshal(payload, &result.Terrain); err != nil {
+					return nil, err
+				}
+				details.Environment = &result
 			}
 		}
-		if payload := recovered[keys[index]]; payload != nil {
-			var original environment.Original
-			if err := json.Unmarshal(payload, &original); err != nil {
-				return err
-			}
-			output.Original = &original
-		}
+	}
+	return out, nil
+}
+
+func (db *Database) HydrateEnvironment(ctx context.Context, markers []Marker) error {
+	details, err := db.LoadEnvironmentDetails(ctx, markers, WorkloadWebRead)
+	if err != nil {
+		return err
+	}
+	for index, output := range details {
 		if output.Original != nil {
 			original := output.Original.Public()
 			output.Original = &original
@@ -301,7 +335,7 @@ func (db *Database) HydrateEnvironment(ctx context.Context, markers []Marker) er
 				markers[index].Humidity, markers[index].HumidityValid = *original.Humidity, true
 			}
 		}
-		markers[index].Environmental = output
+		markers[index].Environmental = &output
 	}
 	return nil
 }
@@ -491,7 +525,6 @@ func (db *Database) EnvironmentTrackMarkerCount(ctx context.Context, track strin
 	})
 	return count, err
 }
-
 
 // AircraftStatus distinguishes an unreviewed track from a reviewed ground track.
 type AircraftStatus uint8
