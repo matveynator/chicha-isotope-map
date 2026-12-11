@@ -1,8 +1,9 @@
-// Package dem reads local SRTM3 tiles without a GIS runtime.
+// Package dem reads local elevation tiles without a GIS runtime.
 package dem
 
 import (
 	"archive/zip"
+	"compress/gzip"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -13,12 +14,11 @@ import (
 )
 
 const (
-	side = 1201
-	tileBytes = side * side * 2
-	cacheTiles = 8
+	lowSide = 1201
+	highSide = 3601
 )
 
-var ErrDownloading = errors.New("SRTM3 tile not yet available")
+var ErrDownloading = errors.New("DEM tile not yet available")
 
 type Point struct {
 	Lat, Lon float64
@@ -46,13 +46,17 @@ type cachedTile struct {
 }
 
 // Start gives one goroutine exclusive ownership of the decompressed tile cache.
-// The downloader publishes immutable ZIP files by rename, never modifying them.
-func Start(stop <-chan struct{}, directory string, downloaded <-chan struct{}) (chan<- Request, <-chan struct{}) {
+// The downloader publishes immutable compressed files by rename, never modifying them.
+func Start(stop <-chan struct{}, directory string, high bool, priority chan<- string, downloaded <-chan struct{}) (chan<- Request, <-chan struct{}) {
 	requests := make(chan Request)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		cache := make([]cachedTile, 0, cacheTiles)
+		cacheLimit := 8
+		if high {
+			cacheLimit = 2
+		}
+		cache := make([]cachedTile, 0, cacheLimit)
 		for {
 			select {
 			case <-stop:
@@ -69,17 +73,21 @@ func Start(stop <-chan struct{}, directory string, downloaded <-chan struct{}) (
 					if cancelled(stop, request.Session) {
 						break
 					}
-					name, row, column, valid := tilePosition(point)
+					name, row, column, valid := tilePosition(point, high)
 					if !valid {
 						continue
 					}
-					samples, err := cachedSamples(directory, name, &cache)
+					samples, err := cachedSamples(directory, name, high, cacheLimit, &cache)
 					if errors.Is(err, os.ErrNotExist) {
 						if downloaded != nil {
 							select {
 							case <-downloaded:
 							default:
 								result.Err = ErrDownloading
+								select {
+								case priority <- name:
+								default:
+								}
 							}
 						}
 						continue
@@ -88,7 +96,7 @@ func Start(stop <-chan struct{}, directory string, downloaded <-chan struct{}) (
 						result.Err = err
 						break
 					}
-					result.Elevations[index] = interpolate(samples, row, column)
+					result.Elevations[index] = interpolate(samples, row, column, gridSide(high))
 				}
 				select {
 				case <-stop:
@@ -113,10 +121,13 @@ func cancelled(stop, session <-chan struct{}) bool {
 	}
 }
 
-func tilePosition(point Point) (string, float64, float64, bool) {
+func tilePosition(point Point, high bool) (string, float64, float64, bool) {
 	if math.IsNaN(point.Lat) || math.IsNaN(point.Lon) ||
-		point.Lat < -56 || point.Lat >= 60 || point.Lon < -180 || point.Lon > 180 {
+		point.Lat < -90 || point.Lat > 90 || (!high && (point.Lat < -56 || point.Lat >= 60)) || point.Lon < -180 || point.Lon > 180 {
 		return "", 0, 0, false
+	}
+	if point.Lat == 90 {
+		point.Lat = math.Nextafter(90, 0)
 	}
 	if point.Lon == 180 {
 		point.Lon = -180
@@ -131,10 +142,11 @@ func tilePosition(point Point) (string, float64, float64, bool) {
 		lonPrefix, lonDegrees = 'W', -west
 	}
 	name := fmt.Sprintf("%c%02d%c%03d", latPrefix, latDegrees, lonPrefix, lonDegrees)
-	return name, (float64(south+1)-point.Lat)*1200, (point.Lon-float64(west))*1200, true
+	steps := float64(gridSide(high)-1)
+	return name, (float64(south+1)-point.Lat)*steps, (point.Lon-float64(west))*steps, true
 }
 
-func cachedSamples(directory, name string, cache *[]cachedTile) ([]byte, error) {
+func cachedSamples(directory, name string, high bool, cacheLimit int, cache *[]cachedTile) ([]byte, error) {
 	for index, tile := range *cache {
 		if tile.name == name {
 			copy((*cache)[index:], (*cache)[index+1:])
@@ -142,11 +154,11 @@ func cachedSamples(directory, name string, cache *[]cachedTile) ([]byte, error) 
 			return tile.samples, nil
 		}
 	}
-	samples, err := readTile(filepath.Join(directory, name+".hgt.zip"), name)
+	samples, err := readTile(filepath.Join(directory, tileFilename(name, high)), name, high)
 	if err != nil {
 		return nil, err
 	}
-	if len(*cache) == cacheTiles {
+	if len(*cache) == cacheLimit {
 		copy(*cache, (*cache)[1:])
 		*cache = (*cache)[:cacheTiles-1]
 	}
@@ -154,7 +166,24 @@ func cachedSamples(directory, name string, cache *[]cachedTile) ([]byte, error) 
 	return samples, nil
 }
 
-func readTile(path, name string) ([]byte, error) {
+func gridSide(high bool) int {
+	if high { return highSide }; return lowSide
+}
+
+func tileFilename(name string, high bool) string {
+	if high { return name+".hgt.gz" }; return name+".hgt.zip"
+}
+
+func readTile(path, name string, high bool) ([]byte, error) {
+	side := gridSide(high)
+	tileBytes := side*side*2
+	if high {
+		file, err := os.Open(path)
+		if err != nil { return nil, err }; defer file.Close()
+		reader, err := gzip.NewReader(file)
+		if err != nil { return nil, err }; defer reader.Close()
+		return readSamples(reader, tileBytes, name)
+	}
 	archive, err := zip.OpenReader(path)
 	if err != nil {
 		return nil, err
@@ -164,30 +193,31 @@ func readTile(path, name string) ([]byte, error) {
 		if filepath.Base(entry.Name) != name+".hgt" {
 			continue
 		}
-		if entry.UncompressedSize64 != tileBytes {
+		if entry.UncompressedSize64 != uint64(tileBytes) {
 			return nil, fmt.Errorf("invalid SRTM3 tile size: %s", name)
 		}
 		reader, err := entry.Open()
 		if err != nil {
 			return nil, err
 		}
-		samples, err := io.ReadAll(io.LimitReader(reader, tileBytes+1))
+		samples, err := readSamples(reader, tileBytes, name)
 		reader.Close()
-		if err != nil {
-			return nil, err
-		}
-		if len(samples) != tileBytes {
-			return nil, fmt.Errorf("incomplete SRTM3 tile: %s", name)
-		}
-		return samples, nil
+		return samples, err
 	}
 	return nil, fmt.Errorf("SRTM3 archive lacks %s.hgt", name)
 }
 
-func interpolate(samples []byte, row, column float64) Elevation {
-	row = math.Max(0, math.Min(1200, row))
-	column = math.Max(0, math.Min(1200, column))
-	y, x := min(int(row), 1199), min(int(column), 1199)
+func readSamples(reader io.Reader, tileBytes int, name string) ([]byte, error) {
+	samples, err := io.ReadAll(io.LimitReader(reader, int64(tileBytes)+1))
+	if err != nil { return nil, err }
+	if len(samples) != tileBytes { return nil, fmt.Errorf("invalid DEM tile size: %s", name) }
+	return samples, nil
+}
+
+func interpolate(samples []byte, row, column float64, side int) Elevation {
+	row = math.Max(0, math.Min(float64(side-1), row))
+	column = math.Max(0, math.Min(float64(side-1), column))
+	y, x := min(int(row), side-2), min(int(column), side-2)
 	dy, dx := row-float64(y), column-float64(x)
 	weights := [4]float64{(1-dy)*(1-dx), (1-dy)*dx, dy*(1-dx), dy*dx}
 	offsets := [4]int{y*side+x, y*side+x+1, (y+1)*side+x, (y+1)*side+x+1}
