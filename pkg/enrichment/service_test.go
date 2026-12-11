@@ -152,6 +152,9 @@ func TestAircraftTrackAltitudeProjection(t *testing.T) {
 		}
 	}
 	assertPlane(10)
+	// Exactly eight of ten points above ten metres is not an aircraft track.
 	markHeight(8, "10")
 	assertPlane(0)
+	markHeight(9, "10.1")
+	assertPlane(10)
 }
