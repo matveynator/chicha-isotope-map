@@ -256,6 +256,9 @@ func (s *Service) nextVisitorNumber(ctx context.Context) (int, error) {
 // handleNumberRequest keeps the counter update on the run goroutine so only
 // channels coordinate access, following "Don't communicate by sharing memory."
 func (s *Service) handleNumberRequest(ctx context.Context, req numberRequest) {
+	if req.ctx.Err() != nil {
+		return
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -327,28 +330,10 @@ func (s *Service) lookupFingerprint(ctx context.Context, fingerprint string) (da
 
 // storeFingerprint updates the in-memory cache so newly created sessions can be
 // reused immediately by concurrent requests.
-func (s *Service) storeFingerprint(ctx context.Context, session database.AnalyticsSession) {
-	if s == nil || session.Fingerprint == "" {
-		return
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	req := fingerprintRequest{
-		kind:        fingerprintStore,
-		fingerprint: session.Fingerprint,
-		session:     session,
-		now:         s.clock().UTC(),
-		resp:        make(chan fingerprintResponse, 1),
-	}
+func (s *Service) storeFingerprint(session database.AnalyticsSession) {
 	select {
-	case s.fingerprints <- req:
-	case <-ctx.Done():
-		return
-	}
-	select {
-	case <-req.resp:
-	case <-ctx.Done():
+	case s.fingerprints <- fingerprintRequest{kind: fingerprintStore, fingerprint: session.Fingerprint, session: session, now: s.clock().UTC()}:
+	default:
 	}
 }
 
@@ -482,18 +467,20 @@ func (s *Service) ensureSession(w http.ResponseWriter, r *http.Request) Session 
 	fingerprint := readCookieValue(r, fingerprintCookieName)
 	shouldWriteCookie := false
 	newSession := false
+	lookup, cancel := context.WithTimeout(r.Context(), 100*time.Millisecond)
+	defer cancel()
 
 	if fingerprint == "" {
 		fingerprint = newSessionFingerprint(r)
 	}
 
 	if sessionID == "" && fingerprint != "" {
-		if cached, ok := s.lookupFingerprint(r.Context(), fingerprint); ok {
+		if cached, ok := s.lookupFingerprint(lookup, fingerprint); ok {
 			sessionID = cached.SessionID
 			name = cached.DisplayName
 			visitorNumber = cached.VisitorNumber
 			shouldWriteCookie = true
-		} else if resolved, ok := s.resolveSessionByFingerprint(r.Context(), fingerprint); ok {
+		} else if resolved, ok := s.resolveSessionByFingerprint(lookup, fingerprint); ok {
 			sessionID = resolved.SessionID
 			name = resolved.DisplayName
 			visitorNumber = resolved.VisitorNumber
@@ -507,7 +494,7 @@ func (s *Service) ensureSession(w http.ResponseWriter, r *http.Request) Session 
 		newSession = true
 	}
 	if name == "" {
-		number, err := s.nextVisitorNumber(r.Context())
+		number, err := s.nextVisitorNumber(lookup)
 		if err != nil {
 			s.logf("activity: visitor number fallback: %v", err)
 			number = pickNumber(100, 999)
@@ -540,7 +527,7 @@ func (s *Service) ensureSession(w http.ResponseWriter, r *http.Request) Session 
 		LastSeenAt:    s.clock().UTC().Unix(),
 	}
 
-	s.storeFingerprint(r.Context(), stored)
+	s.storeFingerprint(stored)
 	s.enqueueSession(stored)
 
 	return session

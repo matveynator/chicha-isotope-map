@@ -4579,6 +4579,7 @@ func processAndStoreMarkersWithContextOptions(
 	dbType string,
 	probeExisting bool,
 	insertLane database.WorkloadKind,
+	archiveSpeeds ...map[database.ArchiveMeasurement]float64,
 ) (database.Bounds, string, error) {
 
 	// ── step 0: bounding box (cheap) ────────────────────────────────
@@ -4651,6 +4652,13 @@ func processAndStoreMarkersWithContextOptions(
 
 	// ── step 4: speed calculation (pure Go) ─────────────────────────
 	markers = calculateSpeedForMarkers(markers)
+	if len(archiveSpeeds) != 0 && len(archiveSpeeds[0]) != 0 {
+		for index, marker := range markers {
+			if previousSpeed, known := archiveSpeeds[0][database.ArchiveMeasurementOf(marker)]; known {
+				markers[index].Speed = previousSpeed
+			}
+		}
+	}
 	if err := observeContext(ctx); err != nil {
 		return bbox, trackID, err
 	}
@@ -4746,14 +4754,16 @@ func processAndStoreMarkersWithContextOptions(
 const (
 	importHistorySourceSafecast = "safecast"
 	archivePollInterval         = 30 * time.Minute
+	atomFastReconcileVersion    = 1
 )
 
 type archiveTrack struct {
-	ID        string
-	Updated   time.Time
-	Author    string
-	UserID    int64
-	SourceURL string
+	ExpectedPoints int
+	ID             string
+	Updated        time.Time
+	Author         string
+	UserID         int64
+	SourceURL      string
 }
 
 type archiveRetry struct {
@@ -4763,12 +4773,13 @@ type archiveRetry struct {
 }
 
 type archiveFeedProgress struct {
-	Watermark time.Time
-	Head      time.Time
-	Position  int
-	Anchor    string
-	LastSaved string
-	Retry     []archiveRetry
+	ReconcileVersion int
+	Watermark        time.Time
+	Head             time.Time
+	Position         int
+	Anchor           string
+	LastSaved        string
+	Retry            []archiveRetry
 }
 
 type archiveFeed struct {
@@ -4836,6 +4847,15 @@ func (feed archiveFeed) sync(stop <-chan struct{}) error {
 		}
 		if !last.IsZero() {
 			progress.Watermark = last.Add(-48 * time.Hour)
+		}
+	}
+
+	if feed.source == "AtomFast" && progress.ReconcileVersion < atomFastReconcileVersion {
+		progress.ReconcileVersion = atomFastReconcileVersion
+		progress.Watermark, progress.Head = time.Time{}, time.Time{}
+		progress.Position, progress.Anchor = 0, ""
+		if err := feed.saveProgress(boundary, progress); err != nil {
+			return err
 		}
 	}
 
@@ -4920,7 +4940,7 @@ func (feed archiveFeed) sync(stop <-chan struct{}) error {
 				progress.Retry[pending].Track = track
 				continue
 			}
-			imported, err := feed.imported(boundary, track.ID)
+			imported, err := feed.imported(boundary, track)
 			if err != nil {
 				return err
 			}
@@ -4967,15 +4987,41 @@ func (feed archiveFeed) saveProgress(boundary context.Context, progress archiveF
 	return feed.db.SaveEnvironmentRecords(boundary, "archive-import", []database.EnvironmentRecord{{Key: feed.source, Payload: progress}})
 }
 
-func (feed archiveFeed) imported(boundary context.Context, id string) (bool, error) {
-	history, found, err := feed.db.FindImportHistory(boundary, strings.ToLower(feed.source), id, feed.db.Driver)
+func (feed archiveFeed) imported(boundary context.Context, track archiveTrack) (bool, error) {
+	history, found, err := feed.db.FindImportHistory(boundary, strings.ToLower(feed.source), track.ID, feed.db.Driver)
 	if err != nil || !found {
 		return false, err
 	}
 	if history.Status == "skipped" {
 		return true, nil
 	}
-	return feed.db.TrackHasRawMarkers(boundary, history.TrackID)
+	if feed.source != "AtomFast" || track.ExpectedPoints <= 0 {
+		return feed.db.TrackHasRawMarkers(boundary, history.TrackID)
+	}
+	count, err := feed.db.EnvironmentTrackMarkerCount(boundary, history.TrackID)
+	if err != nil || count == 0 {
+		return false, err
+	}
+	if count >= int64(track.ExpectedPoints) {
+		return true, nil
+	}
+	// The catalog count can include invalid or duplicate rows. Remember a successful
+	// reconciliation against the same source count and local result.
+	verified, err := feed.db.EnvironmentRecords(boundary, "atomfast-verified", []string{track.ID}, database.WorkloadArchive)
+	if err != nil || verified[track.ID] == nil {
+		return false, err
+	}
+	var proof atomFastVerification
+	if err := json.Unmarshal(verified[track.ID], &proof); err != nil {
+		return false, err
+	}
+	return proof.TrackID == history.TrackID && proof.SourceCount == track.ExpectedPoints && proof.LocalCount == count, nil
+}
+
+type atomFastVerification struct {
+	TrackID     string
+	SourceCount int
+	LocalCount  int64
 }
 
 func (feed archiveFeed) store(boundary context.Context, track archiveTrack) error {
@@ -5026,7 +5072,14 @@ func (feed archiveFeed) store(boundary context.Context, track archiveTrack) erro
 	if source == "safecast" {
 		device = archiveSafecastDevice(markers)
 	}
-	_, finalID, err := processAndStoreMarkersWithContextOptions(boundary, markers, storedID, feed.db, feed.db.Driver, false, database.WorkloadArchive)
+	var previousSpeeds map[database.ArchiveMeasurement]float64
+	if source == "atomfast" {
+		previousSpeeds, err = feed.db.ArchiveMeasurementSpeeds(boundary, storedID)
+		if err != nil {
+			return err
+		}
+	}
+	_, finalID, err := processAndStoreMarkersWithContextOptions(boundary, markers, storedID, feed.db, feed.db.Driver, false, database.WorkloadArchive, previousSpeeds)
 	if err != nil {
 		return err
 	}
@@ -5040,6 +5093,16 @@ func (feed archiveFeed) store(boundary context.Context, track archiveTrack) erro
 	}
 	if err := feed.db.EnsureImportHistory(boundary, source, track.ID, finalID, "imported", "", feed.db.Driver); err != nil {
 		return err
+	}
+	if source == "atomfast" && track.ExpectedPoints > 0 {
+		count, err := feed.db.EnvironmentTrackMarkerCount(boundary, finalID)
+		if err != nil {
+			return err
+		}
+		proof := atomFastVerification{TrackID: finalID, SourceCount: track.ExpectedPoints, LocalCount: count}
+		if err := feed.db.SaveEnvironmentRecords(boundary, "atomfast-verified", []database.EnvironmentRecord{{Key: track.ID, Payload: proof}}); err != nil {
+			return err
+		}
 	}
 	logT(finalID, feed.source, "imported source %s", track.ID)
 	return nil
@@ -5058,7 +5121,7 @@ func atomFastFeed(store *database.Database, client *atomfastimport.Client) archi
 				if row.UploadedAt.IsZero() {
 					return nil, fmt.Errorf("AtomCloud track %s has no upload timestamp", row.ID)
 				}
-				tracks[index] = archiveTrack{ID: row.ID, Updated: row.UploadedAt, Author: row.Author}
+				tracks[index] = archiveTrack{ID: row.ID, Updated: row.UploadedAt, Author: row.Author, ExpectedPoints: row.Points}
 			}
 			return tracks, nil
 		},
@@ -5141,6 +5204,17 @@ func safecastDeviceName(marker database.Marker) string {
 		strings.Contains(strings.ToLower(marker.DeviceName), "czechrad"):
 		return "CzechRad"
 	}
+	if device := safecastFormatDevice(marker); device != "" {
+		return device
+	}
+	if strings.HasPrefix(strings.ToLower(marker.DeviceName), "bgeigie") ||
+		strings.HasPrefix(strings.ToLower(marker.Detector), "bgeigie") {
+		return "bGeigie"
+	}
+	return ""
+}
+
+func safecastFormatDevice(marker database.Marker) string {
 	original := marker.Original
 	if marker.Environmental != nil && marker.Environmental.Original != nil {
 		original = marker.Environmental.Original
@@ -5150,10 +5224,6 @@ func safecastDeviceName(marker database.Marker) string {
 	case format == "CZRA1", strings.HasPrefix(format, "CZ") && strings.HasSuffix(format, "RDD"):
 		return "CzechRad"
 	case format == "BMRDD", format == "BNRDD", format == "BNXRDD":
-		return "bGeigie"
-	}
-	if strings.HasPrefix(strings.ToLower(marker.DeviceName), "bgeigie") ||
-		strings.HasPrefix(strings.ToLower(marker.Detector), "bgeigie") {
 		return "bGeigie"
 	}
 	return ""
@@ -5286,7 +5356,15 @@ func recoverSafecastDevice(stop <-chan struct{}, boundary context.Context, db *d
 			case "bgeigie":
 				genericBGeigie = true
 			}
-			if detected := safecastDeviceName(marker); detected != "" {
+			detected := safecastFormatDevice(marker)
+			if detected == "" {
+				detected = safecastDeviceName(marker)
+				if detected == "bGeigie" && strings.EqualFold(strings.TrimSpace(marker.DeviceName), "bGeigie") {
+					// An old generic label can coexist with points that identify CzechRad.
+					detected = ""
+				}
+			}
+			if detected != "" {
 				if device != "" && device != detected {
 					return db.SaveEnvironmentRecords(boundary, "safecast-device", []database.EnvironmentRecord{{Key: track, Payload: time.Time{}}})
 				}
@@ -5296,7 +5374,7 @@ func recoverSafecastDevice(stop <-chan struct{}, boundary context.Context, db *d
 		cursor = markers[len(markers)-1].ID
 	}
 	retryAt = time.Time{}
-	if needsLabel && device == "" {
+	if (needsLabel || genericBGeigie) && device == "" {
 		id := candidate.SourceID
 		if id == "" {
 			id = strings.TrimPrefix(track, "safecast-")
@@ -7654,13 +7732,14 @@ func airborneMarkers(store *database.Database, request *http.Request, zoom int, 
 }
 
 type environmentMessage struct {
-	Event   string               `json:"event"`
-	Marker  *database.Marker     `json:"marker,omitempty"`
-	Summary *markerStreamSummary `json:"summary,omitempty"`
-	Error   string               `json:"error,omitempty"`
+	Event    string                      `json:"event"`
+	Marker   *database.Marker            `json:"marker,omitempty"`
+	Summary  *markerStreamSummary        `json:"summary,omitempty"`
+	Altitude *environment.MarkerAltitude `json:"altitude,omitempty"`
+	Error    string                      `json:"error,omitempty"`
 }
 
-func websocketEnvironmentHandler(store *database.Database) http.Handler {
+func websocketEnvironmentHandler(store *database.Database, geoid func(environment.Location) *float64) http.Handler {
 	return websocket.Server{
 		Handshake: func(config *websocket.Config, request *http.Request) error {
 			origin, err := websocket.Origin(config, request)
@@ -7676,6 +7755,10 @@ func websocketEnvironmentHandler(store *database.Database) http.Handler {
 			_ = connection.SetWriteDeadline(time.Now().Add(45 * time.Second))
 			request := connection.Request()
 			query := request.URL.Query()
+			if query.Get("marker_altitude") == "1" {
+				markerAltitudeWebSocket(store, geoid, connection, query)
+				return
+			}
 			if query.Has("speeds") {
 				streamFilteredMarkersWebSocket(store, connection, request)
 				return
@@ -7696,10 +7779,88 @@ func websocketEnvironmentHandler(store *database.Database) http.Handler {
 	}
 }
 
+func parseAltitudeMarker(query url.Values) (database.Marker, bool) {
+	marker := database.Marker{TrackID: query.Get("trackID")}
+	date, err := strconv.ParseInt(query.Get("date"), 10, 64)
+	if err != nil || marker.TrackID == "" {
+		return database.Marker{}, false
+	}
+	marker.Date = date
+	if rawID := query.Get("rawID"); rawID != "" {
+		id, err := strconv.ParseInt(rawID, 10, 64)
+		if err != nil || id <= 0 {
+			return database.Marker{}, false
+		}
+		marker.ID = id
+	}
+	for _, field := range []struct {
+		key    string
+		target *float64
+	}{
+		{"lat", &marker.Lat}, {"lon", &marker.Lon}, {"doseRate", &marker.DoseRate},
+		{"countRate", &marker.CountRate}, {"speed", &marker.Speed},
+	} {
+		number, err := strconv.ParseFloat(query.Get(field.key), 64)
+		if err != nil || math.IsNaN(number) || math.IsInf(number, 0) {
+			return database.Marker{}, false
+		}
+		*field.target = number
+	}
+	return marker, marker.Speed >= 0 && (environment.Location{Lat: marker.Lat, Lon: marker.Lon}).Valid()
+}
+
+func markerAltitudeWebSocket(store *database.Database, geoid func(environment.Location) *float64, connection *websocket.Conn, query url.Values) {
+	const lookupTimeout = 5 * time.Second
+	_ = connection.SetDeadline(time.Now().Add(lookupTimeout))
+	marker, valid := parseAltitudeMarker(query)
+	if !valid {
+		_ = websocket.JSON.Send(connection, environmentMessage{Event: "error", Error: "invalid marker"})
+		return
+	}
+
+	// Socket closure cancels the queued SQL read even if the popup closed
+	// before the server wrote its reply.
+	session := make(chan struct{})
+	go func() {
+		defer close(session)
+		var unused [1]byte
+		_, _ = connection.Read(unused[:])
+	}()
+	boundary, cancel := context.WithTimeout(connection.Request().Context(), lookupTimeout)
+	defer cancel()
+	go cancelOnSessionClose(session, boundary.Done(), cancel)
+
+	details, err := store.MapMarkerEnvironment(boundary, marker)
+	select {
+	case <-session:
+		return
+	default:
+	}
+	if err != nil {
+		log.Printf("marker altitude lookup: %v", err)
+		_ = websocket.JSON.Send(connection, environmentMessage{Event: "error", Error: "marker altitude lookup failed"})
+		return
+	}
+	var geoidHeight *float64
+	if geoid != nil && details.Original != nil && strings.EqualFold(strings.TrimSpace(details.Original.Datum), "WGS84") {
+		geoidHeight = geoid(environment.Location{Lat: marker.Lat, Lon: marker.Lon})
+	}
+	altitude := environment.AltitudeForMarker(details, geoidHeight)
+	_ = websocket.JSON.Send(connection, environmentMessage{Event: "altitude", Altitude: &altitude})
+}
+
 func streamFilteredMarkersWebSocket(store *database.Database, connection *websocket.Conn, request *http.Request) {
 	// A send failure terminates the SQL boundary and its streaming channels.
 	boundary, cancel := context.WithCancel(request.Context())
 	defer cancel()
+
+	session := make(chan struct{})
+	go func() {
+		defer close(session)
+		var unused [1]byte
+		_, _ = connection.Read(unused[:])
+	}()
+	go cancelOnSessionClose(session, boundary.Done(), cancel)
 
 	query := request.URL.Query()
 	zoom := parseMarkerStreamZoom(query.Get("zoom"))
@@ -8233,6 +8394,32 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request) {
 			log.Printf("resolve track marker zoom: %v", err)
 		}
 	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	if trackID != "" && parseBool(q.Get("initialTrack")) {
+		bounds, found, err := db.MarkerTrackBounds(ctx, trackID, 0)
+		if !found && err == nil {
+			bounds, found, err = db.MarkerTrackBounds(ctx, trackID, trackStreamZoom)
+		}
+		if err != nil {
+			log.Printf("initial track bounds: %v", err)
+		}
+		if found {
+			encoded, _ := json.Marshal(bounds)
+			fmt.Fprintf(w, "event: bounds\ndata: %s\n\n", encoded)
+		}
+	}
+	flusher.Flush()
+
+	// Resolve the bounds before opening a cursor that waits for this handler to consume it.
 	var (
 		baseSrc <-chan database.Marker
 		errCh   <-chan error
@@ -8253,84 +8440,103 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Fetch current realtime points once so the map reflects network devices.
-	// We only touch the realtime table when the dedicated flag enables it so
-	// operators control the feature explicitly.
-	var rtMarks []database.Marker
+	var realtime <-chan []database.Marker
 	if includeRealtime && *safecastRealtimeEnabled {
-		var err error
-		rtMarks, err = db.GetLatestRealtimeByBounds(ctx, minLat, minLon, maxLat, maxLon, *dbType)
-		if err != nil {
-			log.Printf("realtime query: %v", err)
-		}
-		// Log bounds alongside count to help diagnose empty map tiles.
-		log.Printf("realtime markers: %d lat[%f,%f] lon[%f,%f]", len(rtMarks), minLat, maxLat, minLon, maxLon)
-	}
-
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
-		return
-	}
-
-	// Emit realtime markers first when enabled.
-	for _, m := range rtMarks {
-		b, _ := json.Marshal(m)
-		fmt.Fprintf(w, "data: %s\n\n", b)
-	}
-	flusher.Flush()
-
-	if liveOnly {
-		fmt.Fprint(w, "event: done\ndata: end\n\n")
-		flusher.Flush()
-		return
+		result := make(chan []database.Marker, 1)
+		realtime = result
+		go func() {
+			markers, err := db.GetLatestRealtimeByBounds(ctx, minLat, minLon, maxLat, maxLon, *dbType)
+			if err != nil && ctx.Err() == nil {
+				log.Printf("realtime query: %v", err)
+			}
+			select {
+			case result <- markers:
+			case <-ctx.Done():
+			}
+		}()
 	}
 
 	var streamSrc <-chan database.Marker
 	var summaryCh <-chan markerStreamSummary
-	if trackID != "" {
-		// Stream raw markers for track view so chronological order is preserved.
+	if !liveOnly {
 		streamSrc, summaryCh = summarizeMarkerStream(ctx, baseSrc, visibleBounds)
-	} else {
-		// Aggregate map view markers to keep large-area loads responsive.
-		rawStream, rawSummary := summarizeMarkerStream(ctx, baseSrc, visibleBounds)
-		streamSrc = aggregateMarkers(ctx, rawStream, nil, mapStreamZoom)
-		summaryCh = rawSummary
+		if trackID == "" {
+			streamSrc = aggregateMarkers(ctx, streamSrc, nil, mapStreamZoom)
+		}
 	}
 
-	for {
+	// Keep the first point immediate and amortize subsequent network writes without changing SSE events.
+	const flushInterval = 16 * time.Millisecond
+	timer := time.NewTimer(flushInterval)
+	timer.Stop()
+	defer timer.Stop()
+	var flushDue <-chan time.Time
+	var pending int
+	var firstSent bool
+	flush := func() {
+		timer.Stop()
+		flushDue = nil
+		pending = 0
+		flusher.Flush()
+	}
+	sendMarker := func(marker database.Marker) error {
+		encoded, err := json.Marshal(marker)
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", encoded); err != nil {
+			return err
+		}
+		pending++
+		if !firstSent || pending >= 32 {
+			firstSent = true
+			flush()
+		} else if flushDue == nil {
+			timer.Reset(flushInterval)
+			flushDue = timer.C
+		}
+		return nil
+	}
+
+	for streamSrc != nil || errCh != nil || realtime != nil {
 		select {
 		case <-ctx.Done():
 			return
+		case <-flushDue:
+			flush()
+		case markers := <-realtime:
+			realtime = nil
+			for _, marker := range markers {
+				if sendMarker(marker) != nil {
+					return
+				}
+			}
 		case err, ok := <-errCh:
+			errCh = nil
+			if ok && err != nil {
+				fmt.Fprintf(w, "event: done\ndata: %v\n\n", err)
+				flush()
+				return
+			}
+		case marker, ok := <-streamSrc:
 			if !ok {
-				errCh = nil
+				streamSrc = nil
 				continue
 			}
-			if err != nil {
-				fmt.Fprintf(w, "event: done\ndata: %v\n\n", err)
-				flusher.Flush()
+			if sendMarker(marker) != nil {
 				return
 			}
-			errCh = nil
-		case m, ok := <-streamSrc:
-			if !ok {
-				if summary, ok := <-summaryCh; ok {
-					b, _ := json.Marshal(summary)
-					fmt.Fprintf(w, "event: meta\ndata: %s\n\n", b)
-					flusher.Flush()
-				}
-				fmt.Fprint(w, "event: done\ndata: end\n\n")
-				flusher.Flush()
-				return
-			}
-			b, _ := json.Marshal(m)
-			fmt.Fprintf(w, "data: %s\n\n", b)
-			flusher.Flush()
 		}
 	}
+	if summaryCh != nil {
+		if summary, ok := <-summaryCh; ok {
+			encoded, _ := json.Marshal(summary)
+			fmt.Fprintf(w, "event: meta\ndata: %s\n\n", encoded)
+		}
+	}
+	fmt.Fprint(w, "event: done\ndata: end\n\n")
+	flush()
+
 }
 
 // realtimePoint holds a single measurement for realtime history charts.
@@ -9344,24 +9550,28 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 	http.HandleFunc("/desktop/admin/settings", desktopAdminSettingsHandler)
 	http.HandleFunc("/desktop/admin/status", desktopAdminStatusHandler)
 	http.HandleFunc("/desktop/open-external", desktopOpenExternalHandler)
+	geoid, geoidErr := environment.EGM96()
+	if geoidErr != nil {
+		log.Printf("environmental geoid: %v", geoidErr)
+	}
 	environmentStop := make(chan struct{})
-	if *environmentEnabled {
-		geoid, geoidErr := environment.EGM96()
-		if geoidErr != nil {
-			log.Printf("environmental geoid: %v", geoidErr)
+	aircraftDone := enrichment.StartAircraft(environmentStop, db, log.Printf)
+	var environmentDone <-chan struct{}
+	defer func() {
+		close(environmentStop)
+		<-aircraftDone
+		if environmentDone != nil {
+			<-environmentDone
 		}
+	}()
+	if *environmentEnabled {
 		radius := math.Max(20, math.Min(50, *environmentSnowRadius))
-		environmentDone := enrichment.Start(environmentStop, db, enrichment.Config{
+		environmentDone = enrichment.Start(environmentStop, db, enrichment.Config{
 			Providers: environment.Providers{Archive: *environmentWeatherArchive, Forecast: *environmentWeatherForecast, Elevation: *environmentElevation, APIKey: os.Getenv("CHICHA_WEATHER_API_KEY"), Client: &http.Client{Timeout: 20 * time.Second}},
 			Live:      *safecastRealtimeEnabled, Radius: radius, Geoid: geoid, Log: log.Printf, Recover: func(track string) error { return recoverUpstream(db, track, safecastClient, atomFastClient) },
 		})
-		defer func() {
-			close(environmentStop)
-			<-environmentDone
-		}()
-
 	}
-	http.Handle("/ws/environment", websocketEnvironmentHandler(db))
+	http.Handle("/ws/environment", websocketEnvironmentHandler(db, geoid))
 	http.HandleFunc("/get_markers", getMarkersHandler)
 	http.HandleFunc("/stream_playback", streamPlaybackHandler)
 	http.HandleFunc("/stream_markers", streamMarkersHandler)

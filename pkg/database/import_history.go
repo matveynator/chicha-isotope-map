@@ -230,6 +230,35 @@ func (db *Database) TrackHasRawMarkers(ctx context.Context, track string) (bool,
 	return found, err
 }
 
+// ArchiveMeasurement identifies a raw point across revisions of the speed calculation.
+type ArchiveMeasurement struct {
+	Date                          int64
+	Lat, Lon, DoseRate, CountRate float64
+}
+
+func ArchiveMeasurementOf(marker Marker) ArchiveMeasurement {
+	return ArchiveMeasurement{marker.Date, marker.Lat, marker.Lon, marker.DoseRate, marker.CountRate}
+}
+
+func (db *Database) ArchiveMeasurementSpeeds(ctx context.Context, trackID string) (map[ArchiveMeasurement]float64, error) {
+	query := formatSQL(`SELECT date,lat,lon,doseRate,countRate,speed FROM markers WHERE trackID=%s AND zoom=0 ORDER BY id DESC`, placeholder(db.Driver, 1))
+	rows, err := db.DB.QueryContext(ctx, query, trackID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	speeds := make(map[ArchiveMeasurement]float64)
+	for rows.Next() {
+		var measurement ArchiveMeasurement
+		var speed float64
+		if err := rows.Scan(&measurement.Date, &measurement.Lat, &measurement.Lon, &measurement.DoseRate, &measurement.CountRate, &speed); err != nil {
+			return nil, err
+		}
+		speeds[measurement] = speed
+	}
+	return speeds, rows.Err()
+}
+
 type SafecastDeviceCandidate struct {
 	TrackID  string
 	SourceID string

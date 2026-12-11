@@ -155,9 +155,11 @@ func (db *Database) SaveEnvironmentRecords(ctx context.Context, kind string, rec
 	})
 }
 
+const environmentMarkerColumns = "id,date,lat,lon,speed,trackID,COALESCE(device_name,''),COALESCE(detector,''),COALESCE(transport,''),altitude,temperature,humidity,COALESCE(original_metadata,'')"
+
 func (db *Database) EnvironmentMarkers(ctx context.Context, track string, afterID int64, limit int) ([]Marker, error) {
 	next := newPlaceholderGenerator(db.Driver)
-	query := "SELECT id,date,lat,lon,speed,trackID,COALESCE(device_name,''),COALESCE(detector,''),COALESCE(transport,''),altitude,temperature,humidity,COALESCE(original_metadata,'') FROM markers WHERE zoom=0 AND id > " + next()
+	query := "SELECT " + environmentMarkerColumns + " FROM markers WHERE zoom=0 AND id > " + next()
 	args := []any{afterID}
 	if track != "" {
 		query += " AND trackID=" + next()
@@ -165,7 +167,7 @@ func (db *Database) EnvironmentMarkers(ctx context.Context, track string, afterI
 	}
 	query += " ORDER BY id LIMIT " + next()
 	args = append(args, limit)
-	return db.queryEnvironmentMarkers(ctx, query, args)
+	return db.queryEnvironmentMarkers(ctx, WorkloadEnvironment, query, args)
 }
 
 func (db *Database) EnvironmentNeighbors(ctx context.Context, marker Marker, radius float64, limit int) ([]Marker, error) {
@@ -173,7 +175,7 @@ func (db *Database) EnvironmentNeighbors(ctx context.Context, marker Marker, rad
 	latitudeDelta := radius / 110000
 	longitudeDelta := environment.LongitudeDelta(marker.Lat, radius)
 	next := newPlaceholderGenerator(db.Driver)
-	query := "SELECT id,date,lat,lon,speed,trackID,COALESCE(device_name,''),COALESCE(detector,''),COALESCE(transport,''),altitude,temperature,humidity,COALESCE(original_metadata,'') FROM markers WHERE zoom=0 AND lat BETWEEN " + next() + " AND " + next()
+	query := "SELECT " + environmentMarkerColumns + " FROM markers WHERE zoom=0 AND lat BETWEEN " + next() + " AND " + next()
 	args := []any{marker.Lat - latitudeDelta, marker.Lat + latitudeDelta}
 	lower, upper := marker.Lon-longitudeDelta, marker.Lon+longitudeDelta
 	switch {
@@ -190,12 +192,12 @@ func (db *Database) EnvironmentNeighbors(ctx context.Context, marker Marker, rad
 	}
 	query += " ORDER BY date DESC,id DESC LIMIT " + next()
 	args = append(args, limit)
-	return db.queryEnvironmentMarkers(ctx, query, args)
+	return db.queryEnvironmentMarkers(ctx, WorkloadEnvironment, query, args)
 }
 
-func (db *Database) queryEnvironmentMarkers(ctx context.Context, query string, args []any) ([]Marker, error) {
+func (db *Database) queryEnvironmentMarkers(ctx context.Context, lane WorkloadKind, query string, args []any) ([]Marker, error) {
 	var markers []Marker
-	err := db.withSerializedConnectionFor(ctx, WorkloadEnvironment, func(boundary context.Context, connection *sql.DB) error {
+	err := db.withSerializedConnectionFor(ctx, lane, func(boundary context.Context, connection *sql.DB) error {
 		rows, err := connection.QueryContext(boundary, query, args...)
 		if err != nil {
 			return err
@@ -218,7 +220,10 @@ func (db *Database) queryEnvironmentMarkers(ctx context.Context, query string, a
 		}
 		return rows.Err()
 	})
-	return markers, err
+	if err != nil {
+		return nil, err
+	}
+	return markers, nil
 }
 
 func decodeOriginal(marker *Marker, raw string, driver string) error {
@@ -303,8 +308,31 @@ func (db *Database) HydrateEnvironment(ctx context.Context, markers []Marker) er
 
 func (db *Database) EnvironmentTrackWindow(ctx context.Context, marker Marker) ([]Marker, error) {
 	next := newPlaceholderGenerator(db.Driver)
-	query := "SELECT id,date,lat,lon,speed,trackID,COALESCE(device_name,''),COALESCE(detector,''),COALESCE(transport,''),altitude,temperature,humidity,COALESCE(original_metadata,'') FROM markers WHERE zoom=0 AND trackID=" + next() + " AND date BETWEEN " + next() + " AND " + next() + " ORDER BY date,id LIMIT 2048"
-	return db.queryEnvironmentMarkers(ctx, query, []any{marker.TrackID, marker.Date - 90, marker.Date + 90})
+	query := "SELECT " + environmentMarkerColumns + " FROM markers WHERE zoom=0 AND trackID=" + next() + " AND date BETWEEN " + next() + " AND " + next() + " ORDER BY date,id LIMIT 2048"
+	return db.queryEnvironmentMarkers(ctx, WorkloadEnvironment, query, []any{marker.TrackID, marker.Date - 90, marker.Date + 90})
+}
+
+// MapMarkerEnvironment resolves the raw measurement represented by a map
+// marker. A zoom aggregate has its own ID but retains the winning point's
+// measurement fields, which make up the raw marker's logical key.
+func (db *Database) MapMarkerEnvironment(ctx context.Context, marker Marker) (environment.Details, error) {
+	next := newPlaceholderGenerator(db.Driver)
+	query := formatSQL(`SELECT %s FROM markers WHERE zoom=0 AND trackID=%s
+AND date=%s AND lat=%s AND lon=%s AND doseRate=%s AND countRate=%s AND speed=%s`,
+		environmentMarkerColumns, next(), next(), next(), next(), next(), next(), next())
+	args := []any{marker.TrackID, marker.Date, marker.Lat, marker.Lon, marker.DoseRate, marker.CountRate, marker.Speed}
+	if marker.ID > 0 {
+		query = formatSQL("%s AND id=%s", query, next())
+		args = append(args, marker.ID)
+	}
+	matches, err := db.queryEnvironmentMarkers(ctx, WorkloadWebRead, formatSQL("%s LIMIT 2", query), args)
+	if err != nil || len(matches) != 1 {
+		return environment.Details{}, err
+	}
+	if err := db.HydrateEnvironment(ctx, matches); err != nil {
+		return environment.Details{}, err
+	}
+	return environment.Value(matches[0].Environmental), nil
 }
 
 func (db *Database) EnvironmentAirborne(ctx context.Context, track string, bounds Bounds, from, to int64, limit int) ([]Marker, error) {

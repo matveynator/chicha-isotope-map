@@ -4,12 +4,38 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 )
 
 func pointer[T any](value T) *T { return &value }
+
+func TestAltitudeForMarkerDistinguishesHeightReferences(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		original Original
+		terrain  Terrain
+		want     MarkerAltitude
+	}{
+		{"below sea level", Original{Altitude: pointer(-2.0), Datum: "MSL"}, Terrain{}, MarkerAltitude{SeaLevel: pointer(-2.0)}},
+		{"ground measurement without terrain", Original{Altitude: pointer(0.0), Datum: "AGL"}, Terrain{}, MarkerAltitude{AboveGround: pointer(0.0)}},
+		{"ground measurement with terrain", Original{Altitude: pointer(63.0), Datum: "AGL"}, Terrain{Ground: pointer(1185.0), Datum: "EGM96"},
+			MarkerAltitude{SeaLevel: pointer(1248.0), AboveGround: pointer(63.0), SeaLevelEstimated: true}},
+		{"unknown reference", Original{Altitude: pointer(120.0)}, Terrain{Ground: pointer(100.0), Datum: "EGM96"},
+			MarkerAltitude{Recorded: pointer(120.0)}},
+		{"missing altitude", Original{}, Terrain{Ground: pointer(100.0), Datum: "EGM96"}, MarkerAltitude{}},
+		{"invalid GPS fix", Original{Altitude: pointer(120.0), Datum: "MSL", Fix: "V"}, Terrain{}, MarkerAltitude{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			details := Details{Original: &test.original, Environment: &Result{Terrain: test.terrain}}
+			if altitude := AltitudeForMarker(details, nil); !reflect.DeepEqual(altitude, test.want) {
+				t.Fatalf("altitude = %+v, want %+v", altitude, test.want)
+			}
+		})
+	}
+}
 
 func TestTerrainPreservesAltitudeAndRequiresCompatibleDatum(t *testing.T) {
 	geoid, err := EGM96()

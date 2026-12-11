@@ -311,36 +311,33 @@ func (db *Database) ResolveTrackMarkerZoom(ctx context.Context, trackID string, 
 		secondPlaceholder,
 	)
 
-	ctx, cancel := queueFriendlyContext(ctx, serializedWaitFloor)
-	defer cancel()
+	var maxZoom sql.NullInt64
+	if err := db.DB.QueryRowContext(ctx, maxAtOrBelowQuery, trackID, requestedZoom).Scan(&maxZoom); err != nil {
+		return requestedZoom, fmt.Errorf("resolve track marker zoom: %w", err)
+	}
+	if maxZoom.Valid && maxZoom.Int64 > 0 {
+		return int(maxZoom.Int64), nil
+	}
 
-	resolvedZoom := requestedZoom
-	err := db.withSerializedConnectionFor(ctx, WorkloadWebRead, func(ctx context.Context, conn *sql.DB) error {
-		var maxZoom sql.NullInt64
-		if err := conn.QueryRowContext(ctx, maxAtOrBelowQuery, trackID, requestedZoom).Scan(&maxZoom); err != nil {
-			if err == sql.ErrNoRows {
-				return nil
-			}
-			return fmt.Errorf("resolve track marker zoom: %w", err)
-		}
-		if maxZoom.Valid && maxZoom.Int64 > 0 {
-			resolvedZoom = int(maxZoom.Int64)
-			return nil
-		}
+	var minZoom sql.NullInt64
+	if err := db.DB.QueryRowContext(ctx, minAboveQuery, trackID, requestedZoom).Scan(&minZoom); err != nil {
+		return requestedZoom, fmt.Errorf("resolve track marker zoom fallback: %w", err)
+	}
+	if minZoom.Valid && minZoom.Int64 > 0 {
+		return int(minZoom.Int64), nil
+	}
+	return requestedZoom, nil
+}
 
-		var minZoom sql.NullInt64
-		if err := conn.QueryRowContext(ctx, minAboveQuery, trackID, requestedZoom).Scan(&minZoom); err != nil {
-			if err == sql.ErrNoRows {
-				return nil
-			}
-			return fmt.Errorf("resolve track marker zoom fallback: %w", err)
-		}
-		if minZoom.Valid && minZoom.Int64 > 0 {
-			resolvedZoom = int(minZoom.Int64)
-		}
-		return nil
-	})
-	return resolvedZoom, err
+// MarkerTrackBounds uses the indexed layer so initial fit does not depend on network delivery.
+func (db *Database) MarkerTrackBounds(ctx context.Context, trackID string, zoom int) (Bounds, bool, error) {
+	query := formatSQL(`SELECT MIN(lat),MIN(lon),MAX(lat),MAX(lon) FROM markers WHERE trackID=%s AND zoom=%s GROUP BY zoom`, placeholder(db.Driver, 1), placeholder(db.Driver, 2))
+	var bounds Bounds
+	err := db.DB.QueryRowContext(ctx, query, trackID, zoom).Scan(&bounds.MinLat, &bounds.MinLon, &bounds.MaxLat, &bounds.MaxLon)
+	if err == sql.ErrNoRows {
+		return Bounds{}, false, nil
+	}
+	return bounds, err == nil, err
 }
 
 // =========================

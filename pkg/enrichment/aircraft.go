@@ -16,6 +16,16 @@ type aircraftCursor struct {
 	ReviewAt int64
 }
 
+// StartAircraft projects cached heights even on installations with external enrichment disabled.
+func StartAircraft(stop <-chan struct{}, db *database.Database, logf func(string, ...any)) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runAircraftSweep(stop, db, logf)
+	}()
+	return done
+}
+
 // The sweep also reconciles tracks whose measurements changed during an
 // interrupted import. Terrain reads here use cached measurements exclusively.
 func runAircraftSweep(stop <-chan struct{}, db *database.Database, logf func(string, ...any)) {
@@ -118,12 +128,23 @@ func classifyAircraftTrack(stop <-chan struct{}, db *database.Database, boundary
 		if err != nil {
 			return err
 		}
+		recovered, err := db.EnvironmentRecords(boundary, "recovered-original", keys, database.WorkloadEnvironment)
+		if err != nil {
+			return err
+		}
 		for index, marker := range markers {
 			var details environment.Details
 			if record := saved[keys[index]]; record != nil {
 				if err := json.Unmarshal(record, &details); err != nil {
 					return fmt.Errorf("decode altitude for %s: %w", track, err)
 				}
+			}
+			if record := recovered[keys[index]]; record != nil {
+				var original environment.Original
+				if err := json.Unmarshal(record, &original); err != nil {
+					return fmt.Errorf("decode recovered altitude for %s: %w", track, err)
+				}
+				details.Original = &original
 			}
 			if aboveAircraftHeight(details, marker.Original) {
 				above++

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -896,7 +897,7 @@ func TestAircraftWebSocketMapAndPlayback(t *testing.T) {
 	if err := store.SaveEnvironmentRecords(t.Context(), "plane-agl", []database.EnvironmentRecord{{Key: "slow-aircraft", Payload: true}}); err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(websocketEnvironmentHandler(store))
+	server := httptest.NewServer(websocketEnvironmentHandler(store, nil))
 	defer server.Close()
 	for _, playback := range []bool{false, true} {
 		endpoint := "ws" + strings.TrimPrefix(server.URL, "http") +
@@ -933,6 +934,211 @@ func TestAircraftWebSocketMapAndPlayback(t *testing.T) {
 		}
 		if !tracks["slow-aircraft"] || tracks["fast-aircraft"] == playback || tracks["walking"] {
 			t.Fatalf("playback=%t: unexpected markers %v", playback, tracks)
+		}
+	}
+}
+
+func TestMarkerAltitudeWebSocketFindsExactRawMeasurement(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "marker-altitude.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+
+	selected := database.Marker{TrackID: "flight", Date: 1700000000, Lat: 45, Lon: 10, Speed: 90, DoseRate: .4, CountRate: 42}
+	neighbour := selected
+	neighbour.DoseRate = .5
+	neighbour.Original = &environment.Original{Altitude: environment.Number("897"), Datum: "MSL"}
+	duplicate := selected
+	duplicate.TrackID = "another-flight"
+	duplicate.Original = neighbour.Original
+	aggregate := selected
+	aggregate.Zoom = 15
+	if err := store.InsertMarkersBulk(t.Context(), nil, []database.Marker{selected, neighbour, duplicate, aggregate}, store.Driver, 100, nil, database.WorkloadUserUpload); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := store.EnvironmentMarkers(t.Context(), "flight", 0, 10)
+	if err != nil || len(raw) != 2 {
+		t.Fatalf("load raw markers: %v, %v", raw, err)
+	}
+	key := database.EnvironmentMarkerKey(raw[0])
+	recovered := environment.Original{Altitude: environment.Number("15"), Datum: "WGS84"}
+	details := environment.Details{Environment: &environment.Result{Terrain: environment.Terrain{Relative: environment.Number("-4")}}}
+	if err := store.SaveEnvironmentRecords(t.Context(), "recovered-original", []database.EnvironmentRecord{{Key: key, Payload: recovered}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveEnvironmentRecords(t.Context(), "measurement", []database.EnvironmentRecord{{Key: key, Payload: details}}); err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(websocketEnvironmentHandler(store, func(environment.Location) *float64 {
+		return environment.Number("15")
+	}))
+	defer server.Close()
+	endpoint := "ws" + strings.TrimPrefix(server.URL, "http") +
+		"?marker_altitude=1&trackID=flight&date=1700000000&lat=45&lon=10&speed=90&countRate=42&doseRate="
+	for _, test := range []struct {
+		name, doseRate string
+		seaLevel       *float64
+		aboveGround    *float64
+		event          string
+	}{
+		{"zoom winner", "0.4", environment.Number("0"), environment.Number("-4"), "altitude"},
+		{"same place and time", "0.5", environment.Number("897"), nil, "altitude"},
+		{"no exact match", "0.3", nil, nil, "altitude"},
+		{"invalid selector", "NaN", nil, nil, "error"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			connection, err := websocket.Dial(endpoint+test.doseRate, "", server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer connection.Close()
+			if err := connection.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			var message environmentMessage
+			if err := websocket.JSON.Receive(connection, &message); err != nil {
+				t.Fatal(err)
+			}
+			if message.Event != test.event {
+				t.Fatalf("unexpected reply %+v", message)
+			}
+			if test.event == "altitude" {
+				want := environment.MarkerAltitude{SeaLevel: test.seaLevel, AboveGround: test.aboveGround, GroundEstimated: test.aboveGround != nil}
+				if message.Altitude == nil || !reflect.DeepEqual(*message.Altitude, want) {
+					t.Fatalf("altitude = %+v, want %+v", message.Altitude, want)
+				}
+			}
+		})
+	}
+}
+
+func TestAtomFastRepairsPreviouslyImportedShortTrack(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "repair.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	boundary := t.Context()
+	oldPoint := database.Marker{TrackID: "existing-archive-track", Date: 1700000000, Lat: 45, Lon: 10, DoseRate: .4, Speed: 19}
+	if err := store.InsertMarkersBulk(boundary, nil, []database.Marker{oldPoint}, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnsureImportHistory(boundary, "atomfast", "1", oldPoint.TrackID, "imported", "", store.Driver); err != nil {
+		t.Fatal(err)
+	}
+	newPoint := oldPoint
+	newPoint.Date++
+	catalog := []archiveTrack{{ID: "1", Updated: time.Now(), ExpectedPoints: 3}}
+	downloads := 0
+	feed := archiveFeed{db: store, source: "AtomFast", overlap: true,
+		fetch: func(context.Context, int) ([]archiveTrack, error) { return catalog, nil },
+		load: func(context.Context, archiveTrack) ([]database.Marker, error) {
+			downloads++
+			return []database.Marker{oldPoint, newPoint}, nil // One catalog entry was invalid.
+		},
+		attach: func(context.Context, archiveTrack, string) error { return nil },
+	}
+	stop := make(chan struct{})
+	for range 2 {
+		if err := feed.sync(stop); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count, err := store.EnvironmentTrackMarkerCount(boundary, oldPoint.TrackID)
+	if err != nil || count != 2 || downloads != 1 {
+		t.Fatalf("raw points = %d, downloads = %d, error = %v", count, downloads, err)
+	}
+}
+
+func TestTrackPlaybackReleasesConnectionBeforeSendingPage(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "playback.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	store.DB.SetMaxOpenConns(1)
+	markers := make([]database.Marker, 270)
+	for index := range markers {
+		markers[index] = database.Marker{TrackID: "stream", Zoom: 12, Date: 1700000000, Lat: 45, Lon: 10, DoseRate: .1 + float64(index)/1000}
+	}
+	if err := store.InsertMarkersBulk(t.Context(), nil, markers, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+		t.Fatal(err)
+	}
+	boundary, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	stream, failures := store.StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(boundary, 12, 44, 9, 46, 11, 0, 0, nil, store.Driver)
+	select {
+	case first, ok := <-stream:
+		if !ok || first.ID == 0 {
+			t.Fatal("first playback point missing")
+		}
+	case <-boundary.Done():
+		t.Fatal(boundary.Err())
+	}
+	if _, ok, err := store.MarkerTrackBounds(boundary, "stream", 12); err != nil || !ok {
+		t.Fatalf("stalled playback retained the read connection: %v", err)
+	}
+	count := 1
+	for range stream {
+		count++
+	}
+	if err := <-failures; err != nil || count != len(markers) {
+		t.Fatalf("playback points = %d, want %d, error = %v", count, len(markers), err)
+	}
+}
+
+func TestConcurrentInitialTrackStreamsReleaseDatabaseConnections(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "initial-map.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	store.DB.SetMaxOpenConns(1)
+	oldDB := db
+	db = store
+	defer func() { db = oldDB }()
+	raw := database.Marker{TrackID: "track", Date: 1700000000, Lat: 45, Lon: 10, DoseRate: .4}
+	display := raw
+	display.Zoom = 12
+	if err := store.InsertMarkersBulk(t.Context(), nil, []database.Marker{raw, display}, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+		t.Fatal(err)
+	}
+	boundary, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	const requests = 12
+	responses := make(chan string, requests)
+	for range requests {
+		go func() {
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodGet, "/stream_markers?trackID=track&initialTrack=1&zoom=10&minLat=44&maxLat=46&minLon=9&maxLon=11&realtime=0", nil)
+			streamMarkersHandler(recorder, request.WithContext(boundary))
+			responses <- recorder.Body.String()
+		}()
+	}
+	for range requests {
+		body := <-responses
+		bounds := strings.Index(body, "event: bounds")
+		marker := strings.Index(body, `"trackID":"track"`)
+		if bounds < 0 || marker <= bounds || !strings.Contains(body, "event: done\ndata: end") {
+			t.Errorf("incomplete or unordered initial stream: %q", body)
 		}
 	}
 }

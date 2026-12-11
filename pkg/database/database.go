@@ -748,6 +748,7 @@ func desiredIndexesPortable(dbType string) []struct{ name, sql string } {
 		// PostgreSQL: primary composite indexes that accelerate map/bounds queries.
 		return []struct{ name, sql string }{
 			{"idx_markers_environment_id", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_markers_environment_id ON markers (zoom,id)`},
+			{"idx_analytics_fingerprint_seen", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_analytics_fingerprint_seen ON analytics_sessions (fingerprint,last_seen_at DESC)`},
 			// 1) Composite first — biggest wins for rendering/bounds
 			{"idx_markers_zoom_bounds",
 				`CREATE INDEX IF NOT EXISTS idx_markers_zoom_bounds ON markers (zoom, lat, lon)`},
@@ -802,6 +803,7 @@ func desiredIndexesPortable(dbType string) []struct{ name, sql string } {
 		// SQLite/Chai: keep a UNIQUE index (no table-level UNIQUE constraint there).
 		return []struct{ name, sql string }{
 			{"idx_markers_environment_id", `CREATE INDEX IF NOT EXISTS idx_markers_environment_id ON markers (zoom,id)`},
+			{"idx_analytics_fingerprint_seen", `CREATE INDEX IF NOT EXISTS idx_analytics_fingerprint_seen ON analytics_sessions (fingerprint,last_seen_at DESC)`},
 			{"idx_markers_unique",
 				`CREATE UNIQUE INDEX IF NOT EXISTS idx_markers_unique ON markers (doseRate, date, lon, lat, countRate, zoom, speed, trackID)`},
 			{"idx_markers_zoom_bounds",
@@ -3007,8 +3009,6 @@ func (db *Database) StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		jobCtx, cancel := queueFriendlyContext(ctx, serializedWaitFloor)
-		defer cancel()
 
 		var (
 			sb   strings.Builder
@@ -3037,31 +3037,16 @@ func (db *Database) StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 
 		appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft)
 
-		err := db.withSerializedConnectionFor(jobCtx, WorkloadWebRead, func(runCtx context.Context, conn *sql.DB) error {
-			// Query track order first, then stream each track in date order to keep SQL flat and fast.
-			whereClause := sb.String()
-			baseArgs := args
-			trackOrderQuery := formatSQL(`SELECT trackID, MIN(date) AS start_date
-                              FROM markers WHERE %s
-                              GROUP BY trackID
-                              ORDER BY start_date, trackID;`, whereClause)
-			orderRows, err := conn.QueryContext(runCtx, trackOrderQuery, baseArgs...)
-			if err != nil {
-				return fmt.Errorf("query track order: %w", err)
-			}
-			defer orderRows.Close()
-
-			for orderRows.Next() {
-				var (
-					trackID   string
-					startDate int64
-				)
-				if err := orderRows.Scan(&trackID, &startDate); err != nil {
-					return fmt.Errorf("scan track order: %w", err)
-				}
-				_ = startDate
-
-				query := formatSQL(`SELECT id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,
+		where := sb.String()
+		trackIDs, err := db.playbackTrackOrder(ctx, where, args)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		const pageSize = 256
+		trackArgs := append(append([]any(nil), args...), "")
+		trackPlaceholder := placeholder(dbType, len(trackArgs))
+		baseQuery := formatSQL(`SELECT id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,
                                      COALESCE(altitude, 0) AS altitude,
                                      COALESCE(detector, '') AS detector,
                                      COALESCE(radiation, '') AS radiation,
@@ -3072,45 +3057,79 @@ func (db *Database) StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
                                      COALESCE(device_name, '') AS device_name,
                                      COALESCE(tube, '') AS tube,
                                      COALESCE(country, '') AS country
-                              FROM markers WHERE %s AND trackID = %s
-                              ORDER BY date;`, whereClause, placeholder(dbType, len(baseArgs)+1))
-				perTrackArgs := append(append([]interface{}{}, baseArgs...), trackID)
-				rows, err := conn.QueryContext(runCtx, query, perTrackArgs...)
+                              FROM markers WHERE %s AND trackID = %s`, where, trackPlaceholder)
+		firstPage := formatSQL("%s ORDER BY date, id LIMIT %d", baseQuery, pageSize)
+		date1 := placeholder(dbType, len(trackArgs)+1)
+		date2 := placeholder(dbType, len(trackArgs)+2)
+		id := placeholder(dbType, len(trackArgs)+3)
+		nextPage := formatSQL("%s AND (date > %s OR (date = %s AND id > %s)) ORDER BY date, id LIMIT %d", baseQuery, date1, date2, id, pageSize)
+		for _, trackID := range trackIDs {
+			trackArgs[len(trackArgs)-1] = trackID
+			query, pageArgs := firstPage, trackArgs
+			for {
+				page, err := db.playbackMarkerPage(ctx, query, pageArgs)
 				if err != nil {
-					return fmt.Errorf("query markers: %w", err)
+					errCh <- err
+					return
 				}
-				for rows.Next() {
-					var m Marker
-					if err := rows.Scan(&m.ID, &m.DoseRate, &m.Date, &m.Lon, &m.Lat,
-						&m.CountRate, &m.Zoom, &m.Speed, &m.TrackID,
-						&m.Altitude, &m.Detector, &m.Radiation, &m.Temperature, &m.Humidity,
-						&m.DeviceID, &m.Transport, &m.DeviceName, &m.Tube, &m.Country); err != nil {
-						return errors.Join(fmt.Errorf("scan markers: %w", err), rows.Close())
-					}
+				for _, marker := range page {
 					select {
-					case out <- m:
-					case <-runCtx.Done():
-						return errors.Join(runCtx.Err(), rows.Close())
+					case out <- marker:
+					case <-ctx.Done():
+						errCh <- ctx.Err()
+						return
 					}
 				}
-				if err := rows.Err(); err != nil {
-					return errors.Join(fmt.Errorf("iterate markers: %w", err), rows.Close())
+				if len(page) < pageSize {
+					break
 				}
-				if err := rows.Close(); err != nil {
-					return fmt.Errorf("close markers: %w", err)
-				}
+				last := page[len(page)-1]
+				query, pageArgs = nextPage, append(trackArgs, last.Date, last.Date, last.ID)
 			}
-			if err := orderRows.Err(); err != nil {
-				return fmt.Errorf("iterate track order: %w", err)
-			}
-			return nil
-		})
-		if err != nil {
-			errCh <- err
 		}
 	}()
 
 	return out, errCh
+}
+
+func (db *Database) playbackTrackOrder(ctx context.Context, where string, args []any) ([]string, error) {
+	query := formatSQL(`SELECT trackID, MIN(date) AS start_date FROM markers WHERE %s
+GROUP BY trackID ORDER BY start_date, trackID`, where)
+	rows, err := db.DB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query track order: %w", err)
+	}
+	defer rows.Close()
+	var trackIDs []string
+	for rows.Next() {
+		var trackID string
+		var startDate int64
+		if err := rows.Scan(&trackID, &startDate); err != nil {
+			return nil, fmt.Errorf("scan track order: %w", err)
+		}
+		trackIDs = append(trackIDs, trackID)
+	}
+	return trackIDs, rows.Err()
+}
+
+// A reader never holds a cursor or a serialized workload slot while the peer drains a page.
+func (db *Database) playbackMarkerPage(ctx context.Context, query string, args []any) ([]Marker, error) {
+	rows, err := db.DB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query playback markers: %w", err)
+	}
+	defer rows.Close()
+	var page []Marker
+	for rows.Next() {
+		var m Marker
+		if err := rows.Scan(&m.ID, &m.DoseRate, &m.Date, &m.Lon, &m.Lat,
+			&m.CountRate, &m.Zoom, &m.Speed, &m.TrackID, &m.Altitude, &m.Detector, &m.Radiation,
+			&m.Temperature, &m.Humidity, &m.DeviceID, &m.Transport, &m.DeviceName, &m.Tube, &m.Country); err != nil {
+			return nil, fmt.Errorf("scan playback markers: %w", err)
+		}
+		page = append(page, m)
+	}
+	return page, rows.Err()
 }
 
 // ------------------------------------------------------------------
