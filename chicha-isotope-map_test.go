@@ -1313,7 +1313,14 @@ func TestRepeatedRawUploadRepairsExistingTrack(t *testing.T) {
 	if err := store.HydrateEnvironment(t.Context(), markers); err != nil {
 		t.Fatal(err)
 	}
-	if environment.Value(markers[0].Environmental.Original.Altitude) != 510 {
-		t.Fatal("existing sample did not gain altitude")
+	for _, marker := range markers {
+		if !marker.AltitudeValid || marker.Altitude != 510 ||
+			environment.Value(marker.Environmental.Original.Altitude) != 510 {
+			t.Fatalf("existing sample %d did not gain altitude", marker.ID)
+		}
+	}
+	_, queuedTrack, after, err := store.NextTrackRefresh(t.Context())
+	if err != nil || queuedTrack != "original" || after != 0 {
+		t.Fatalf("reimport must queue the existing track from its first point: %s %d %v", queuedTrack, after, err)
 	}
 }
