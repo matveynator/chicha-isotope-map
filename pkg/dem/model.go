@@ -19,7 +19,7 @@ const Help = "Digital elevation model (DEM). Estimated disk space for the comple
 	"  srtm90        SRTM 90 m (default; ~12-20 GB)\n" +
 	"  srtm30        SRTM GL1 30 m (~70-380 GB)\n" +
 	"  copernicus30  Copernicus GLO-30 public (~600 GB)\n" +
-	"  aster30       ASTER GDEM 30 m (~380 GB; NASA Earthdata token required)"
+	"  aster30       ASTER GDEM 30 m (~320-380 GB; NASA Earthdata token required)"
 
 func ParseModel(name string) (Model, error) {
 	switch Model(strings.ToLower(strings.TrimSpace(name))) {
@@ -63,8 +63,6 @@ func tileFilename(name string, model Model) string {
 	switch model {
 	case SRTM90:
 		return name+".hgt.zip"
-	case ASTER30:
-		return name+".zip"
 	default:
 		return name+".tif"
 	}
