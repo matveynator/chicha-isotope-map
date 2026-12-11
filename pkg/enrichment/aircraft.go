@@ -65,7 +65,7 @@ func StartAircraft(stop <-chan struct{}, db *database.Database, requests <-chan 
 // The sweep also reconciles tracks whose measurements changed during an
 // interrupted import. Terrain reads here use cached measurements exclusively.
 func aircraftSweepPage(stop <-chan struct{}, db *database.Database, boundary context.Context) (time.Duration, error) {
-	const cursorKey = "v1"
+	const cursorKey = "v2"
 	records, err := db.EnvironmentRecords(boundary, "plane-sweep", []string{cursorKey}, database.WorkloadEnvironment)
 	if err != nil {
 		return 0, err
@@ -123,7 +123,9 @@ func classifyAircraftTrack(stop <-chan struct{}, db *database.Database, boundary
 	if err != nil {
 		return err
 	}
-	minimum := total - total/10
+	// More than four fifths of all raw measurements must exceed ten metres.
+	// Missing heights count against qualification, and exactly 80% is not enough.
+	minimum := total - (total+4)/5 + 1
 	var after, above, checked int64
 	for above < minimum && checked-above <= total-minimum {
 		select {
