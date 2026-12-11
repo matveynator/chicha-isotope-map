@@ -1921,6 +1921,7 @@ body, html {
 
         .track-marker-bubble {
           --track-marker-dose-number-size: 17.25px;
+          --track-marker-hazard-dose-number-size: 15.5px;
           --marker-level-color: #2fa344;
           --track-marker-text: #263142;
           --track-marker-muted: rgba(38, 49, 66, 0.76);
@@ -1976,7 +1977,7 @@ body, html {
 
         .track-marker-label {
           margin: 0 0 -1px;
-          font-size: 7px;
+          font-size: var(--track-marker-hazard-dose-number-size);
           line-height: 1;
           color: var(--track-marker-muted);
         }
@@ -1993,7 +1994,7 @@ body, html {
         .track-marker-secondary {
           margin-top: 0;
           white-space: nowrap;
-          font-size: 12px;
+          font-size: 11px;
           font-weight: 400;
           line-height: 1.04;
           color: var(--track-marker-text);
@@ -2002,6 +2003,10 @@ body, html {
         .track-marker-dose-number {
           font-size: var(--track-marker-dose-number-size);
           font-weight: 700;
+        }
+
+        .track-marker-secondary .track-marker-dose-number {
+          font-size: var(--track-marker-hazard-dose-number-size);
         }
 
         .track-marker-dose-unit {
@@ -2347,6 +2352,7 @@ body, html {
         @media (max-width: 480px) {
           .track-marker-bubble {
             --track-marker-dose-number-size: 14.95px;
+            --track-marker-hazard-dose-number-size: 13.45px;
             grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
             gap: 3px;
             padding: 6px 6px 6px 8px;
@@ -2358,7 +2364,7 @@ body, html {
           }
 
           .track-marker-secondary {
-            font-size: 11px;
+            font-size: 10px;
           }
 
           .track-marker-symbol {
