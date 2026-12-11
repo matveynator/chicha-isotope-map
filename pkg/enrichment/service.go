@@ -158,7 +158,7 @@ func Start(stop <-chan struct{}, db *database.Database, cfg Config) <-chan struc
 					continue
 				default:
 				}
-				result := refreshTrackPage(request.Stop, db, cfg, weatherJobs, terrainJobs, request.Track, request.After)
+				result := refreshTrackPage(request.Stop, db, cfg, weatherJobs, terrainJobs, request.Track, request.After, false)
 				select {
 				case <-stop:
 					return
@@ -170,7 +170,7 @@ func Start(stop <-chan struct{}, db *database.Database, cfg Config) <-chan struc
 				if !time.Now().Before(pendingRetry) && tick%2 == 1 {
 					key, track, after, err := db.NextTrackRefresh(context.Background())
 					if err == nil && key != "" {
-						result := refreshTrackPage(stop, db, cfg, weatherJobs, terrainJobs, track, after)
+						result := refreshTrackPage(stop, db, cfg, weatherJobs, terrainJobs, track, after, cfg.DEM != nil)
 						err = result.Err
 						if err == nil {
 							if result.Complete {
@@ -200,8 +200,12 @@ func Start(stop <-chan struct{}, db *database.Database, cfg Config) <-chan struc
 	return done
 }
 
-func refreshTrackPage(stop <-chan struct{}, db *database.Database, cfg Config, weatherJobs chan<- weatherJob, terrainJobs chan<- terrainJob, track string, after int64) RefreshResult {
-	markers, err := db.EnvironmentMarkers(context.Background(), track, after, 24)
+func refreshTrackPage(stop <-chan struct{}, db *database.Database, cfg Config, weatherJobs chan<- weatherJob, terrainJobs chan<- terrainJob, track string, after int64, terrainOnly bool) RefreshResult {
+	limit := 24
+	if terrainOnly {
+		limit = 100
+	}
+	markers, err := db.EnvironmentMarkers(context.Background(), track, after, limit)
 	if err != nil {
 		return RefreshResult{After: after, Err: err}
 	}
@@ -223,13 +227,13 @@ func refreshTrackPage(stop <-chan struct{}, db *database.Database, cfg Config, w
 		}
 		return RefreshResult{After: after, Complete: err == nil, Err: err}
 	}
-	if err := refreshObservations(stop, db, cfg, weatherJobs, terrainJobs, markers, time.Now().UTC(), true); err != nil {
+	if err := refreshObservations(stop, db, cfg, weatherJobs, terrainJobs, markers, time.Now().UTC(), true, terrainOnly); err != nil {
 		return RefreshResult{After: after, Err: err}
 	}
 	return RefreshResult{After: markers[len(markers)-1].ID}
 }
 
-func refreshObservations(stop <-chan struct{}, db *database.Database, cfg Config, weatherJobs chan<- weatherJob, terrainJobs chan<- terrainJob, markers []database.Marker, now time.Time, recheckWeather bool) error {
+func refreshObservations(stop <-chan struct{}, db *database.Database, cfg Config, weatherJobs chan<- weatherJob, terrainJobs chan<- terrainJob, markers []database.Marker, now time.Time, recheckWeather, terrainOnly bool) error {
 	boundary := context.Background()
 	terrain, terrainErr := pageTerrain(stop, db, cfg, terrainJobs, markers, now)
 	details, err := getDetails(db, markers)
@@ -260,6 +264,9 @@ func refreshObservations(stop <-chan struct{}, db *database.Database, cfg Config
 	}
 	if err := saveDetails(db, markers, details); err != nil {
 		return err
+	}
+	if terrainOnly {
+		return terrainErr
 	}
 	// Publish elevation before contacting the optional weather provider.
 	weather, weatherErr := pageWeather(stop, db, cfg, weatherJobs, markers, now, recheckWeather)
@@ -331,7 +338,7 @@ func processPage(stop <-chan struct{}, db *database.Database, cfg Config, weathe
 	if cfg.Recover != nil {
 		recoverPage(db, cfg, markers, now)
 	}
-	if err := refreshObservations(stop, db, cfg, weatherJobs, terrainJobs, markers, now, false); err != nil {
+	if err := refreshObservations(stop, db, cfg, weatherJobs, terrainJobs, markers, now, false, false); err != nil {
 		return deferProviderRetry(db, state, now, err)
 	}
 	next := *state
