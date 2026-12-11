@@ -18,16 +18,21 @@ import (
 
 const progressKind = "track-sync"
 
+// Restart older checkpoints because they may have skipped weather enrichment.
+const progressVersion = "v3"
+
 // Progress identifies the completed prefix and the last durable marker page.
 type Progress struct {
 	Upper, Total, Completed, After int64
 	Through, Track                 string
 	Recovered, Finished            bool
 	RetryAt                        time.Time
+	DEM                            string `json:"dem,omitempty"`
 }
 
 type Runner struct {
 	DB      *database.Database
+	DEM     string
 	Refresh chan<- enrichment.RefreshRequest
 	Recover func(<-chan struct{}, string) error
 	Link    func(context.Context, string, string, string) error
@@ -35,18 +40,22 @@ type Runner struct {
 
 func (runner Runner) Progress(ctx context.Context) (Progress, error) {
 	var progress Progress
-	records, err := runner.DB.EnvironmentRecords(ctx, progressKind, []string{"v1"}, database.WorkloadEnvironment)
+	records, err := runner.DB.EnvironmentRecords(ctx, progressKind, []string{progressVersion}, database.WorkloadEnvironment)
 	if err != nil {
 		return progress, err
 	}
-	if record := records["v1"]; record != nil {
+	if record := records[progressVersion]; record != nil {
 		err = json.Unmarshal(record, &progress)
+	}
+	if err == nil && progress.DEM != runner.DEM {
+		progress = Progress{}
 	}
 	return progress, err
 }
 
 func (runner Runner) save(ctx context.Context, progress Progress) error {
-	return runner.DB.SaveEnvironmentRecords(ctx, progressKind, []database.EnvironmentRecord{{Key: "v1", Payload: progress}})
+	progress.DEM = runner.DEM
+	return runner.DB.SaveEnvironmentRecords(ctx, progressKind, []database.EnvironmentRecord{{Key: progressVersion, Payload: progress}})
 }
 
 func (runner Runner) pause(ctx context.Context, stop <-chan struct{}, progress *Progress, out io.Writer, operation string, failure error) error {
@@ -144,7 +153,7 @@ func (runner Runner) Run(stop <-chan struct{}, mode string, out io.Writer) error
 		}
 		return err
 	}
-	if time.Now().Before(progress.RetryAt) {
+	if mode != "restart" && time.Now().Before(progress.RetryAt) {
 		if _, err := fmt.Fprintf(out, "Следующая попытка после %s.\n", progress.RetryAt.Local().Format(time.RFC3339)); err != nil {
 			return err
 		}

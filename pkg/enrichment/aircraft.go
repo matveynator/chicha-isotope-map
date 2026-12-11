@@ -65,7 +65,7 @@ func StartAircraft(stop <-chan struct{}, db *database.Database, requests <-chan 
 // The sweep also reconciles tracks whose measurements changed during an
 // interrupted import. Terrain reads here use cached measurements exclusively.
 func aircraftSweepPage(stop <-chan struct{}, db *database.Database, boundary context.Context) (time.Duration, error) {
-	const cursorKey = "v1"
+	const cursorKey = "v2"
 	records, err := db.EnvironmentRecords(boundary, "plane-sweep", []string{cursorKey}, database.WorkloadEnvironment)
 	if err != nil {
 		return 0, err
@@ -101,7 +101,7 @@ func aircraftSweepPage(stop <-chan struct{}, db *database.Database, boundary con
 	return time.Second, err
 }
 
-func aboveAircraftHeight(details environment.Details, original *environment.Original) bool {
+func aircraftHeight(details environment.Details, original *environment.Original) *float64 {
 	altitude := environment.Value(details.Environment).Relative
 	if details.Original != nil {
 		original = details.Original
@@ -110,7 +110,10 @@ func aboveAircraftHeight(details environment.Details, original *environment.Orig
 		original.Fix != "V" && original.Fix != "none" && (original.FixQuality == nil || *original.FixQuality > 0) {
 		altitude = original.Altitude
 	}
-	return altitude != nil && *altitude > 10 && !math.IsInf(*altitude, 0)
+	if altitude == nil || math.IsNaN(*altitude) || math.IsInf(*altitude, 0) {
+		return nil
+	}
+	return altitude
 }
 
 func classifyAircraftTrack(stop <-chan struct{}, db *database.Database, boundary context.Context, track string) error {
@@ -123,9 +126,11 @@ func classifyAircraftTrack(stop <-chan struct{}, db *database.Database, boundary
 	if err != nil {
 		return err
 	}
-	minimum := total - total/10
-	var after, above, checked int64
-	for above < minimum && checked-above <= total-minimum {
+	// More than four fifths of all raw measurements must exceed ten metres.
+	// Missing heights count against qualification, and exactly 80% is not enough.
+	minimum := total - (total+4)/5 + 1
+	var after, above, known, checked int64
+	for {
 		select {
 		case <-stop:
 			return context.Canceled
@@ -164,20 +169,35 @@ func classifyAircraftTrack(stop <-chan struct{}, db *database.Database, boundary
 				}
 				details.Original = &original
 			}
-			if aboveAircraftHeight(details, marker.Original) {
-				above++
+			if height := aircraftHeight(details, marker.Original); height != nil {
+				known++
+				if *height > 10 {
+					above++
+				}
 			}
 		}
 		checked += int64(len(markers))
 		after = markers[len(markers)-1].ID
+		// Stop once the outcome is mathematically fixed. If no heights are
+		// known yet, keep looking to distinguish unknown from reviewed ground.
+		if above >= minimum || (known > 0 && above+total-checked < minimum) {
+			break
+		}
 	}
-	qualifies := total > 0 && above >= minimum
+	var classification any
+	if known > 0 {
+		classification = total > 0 && above >= minimum
+	}
 	previous, err := db.EnvironmentRecords(boundary, "plane-agl", []string{track}, database.WorkloadEnvironment)
 	if err != nil {
 		return err
 	}
-	if (string(previous[track]) == "true") == qualifies {
+	encoded, err := json.Marshal(classification)
+	if err != nil {
+		return err
+	}
+	if string(previous[track]) == string(encoded) {
 		return nil
 	}
-	return db.SaveEnvironmentRecords(boundary, "plane-agl", []database.EnvironmentRecord{{Key: track, Payload: qualifies}})
+	return db.SaveEnvironmentRecords(boundary, "plane-agl", []database.EnvironmentRecord{{Key: track, Payload: classification}})
 }

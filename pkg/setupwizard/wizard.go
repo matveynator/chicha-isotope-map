@@ -31,6 +31,8 @@ type Defaults struct {
 	PGPassword   string
 	PGDatabase   string
 	SafecastLive bool
+	DEM string
+	DEMSet bool `json:"-"`
 	ArchivePath  string
 	ImportEnable bool
 	ImportTGZURL string
@@ -271,6 +273,12 @@ func existingDefaults(defaults Defaults) (Defaults, error) {
 	defaults.SupportEmail = defaultOr(defaults.SupportEmail, stored.SupportEmail)
 	defaults.ArchivePath = defaultOr(defaults.ArchivePath, stored.ArchivePath)
 	defaults.SafecastLive = defaults.SafecastLive || stored.SafecastLive
+	if !defaults.DEMSet {
+		defaults.DEM = stored.DEM
+	}
+	if defaults.DEM == "" {
+		defaults.DEM = "srtm90"
+	}
 	return defaults, nil
 }
 

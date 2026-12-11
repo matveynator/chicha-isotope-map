@@ -152,6 +152,27 @@ func TestAircraftTrackAltitudeProjection(t *testing.T) {
 		}
 	}
 	assertPlane(10)
+	// Exactly eight of ten points above ten metres is not an aircraft track.
 	markHeight(8, "10")
 	assertPlane(0)
+	markHeight(9, "10.1")
+	assertPlane(10)
+
+	// A reviewed ground track cannot appear in the aircraft layer by speed alone.
+	if err := store.SaveEnvironmentRecords(boundary, "plane-agl", []database.EnvironmentRecord{{Key: "speed-aircraft", Payload: false}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		selection database.AircraftSelection
+		speeds []database.SpeedRange
+		want int
+	}{
+		{database.AircraftInclude, []database.SpeedRange{{Min: 70, Max: 1000}}, 10},
+		{database.AircraftExclude, []database.SpeedRange{{Min: 7, Max: 70}}, 1},
+	} {
+		markers, err := store.GetMarkersByZoomBoundsSpeed(boundary, 0, 44, 9, 46, 13, 0, 0, test.speeds, store.Driver, test.selection)
+		if err != nil || len(markers) != test.want {
+			t.Fatalf("reviewed ground filter: got %d want %d, error %v", len(markers), test.want, err)
+		}
+	}
 }

@@ -748,6 +748,10 @@ func desiredIndexesPortable(dbType string) []struct{ name, sql string } {
 		// PostgreSQL: primary composite indexes that accelerate map/bounds queries.
 		return []struct{ name, sql string }{
 			{"idx_markers_environment_id", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_markers_environment_id ON markers (zoom,id)`},
+			{"idx_markers_raw_track_id", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_markers_raw_track_id ON markers (trackID,id) WHERE zoom=0`},
+			{"idx_environment_pending_refresh_cover", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_environment_pending_refresh_cover ON environment_records (kind,record_key,payload) WHERE kind='track-refresh' AND payload<>'-1'`},
+			{"idx_environment_plane_agl", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_environment_plane_agl ON environment_records (payload,record_key) WHERE kind='plane-agl'`},
+			{"idx_environment_plane_confirmed", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_environment_plane_confirmed ON environment_records (payload,record_key) WHERE kind='plane-confirmed'`},
 			{"idx_analytics_fingerprint_seen", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_analytics_fingerprint_seen ON analytics_sessions (fingerprint,last_seen_at DESC)`},
 			// 1) Composite first — biggest wins for rendering/bounds
 			{"idx_markers_zoom_bounds",
@@ -802,8 +806,19 @@ func desiredIndexesPortable(dbType string) []struct{ name, sql string } {
 		}
 
 	case "sqlite", "chai":
-		// SQLite/Chai: keep a UNIQUE index (no table-level UNIQUE constraint there).
-		return []struct{ name, sql string }{
+		// SQLite uses small partial indexes; Chai retains portable composite indexes.
+		var backgroundIndexes []struct{ name, sql string }
+		if low == "sqlite" {
+			backgroundIndexes = append(backgroundIndexes,
+				struct{ name, sql string }{"idx_markers_raw_track_id", `CREATE INDEX IF NOT EXISTS idx_markers_raw_track_id ON markers (trackID,id) WHERE zoom=0`},
+				struct{ name, sql string }{"idx_environment_pending_refresh_cover", `CREATE INDEX IF NOT EXISTS idx_environment_pending_refresh_cover ON environment_records (kind,record_key,payload) WHERE kind='track-refresh' AND payload<>'-1'`},
+				struct{ name, sql string }{"idx_environment_plane_agl", `CREATE INDEX IF NOT EXISTS idx_environment_plane_agl ON environment_records (payload,record_key) WHERE kind='plane-agl'`},
+				struct{ name, sql string }{"idx_environment_plane_confirmed", `CREATE INDEX IF NOT EXISTS idx_environment_plane_confirmed ON environment_records (payload,record_key) WHERE kind='plane-confirmed'`},
+			)
+		} else {
+			backgroundIndexes = append(backgroundIndexes, struct{ name, sql string }{"idx_markers_raw_track_id", `CREATE INDEX IF NOT EXISTS idx_markers_raw_track_id ON markers (trackID,zoom,id)`})
+		}
+		return append(backgroundIndexes, []struct{ name, sql string }{
 			{"idx_markers_environment_id", `CREATE INDEX IF NOT EXISTS idx_markers_environment_id ON markers (zoom,id)`},
 			{"idx_analytics_fingerprint_seen", `CREATE INDEX IF NOT EXISTS idx_analytics_fingerprint_seen ON analytics_sessions (fingerprint,last_seen_at DESC)`},
 			{"idx_markers_unique",
@@ -853,7 +868,7 @@ func desiredIndexesPortable(dbType string) []struct{ name, sql string } {
 				`CREATE INDEX IF NOT EXISTS idx_realtime_device_fetched_desc ON realtime_measurements (device_id, fetched_at DESC)`},
 			{"idx_realtime_bounds",
 				`CREATE INDEX IF NOT EXISTS idx_realtime_bounds ON realtime_measurements (lat, lon, fetched_at)`},
-		}
+		}...)
 
 	case "clickhouse":
 		// MergeTree handles ordering internally; explicit secondary indexes are unnecessary here.
@@ -2980,7 +2995,7 @@ func (db *Database) GetMarkersByZoomBoundsSpeed(
 		args = append(args, dateTo)
 	}
 
-	appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft)
+	appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft, wideMarkerViewport(minLat, minLon, maxLat, maxLon))
 
 	return db.queryMarkers(ctx, sb.String(), args, dbType, WorkloadWebRead)
 }
@@ -3039,7 +3054,9 @@ func (db *Database) StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 			args = append(args, dateTo)
 		}
 
-		appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft)
+		baseWhere := sb.String()
+		baseArgs := append([]any(nil), args...)
+		appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft, wideMarkerViewport(minLat, minLon, maxLat, maxLon))
 
 		where := sb.String()
 		trackIDs, err := db.playbackTrackOrder(ctx, where, args)
@@ -3048,9 +3065,23 @@ func (db *Database) StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 			return
 		}
 		const pageSize = 256
-		trackArgs := append(append([]any(nil), args...), "")
-		trackPlaceholder := placeholder(dbType, len(trackArgs))
-		baseQuery := formatSQL(`SELECT id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,
+		const transportBatchSize = 100
+		var statuses map[string]AircraftStatus
+		for trackIndex, trackID := range trackIDs {
+			if trackIndex%transportBatchSize == 0 {
+				statuses, err = db.TrackAircraftStatuses(ctx, trackIDs[trackIndex:min(trackIndex+transportBatchSize, len(trackIDs))])
+				if err != nil {
+					errCh <- err
+					return
+				}
+			}
+			var trackWhere strings.Builder
+			trackWhere.WriteString(baseWhere)
+			trackArgs := append([]any(nil), baseArgs...)
+			appendPlaybackTrackSpeedFilter(&trackWhere, &trackArgs, speedRanges, dbType, aircraft, statuses[trackID])
+			trackArgs = append(trackArgs, trackID)
+			trackPlaceholder := placeholder(dbType, len(trackArgs))
+			baseQuery := formatSQL(`SELECT id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,
                                      COALESCE(altitude, 0) AS altitude,
                                      COALESCE(detector, '') AS detector,
                                      COALESCE(radiation, '') AS radiation,
@@ -3061,14 +3092,12 @@ func (db *Database) StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
                                      COALESCE(device_name, '') AS device_name,
                                      COALESCE(tube, '') AS tube,
                                      COALESCE(country, '') AS country
-                              FROM markers WHERE %s AND trackID = %s`, where, trackPlaceholder)
-		firstPage := formatSQL("%s ORDER BY date, id LIMIT %d", baseQuery, pageSize)
-		date1 := placeholder(dbType, len(trackArgs)+1)
-		date2 := placeholder(dbType, len(trackArgs)+2)
-		id := placeholder(dbType, len(trackArgs)+3)
-		nextPage := formatSQL("%s AND (date > %s OR (date = %s AND id > %s)) ORDER BY date, id LIMIT %d", baseQuery, date1, date2, id, pageSize)
-		for _, trackID := range trackIDs {
-			trackArgs[len(trackArgs)-1] = trackID
+                              FROM markers WHERE %s AND trackID = %s`, trackWhere.String(), trackPlaceholder)
+			firstPage := formatSQL("%s ORDER BY date, id LIMIT %d", baseQuery, pageSize)
+			date1 := placeholder(dbType, len(trackArgs)+1)
+			date2 := placeholder(dbType, len(trackArgs)+2)
+			id := placeholder(dbType, len(trackArgs)+3)
+			nextPage := formatSQL("%s AND (date > %s OR (date = %s AND id > %s)) ORDER BY date, id LIMIT %d", baseQuery, date1, date2, id, pageSize)
 			query, pageArgs := firstPage, trackArgs
 			for {
 				page, err := db.playbackMarkerPage(ctx, query, pageArgs)
@@ -3077,6 +3106,7 @@ func (db *Database) StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 					return
 				}
 				for _, marker := range page {
+					marker.TrackType = statuses[trackID].Transport(marker.Speed)
 					select {
 					case out <- marker:
 					case <-ctx.Done():
@@ -3196,7 +3226,7 @@ func (db *Database) GetMarkersByTrackIDZoomBoundsSpeed(
 		args = append(args, dateTo)
 	}
 
-	appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft)
+	appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft, false)
 
 	return db.queryMarkers(ctx, sb.String(), args, dbType, WorkloadWebRead)
 }

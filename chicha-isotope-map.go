@@ -56,6 +56,7 @@ import (
 	"github.com/matveynator/chicha-isotope-map/pkg/cimimport"
 	"github.com/matveynator/chicha-isotope-map/pkg/database"
 	"github.com/matveynator/chicha-isotope-map/pkg/database/drivers"
+	"github.com/matveynator/chicha-isotope-map/pkg/dem"
 	"github.com/matveynator/chicha-isotope-map/pkg/desktop"
 	"github.com/matveynator/chicha-isotope-map/pkg/enrichment"
 	"github.com/matveynator/chicha-isotope-map/pkg/environment"
@@ -99,6 +100,7 @@ var osmVectorLightStyleURL = flag.String("osm-vector-light-style-url", "https://
 var osmVectorDarkStyleURL = flag.String("osm-vector-dark-style-url", "https://vector.openstreetmap.org/styles/shortbread/eclipse.json", "MapLibre style URL for the dark OpenStreetMap vector base layer; empty uses the raster fallback")
 var autoLocateDefault = flag.Bool("auto-locate-default", true, "Auto-center initial map view using browser or GeoIP fallbacks when no URL bounds are provided.")
 var environmentRecovery = flag.String("recover-metadata", "", "Recover original metadata using a track ID and file CSV manifest, then exit")
+var demModel = flag.String("dem", string(dem.DefaultModel), dem.Help)
 var environmentEnabled = flag.Bool("environment", true, "Enrich measurement history in the background")
 var environmentSnowRadius = flag.Float64("snow-radius-m", 35, "Maximum snow comparison distance (20–50 metres)")
 var environmentWeatherArchive = flag.String("environment-weather-url", environment.DefaultArchive, "Open-Meteo compatible weather archive")
@@ -168,7 +170,7 @@ var cliUsageSections = []usageSection{
 	{Key: cliSectionGeneral, Flags: []string{"version", "domain", "port", "desktop", "install", "uninstall", "setup"}},
 	{Key: cliSectionDatabase, Flags: []string{"db-type", "db-path", "db-conn"}},
 	{Key: cliSectionAppearance, Flags: []string{"default-lat", "default-lon", "default-zoom", "default-layer", "osm-vector-light-style-url", "osm-vector-dark-style-url", "auto-locate-default", "support-email", "logo-path", "logo-link"}},
-	{Key: cliSectionPlugins, Flags: []string{"safecast-realtime", "safecast-realtime-default"}},
+	{Key: cliSectionPlugins, Flags: []string{"safecast-realtime", "safecast-realtime-default", "dem"}},
 	{Key: cliSectionImport, Flags: []string{"import", "import-tgz-url", "import-tgz-file"}},
 	{Key: cliSectionExport, Flags: []string{"json-archive-path", "json-archive-frequency"}},
 }
@@ -621,6 +623,9 @@ func writeFlagUsage(out io.Writer, f *flag.Flag, theme cliColorTheme) {
 		return
 	}
 	name, usage := flag.UnquoteUsage(f)
+	if f.Name == "dem" {
+		name = "<model>"
+	}
 	if theme.Enabled {
 		fmt.Fprintf(out, "  %s-%s%s", theme.Flag, f.Name, theme.Reset)
 	} else {
@@ -1127,11 +1132,7 @@ func processBGeigieZenFile(
 	if err != nil {
 		return database.Bounds{}, trackID, err
 	}
-	bounds, stored, err := processAndStoreMarkers(markers, trackID, db, dbType)
-	if err == nil && stored == trackID {
-		err = db.QueueTrackRefresh(context.Background(), stored)
-	}
-	return bounds, stored, err
+	return processAndStoreMarkers(markers, trackID, db, dbType)
 }
 
 func parseBGeigieLog(reader io.Reader) ([]database.Marker, error) {
@@ -3677,7 +3678,7 @@ func fillOriginal(target *environment.Original, source environment.Original, ori
 		return false
 	}
 	target.Provenance = provenance
-	if target.Format == "legacy" {
+	if target.Format == "legacy" || target.Format == "" {
 		target.Format = source.Format
 	}
 	return true
@@ -4917,6 +4918,11 @@ func processAndStoreMarkersWithContextOptions(
 	<-progressDone
 
 	logT(trackID, "Store", "✔ stored (new %d markers)", len(allZoom))
+	if insertLane == database.WorkloadUserUpload {
+		if err := db.QueueTrackRefresh(context.Background(), trackID); err != nil {
+			logT(trackID, "DEM", "queue elevation: %v", err)
+		}
+	}
 	return bbox, trackID, nil
 }
 
@@ -7936,11 +7942,12 @@ func airborneMarkers(store *database.Database, request *http.Request, zoom int, 
 }
 
 type environmentMessage struct {
-	Event    string                      `json:"event"`
-	Marker   *database.Marker            `json:"marker,omitempty"`
-	Summary  *markerStreamSummary        `json:"summary,omitempty"`
-	Altitude *environment.MarkerAltitude `json:"altitude,omitempty"`
-	Error    string                      `json:"error,omitempty"`
+	Event     string                      `json:"event"`
+	Marker    *database.Marker            `json:"marker,omitempty"`
+	Summary   *markerStreamSummary        `json:"summary,omitempty"`
+	Altitude  *environment.MarkerAltitude `json:"altitude,omitempty"`
+	TrackType string                      `json:"trackType,omitempty"`
+	Error     string                      `json:"error,omitempty"`
 }
 
 func websocketEnvironmentHandler(store *database.Database, geoid func(environment.Location) *float64) http.Handler {
@@ -8050,7 +8057,15 @@ func markerAltitudeWebSocket(store *database.Database, geoid func(environment.Lo
 		geoidHeight = geoid(environment.Location{Lat: marker.Lat, Lon: marker.Lon})
 	}
 	altitude := environment.AltitudeForMarker(details, geoidHeight)
-	_ = websocket.JSON.Send(connection, environmentMessage{Event: "altitude", Altitude: &altitude})
+	statuses, err := store.TrackAircraftStatuses(boundary, []string{marker.TrackID})
+	if err != nil {
+		log.Printf("marker transport lookup: %v", err)
+	}
+	var trackType string
+	if err == nil {
+		trackType = statuses[marker.TrackID].Transport(marker.Speed)
+	}
+	_ = websocket.JSON.Send(connection, environmentMessage{Event: "altitude", Altitude: &altitude, TrackType: trackType})
 }
 
 func streamFilteredMarkersWebSocket(store *database.Database, connection *websocket.Conn, request *http.Request) {
@@ -8623,6 +8638,18 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	flusher.Flush()
 
+	// Resolve one track's transport before opening its marker cursor.
+	// Ordinary map streams already identify their transport through the layer.
+	var trackStatus database.AircraftStatus
+	if trackID != "" && !liveOnly {
+		statuses, err := db.TrackAircraftStatuses(ctx, []string{trackID})
+		if err != nil {
+			log.Printf("stream track transport: %v", err)
+		} else {
+			trackStatus = statuses[trackID]
+		}
+	}
+
 	// Resolve the bounds before opening a cursor that waits for this handler to consume it.
 	var (
 		baseSrc <-chan database.Marker
@@ -8684,6 +8711,9 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 	}
 	sendMarker := func(marker database.Marker) error {
+		if trackID != "" && marker.TrackID == trackID && marker.Speed >= 0 {
+			marker.TrackType = trackStatus.Transport(marker.Speed)
+		}
 		encoded, err := json.Marshal(marker)
 		if err != nil {
 			return err
@@ -9470,6 +9500,9 @@ func applySyncServiceSettings() error {
 		*port = settings.Port
 	}
 	*dbType, *dbPath, *dbConn = settings.DBType, settings.DBPath, settings.DBConn
+	if !isFlagExplicitlySet("dem") && settings.DEM != "" {
+		*demModel = settings.DEM
+	}
 	if *dbType == "" {
 		*dbType = "sqlite"
 	}
@@ -9541,8 +9574,25 @@ func trackEnrichmentConfig(refresh <-chan enrichment.RefreshRequest, aircraft ch
 		Providers: environment.Providers{Archive: *environmentWeatherArchive, Forecast: *environmentWeatherForecast, Elevation: *environmentElevation, APIKey: os.Getenv("CHICHA_WEATHER_API_KEY"), Client: httpClient}}
 }
 
+func startLocalDEM(stop <-chan struct{}, config *enrichment.Config) (<-chan struct{}, <-chan struct{}) {
+	model, err := dem.ParseModel(*demModel)
+	if err != nil {
+		log.Fatal(err)
+	}
+	directory, err := dem.Directory(*desktopMode, model)
+	if err != nil {
+		log.Fatalf("DEM directory: %v", err)
+	}
+	log.Printf("DEM %s: %s", model, directory)
+	priority, coverage, complete, downloadDone := dem.StartDownloader(stop, directory, model, log.Printf)
+	requests, serviceDone := dem.Start(stop, directory, model, priority, coverage, complete)
+	config.DEM = requests
+	config.DEMModel = model
+	return serviceDone, downloadDone
+}
+
 func newSyncRunner(store *database.Database, refresh chan<- enrichment.RefreshRequest, safecastClient *safecastimport.Client, atomClient *atomfastimport.Client) tracksync.Runner {
-	return tracksync.Runner{DB: store, Refresh: refresh, Recover: func(stop <-chan struct{}, track string) error {
+	return tracksync.Runner{DB: store, Refresh: refresh, DEM: *demModel, Recover: func(stop <-chan struct{}, track string) error {
 		return syncUpstream(stop, store, track, safecastClient, atomClient)
 	}, Link: func(ctx context.Context, track, source, id string) error {
 		return linkSyncSource(ctx, store, track, source, id, safecastClient, atomClient)
@@ -9562,8 +9612,17 @@ func runStandaloneSync(stop <-chan struct{}, store *database.Database, mode stri
 	}
 	config := trackEnrichmentConfig(refresh, aircraft, weatherHTTP, geoid)
 	config.ExplicitOnly = true
+	demDone, downloadDone := startLocalDEM(workersStop, &config)
 	done := enrichment.Start(workersStop, store, config)
-	defer func() { close(workersStop); <-done; <-aircraftDone; <-archiveDone; <-weatherDone }()
+	defer func() {
+		close(workersStop)
+		<-done
+		<-aircraftDone
+		<-archiveDone
+		<-weatherDone
+		<-demDone
+		<-downloadDone
+	}()
 	safecastClient := safecastimport.NewClient(safecastimport.Config{HTTPClient: archiveHTTP})
 	atomClient := atomfastimport.NewClient(atomfastimport.Config{HTTPClient: archiveHTTP})
 	runner := newSyncRunner(store, refresh, safecastClient, atomClient)
@@ -9571,8 +9630,11 @@ func runStandaloneSync(stop <-chan struct{}, store *database.Database, mode stri
 }
 
 func main() {
-	flag.Var(&syncMode, "sync", "Recalculate altitude, weather and snow for all tracks; resume or use --sync=restart")
+	flag.Var(&syncMode, "sync", "Refresh original track data, local terrain, altitude and weather for all tracks; resume or use --sync=restart")
 	flag.Parse()
+	if _, err := dem.ParseModel(*demModel); err != nil {
+		log.Fatal(err)
+	}
 	if syncMode != "" {
 		if err := applySyncServiceSettings(); err != nil {
 			log.Fatal(err)
@@ -9599,6 +9661,7 @@ func main() {
 		defaults := setupwizard.Defaults{
 			Port: *port, Domain: *domain, DBType: databaseType, DBPath: *dbPath, DBConn: *dbConn,
 			SafecastLive: *safecastRealtimeEnabled, ArchivePath: *jsonArchivePathFlag,
+			DEM: *demModel, DEMSet: isFlagExplicitlySet("dem"),
 			ImportTGZURL: *importTGZURLFlag, SupportEmail: *supportEmail,
 		}
 		if err := setupwizard.Run(os.Stdin, os.Stdout, defaults); err != nil {
@@ -9639,6 +9702,9 @@ func main() {
 }
 
 func runMap(serviceStop <-chan struct{}, ready func()) {
+	if _, err := dem.ParseModel(*demModel); err != nil {
+		log.Fatal(err)
+	}
 	loadTranslations(content, "public_html/translations")
 	// Resolve UI branding early so handlers can rely on the final logo settings.
 	activeLogoConfig, customLogoAsset = resolveLogoConfig(*logoPath, *logoLink, log.Printf)
@@ -9761,6 +9827,9 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 		defer release()
 		syncStop = stop
 		if control.Active() {
+			if isFlagExplicitlySet("dem") {
+				log.Fatal("the running service selects the DEM; change its -dem setting and restart it before --sync")
+			}
 			if err := syncCommand(stop, string(syncMode), func(mode string, out io.Writer) error { return control.Call(stop, mode, out) }); err != nil {
 				log.Fatal(err)
 			}
@@ -9790,6 +9859,18 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 		log.Fatalf("DB schema: %v", err)
 	}
 	if syncMode != "" {
+		// Standalone sync must migrate the existing database before scanning it.
+		// The running-server path already uses the normal background index worker.
+		indexBoundary, cancelIndexes := context.WithCancel(context.Background())
+		defer cancelIndexes()
+		go cancelOnSessionClose(syncStop, indexBoundary.Done(), cancelIndexes)
+		if indexDone := db.EnsureIndexesAsync(indexBoundary, dbCfg, log.Printf); indexDone != nil {
+			select {
+			case <-syncStop:
+				return
+			case <-indexDone:
+			}
+		}
 		if err := runStandaloneSync(syncStop, db, string(syncMode)); err != nil {
 			log.Fatal(err)
 		}
@@ -9939,6 +10020,7 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 	config := trackEnrichmentConfig(refresh, aircraft, weatherHTTP, geoid)
 	config.ExplicitOnly = !*environmentEnabled
 	config.Recover = func(track string) error { return recoverUpstream(db, track, safecastClient, atomFastClient) }
+	demDone, downloadDone := startLocalDEM(environmentStop, &config)
 	environmentDone := enrichment.Start(environmentStop, db, config)
 	var syncDone <-chan struct{}
 	if controlErr == nil {
@@ -9955,6 +10037,8 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 		<-aircraftDone
 		<-environmentDone
 		<-weatherDone
+		<-demDone
+		<-downloadDone
 	}()
 
 	http.Handle("/ws/environment", websocketEnvironmentHandler(db, geoid))

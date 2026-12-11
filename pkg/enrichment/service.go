@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/matveynator/chicha-isotope-map/pkg/database"
+	"github.com/matveynator/chicha-isotope-map/pkg/dem"
 	"github.com/matveynator/chicha-isotope-map/pkg/environment"
 )
 
@@ -35,6 +36,8 @@ type Config struct {
 	Live         bool
 	Recover      func(string) error
 	Providers    environment.Providers
+	DEM          chan<- dem.Request
+	DEMModel     dem.Model
 	Radius       float64
 	Geoid        func(environment.Location) *float64
 	Log          func(string, ...any)
@@ -228,8 +231,8 @@ func refreshTrackPage(stop <-chan struct{}, db *database.Database, cfg Config, w
 
 func refreshObservations(stop <-chan struct{}, db *database.Database, cfg Config, weatherJobs chan<- weatherJob, terrainJobs chan<- terrainJob, markers []database.Marker, now time.Time, recheckWeather bool) error {
 	boundary := context.Background()
-	weather, weatherErr := pageWeather(stop, db, cfg, weatherJobs, markers, now, recheckWeather)
 	terrain, terrainErr := pageTerrain(stop, db, cfg, terrainJobs, markers, now)
+	weather, weatherErr := pageWeather(stop, db, cfg, weatherJobs, markers, now, recheckWeather)
 	details, err := getDetails(db, markers)
 	if err != nil {
 		return err
@@ -243,15 +246,17 @@ func refreshObservations(stop <-chan struct{}, db *database.Database, cfg Config
 			detail.Original = marker.Original
 		}
 		var geoid *float64
-		if cfg.Geoid != nil && detail.Original.Datum == "WGS84" {
+		if cfg.Geoid != nil && detail.Original != nil && detail.Original.Datum == "WGS84" {
 			geoid = cfg.Geoid(location(marker))
 		}
 		result := environment.Value(detail.Environment)
 		if weatherErr == nil {
 			result.Weather = environment.PreferWeather(weather[index], result.Weather)
 		}
-		if terrainErr == nil {
-			result.Terrain = environment.CalculateTerrain(*detail.Original, terrain[index], geoid)
+		if index < len(terrain) && (terrainErr == nil || terrain[index].Ground != nil) {
+			if cfg.DEM != nil || terrain[index].Ground != nil || result.Ground == nil {
+				result.Terrain = environment.CalculateTerrain(environment.Value(detail.Original), terrain[index], geoid)
+			}
 		}
 
 		detail.Environment = &result
@@ -455,7 +460,7 @@ func analyzeMarker(db *database.Database, cfg Config, marker database.Marker, de
 			}
 		}
 	}
-	if target.Flight.Status != "ground" || target.Model == "" || environment.CPS(target.Original) == nil || (target.Result.AirTemperature == nil || *target.Result.AirTemperature > 5) && target.Result.SnowDepth == nil {
+	if target.Flight.Status != "ground" || target.Model == "" || environment.CPS(target.Original) == nil || (target.Result.AirTemperature == nil || *target.Result.AirTemperature > 5) && target.Result.SnowDepth == nil && target.Result.SnowCover == nil && target.Result.SnowWaterEquivalent == nil {
 		return nil
 	}
 	neighbors, err := db.EnvironmentNeighbors(context.Background(), marker, cfg.Radius, 600)
@@ -583,6 +588,9 @@ func pageWeather(stop <-chan struct{}, db *database.Database, cfg Config, jobs c
 }
 
 func pageTerrain(stop <-chan struct{}, db *database.Database, cfg Config, jobs chan<- terrainJob, markers []database.Marker, now time.Time) ([]environment.Terrain, error) {
+	if cfg.DEM != nil {
+		return localTerrain(stop, cfg, markers)
+	}
 	results := make([]environment.Terrain, len(markers))
 	kind := "dem-v1:" + cfg.Providers.Elevation
 	keys := make([]string, len(markers))
@@ -673,13 +681,16 @@ func RetryDelay(err error) time.Duration {
 	if errors.As(err, &provider) {
 		return max(time.Minute, provider.Delay(time.Now()))
 	}
+	if errors.Is(err, dem.ErrDownloading) {
+		return 10 * time.Second
+	}
 	return time.Minute
 }
 
 func Retryable(err error) bool {
 	var quota quotaError
 	var provider *environment.ProviderError
-	return errors.As(err, &quota) ||
+	return errors.Is(err, dem.ErrDownloading) || errors.As(err, &quota) ||
 		errors.As(err, &provider) && (provider.Status == http.StatusTooManyRequests || provider.Status >= 500)
 }
 
@@ -760,4 +771,44 @@ func weatherBatches(requests []environment.WeatherQuery) [][]environment.Weather
 		out = append(out, batches[day])
 	}
 	return out
+}
+
+// The channel service owns its cache; callers transfer coordinates and receive
+// only the elevation results. No per-point network request or SQL cache is needed.
+func localTerrain(stop <-chan struct{}, cfg Config, markers []database.Marker) ([]environment.Terrain, error) {
+	points := make([]dem.Point, len(markers))
+	for index, marker := range markers {
+		points[index] = dem.Point{Lat: marker.Lat, Lon: marker.Lon}
+	}
+	reply := make(chan dem.Result, 1)
+	select {
+	case <-stop:
+		return nil, context.Canceled
+	case cfg.DEM <- dem.Request{Points: points, Session: stop, Reply: reply}:
+	}
+	select {
+	case <-stop:
+		return nil, context.Canceled
+	case result := <-reply:
+		terrain := make([]environment.Terrain, len(result.Elevations))
+		model := cfg.DEMModel
+		if model == "" {
+			model = dem.DefaultModel
+		}
+		dataset, resolution := model.Dataset(), model.Resolution()
+		for index, elevation := range result.Elevations {
+			if elevation.Valid {
+				height := elevation.Metres
+				datum := model.Datum()
+				if datum == "EGM2008" && elevation.Geoid != nil && cfg.Geoid != nil {
+					if egm96 := cfg.Geoid(location(markers[index])); egm96 != nil {
+						height += *elevation.Geoid - *egm96
+						datum = "EGM96"
+					}
+				}
+				terrain[index] = environment.Terrain{Ground: &height, Dataset: dataset, Datum: datum, Resolution: resolution}
+			}
+		}
+		return terrain, result.Err
+	}
 }

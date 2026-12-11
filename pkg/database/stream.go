@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -37,29 +38,110 @@ const (
 	AircraftExclude
 )
 
+// A world-scale viewport benefits from building the classification sets once.
+// Local views use primary-key lookups rather than scanning all known tracks.
+func wideMarkerViewport(minLat, minLon, maxLat, maxLon float64) bool {
+	return (maxLat-minLat)*(maxLon-minLon) >= 15000
+}
+
 // Aircraft membership is projected by the enrichment worker so map reads never
 // have to scan raw measurements or request terrain.
-func appendMarkerSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []SpeedRange, dbType string, aircraft []AircraftSelection) {
+func appendMarkerSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []SpeedRange, dbType string, aircraft []AircraftSelection, wide bool) {
 	if len(aircraft) == 0 || aircraft[0] == AircraftUnfiltered {
 		appendSpeedRangeClause(sb, args, ranges, dbType)
 		return
 	}
 	qualified := "SELECT record_key FROM environment_records WHERE kind IN ('plane-agl','plane-confirmed') AND payload='true'"
+	ground := "SELECT record_key FROM environment_records WHERE kind='plane-agl' AND payload='false'"
 	if dbType == "clickhouse" {
 		qualified = "SELECT record_key FROM environment_records WHERE kind IN ('plane-agl','plane-confirmed') GROUP BY kind,record_key HAVING argMax(payload,version)='true'"
+		ground = "SELECT record_key FROM environment_records WHERE kind='plane-agl' GROUP BY record_key HAVING argMax(payload,version)='false'"
 	}
+	if dbType == "sqlite" || dbType == "pgx" {
+		qualified = "SELECT record_key FROM environment_records WHERE kind='plane-agl' AND payload='true' UNION ALL SELECT record_key FROM environment_records WHERE kind='plane-confirmed' AND payload='true'"
+	}
+	airborne := "trackID IN (" + qualified + ")"
+	reviewedGround := "trackID IN (" + ground + ")"
+	if !wide && (dbType == "sqlite" || dbType == "pgx") {
+		// The composite primary key resolves membership for visible markers
+		// without materializing the entire global track classification.
+		airborne = "(EXISTS (SELECT 1 FROM environment_records WHERE kind='plane-agl' AND record_key=markers.trackID AND payload='true') OR EXISTS (SELECT 1 FROM environment_records WHERE kind='plane-confirmed' AND record_key=markers.trackID AND payload='true'))"
+		reviewedGround = "EXISTS (SELECT 1 FROM environment_records WHERE kind='plane-agl' AND record_key=markers.trackID AND payload='false')"
+	}
+	// Once a track has been reviewed using elevation, speed alone cannot turn
+	// a ground track into an aircraft. Keep the legacy speed fallback only
+	// for tracks without a usable height.
+	var groundRanges, planeRanges []SpeedRange
+	for _, speedRange := range ranges {
+		if aircraft[0] == AircraftInclude && speedRange.Min >= 70 {
+			planeRanges = append(planeRanges, speedRange)
+		} else {
+			groundRanges = append(groundRanges, speedRange)
+		}
+	}
+	sb.WriteString(" AND (")
 	if aircraft[0] == AircraftInclude {
-		sb.WriteString(" AND (trackID IN (" + qualified + ")")
-		if len(ranges) > 0 {
-			sb.WriteString(" OR (1=1")
-			appendSpeedRangeClause(sb, args, ranges, dbType)
+		sb.WriteString(airborne)
+		if len(planeRanges) > 0 {
+			sb.WriteString(" OR (NOT (" + reviewedGround + ")")
+			appendSpeedRangeClause(sb, args, planeRanges, dbType)
 			sb.WriteString(")")
 		}
+	}
+	if len(groundRanges) > 0 {
+		if aircraft[0] == AircraftInclude {
+			sb.WriteString(" OR ")
+		}
+		sb.WriteString("(NOT (" + airborne + ") AND ((1=1")
+		appendSpeedRangeClause(sb, args, groundRanges, dbType)
+		// The car filter also contains reviewed ground tracks above the
+		// historical speed-only aircraft threshold.
 		sb.WriteString(")")
+		for _, speedRange := range groundRanges {
+			if speedRange.Max == 70 {
+				sb.WriteString(" OR (speed >= 70 AND (" + reviewedGround + "))")
+				break
+			}
+		}
+		sb.WriteString("))")
+	} else if aircraft[0] == AircraftExclude {
+		sb.WriteString("NOT (" + airborne + ")")
+	}
+	sb.WriteString(")")
+}
+
+// Playback resolves the track's classification once before reading its pages.
+// This keeps repeated page queries independent of the global classification table.
+func appendPlaybackTrackSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []SpeedRange, dbType string, aircraft []AircraftSelection, status AircraftStatus) {
+	if len(aircraft) == 0 || aircraft[0] == AircraftUnfiltered {
+		appendSpeedRangeClause(sb, args, ranges, dbType)
 		return
 	}
-	appendSpeedRangeClause(sb, args, ranges, dbType)
-	sb.WriteString(" AND trackID NOT IN (" + qualified + ")")
+	if status == AircraftConfirmed {
+		if aircraft[0] != AircraftInclude {
+			sb.WriteString(" AND 1=0")
+		}
+		return
+	}
+	if status == AircraftUnknown {
+		appendSpeedRangeClause(sb, args, ranges, dbType)
+		return
+	}
+	groundRanges := make([]SpeedRange, 0, len(ranges))
+	for _, speedRange := range ranges {
+		if aircraft[0] == AircraftInclude && speedRange.Min >= 70 {
+			continue
+		}
+		if speedRange.Max == 70 {
+			speedRange.Max = math.MaxFloat64
+		}
+		groundRanges = append(groundRanges, speedRange)
+	}
+	if len(groundRanges) == 0 && aircraft[0] == AircraftInclude {
+		sb.WriteString(" AND 1=0")
+		return
+	}
+	appendSpeedRangeClause(sb, args, groundRanges, dbType)
 }
 
 // StreamMarkersByZoomAndBounds streams markers row by row through a channel.
@@ -149,7 +231,7 @@ func (db *Database) StreamMarkersByZoomBoundsSpeed(ctx context.Context, zoom int
 		args = append(args, minLat, maxLat)
 		sb.WriteString(" AND lon BETWEEN " + placeholder(dbType, len(args)+1) + " AND " + placeholder(dbType, len(args)+2))
 		args = append(args, minLon, maxLon)
-		appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft)
+		appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft, wideMarkerViewport(minLat, minLon, maxLat, maxLon))
 
 		query := formatSQL(`
                 SELECT id, doseRate, date, lon, lat, countRate, zoom, speed, trackID,
@@ -283,7 +365,7 @@ func (db *Database) StreamMarkersByTrackIDZoomBoundsSpeed(ctx context.Context, t
 		args = append(args, minLat, maxLat)
 		sb.WriteString(" AND lon BETWEEN " + placeholder(dbType, len(args)+1) + " AND " + placeholder(dbType, len(args)+2))
 		args = append(args, minLon, maxLon)
-		appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft)
+		appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft, false)
 
 		query := formatSQL(`
                 SELECT id, doseRate, date, lon, lat, countRate, zoom, speed, trackID,

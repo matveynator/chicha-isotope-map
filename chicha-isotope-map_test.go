@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/matveynator/chicha-isotope-map/pkg/database"
+	"github.com/matveynator/chicha-isotope-map/pkg/dem"
 	"github.com/matveynator/chicha-isotope-map/pkg/enrichment"
 	"github.com/matveynator/chicha-isotope-map/pkg/environment"
 	"github.com/matveynator/chicha-isotope-map/pkg/tracksync"
@@ -1313,7 +1314,127 @@ func TestRepeatedRawUploadRepairsExistingTrack(t *testing.T) {
 	if err := store.HydrateEnvironment(t.Context(), markers); err != nil {
 		t.Fatal(err)
 	}
-	if environment.Value(markers[0].Environmental.Original.Altitude) != 510 {
-		t.Fatal("existing sample did not gain altitude")
+	for _, marker := range markers {
+		if !marker.AltitudeValid || marker.Altitude != 510 ||
+			environment.Value(marker.Environmental.Original.Altitude) != 510 {
+			t.Fatalf("existing sample %d did not gain altitude", marker.ID)
+		}
+	}
+	_, queuedTrack, after, err := store.NextTrackRefresh(t.Context())
+	if err != nil || queuedTrack != "original" || after != 0 {
+		t.Fatalf("reimport must queue the existing track from its first point: %s %d %v", queuedTrack, after, err)
+	}
+}
+
+func TestSafecastHelicopterExamplePreservesGPSAltitude(t *testing.T) {
+	example, err := os.Open("rawdata/safecast/24080827_upload_heli_100m.LOG")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer example.Close()
+	markers, err := parseBGeigieLog(example)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(markers) != 1954 {
+		t.Fatalf("helicopter log contains %d parsed measurements, want 1954", len(markers))
+	}
+	first := markers[0].Original
+	if first == nil || first.Datum != "MSL" || first.Altitude == nil || *first.Altitude != 497.1 {
+		t.Fatalf("missing original helicopter GPS altitude: %+v", first)
+	}
+}
+
+func TestSyncRecalculatesLocalDEMAfterSourceRecovery(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "local-dem-sync.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	point := database.Marker{TrackID: "safecast-42", Date: 1704150000, Lat: 49.1, Lon: 14.3, DoseRate: .12, CountRate: 1}
+	if err := store.InsertMarkersBulk(t.Context(), nil, []database.Marker{point}, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := store.EnvironmentMarkers(t.Context(), point.TrackID, 0, 10)
+	if err != nil || len(stored) != 1 {
+		t.Fatalf("raw measurements: %v %v", stored, err)
+	}
+	old := environment.Details{Environment: &environment.Result{Terrain: environment.Terrain{Ground: environment.Number("490"), Relative: environment.Number("10"), Dataset: "old-provider", Datum: "EGM96"}}}
+	if err := store.SaveEnvironmentRecords(t.Context(), "measurement", []database.EnvironmentRecord{{Key: database.EnvironmentMarkerKey(stored[0]), Payload: old}}); err != nil {
+		t.Fatal(err)
+	}
+
+	stop := make(chan struct{})
+	requests := make(chan dem.Request)
+	demDone := make(chan struct{})
+	go func() {
+		defer close(demDone)
+		for {
+			select {
+			case <-stop:
+				return
+			case request := <-requests:
+				elevations := make([]dem.Elevation, len(request.Points))
+				for index := range elevations {
+					elevations[index] = dem.Elevation{Metres: 385, Valid: true}
+				}
+				select {
+				case <-stop:
+					return
+				case <-request.Session:
+				case request.Reply <- dem.Result{Elevations: elevations}:
+				}
+			}
+		}
+	}()
+	refresh := make(chan enrichment.RefreshRequest)
+	aircraft := make(chan enrichment.AircraftRequest)
+	aircraftDone := enrichment.StartAircraft(stop, store, aircraft, false, t.Logf)
+	weatherServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		hour := environment.Hour(point.Date)
+		_, err := fmt.Fprintf(writer, `{"hourly":{"time":[%d],"temperature_2m":[-2.5],"snow_depth":[0.04]}}`, hour)
+		if err != nil {
+			t.Error(err)
+		}
+	}))
+	defer weatherServer.Close()
+	worker := enrichment.Start(stop, store, enrichment.Config{
+		ExplicitOnly: true, Refresh: refresh, Aircraft: aircraft, DEM: requests,
+		Providers: environment.Providers{Archive: weatherServer.URL, Client: weatherServer.Client()},
+	})
+	defer func() { close(stop); <-worker; <-aircraftDone; <-demDone }()
+	runner := tracksync.Runner{DB: store, Refresh: refresh, Recover: func(session <-chan struct{}, track string) error {
+		original := point
+		original.Original = &environment.Original{Format: "BNRDD", Datum: "MSL", Fix: "A", Altitude: environment.Number("500")}
+		_, err := recoverOriginalMeasurements(session, store, track, "safecast:42", []database.Marker{original})
+		return err
+	}}
+	if err := runner.Run(stop, "restart", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.HydrateEnvironment(t.Context(), stored); err != nil {
+		t.Fatal(err)
+	}
+	details := stored[0].Environmental
+	if details == nil || details.Environment == nil || details.Environment.Dataset != "srtm90m" {
+		t.Fatalf("old DEM was not replaced: %+v", details)
+	}
+	altitude := environment.AltitudeForMarker(*details, nil)
+	if environment.Value(altitude.SeaLevel) != 500 || environment.Value(altitude.AboveGround) != 115 {
+		t.Fatalf("recovered GPS and local terrain not combined: %+v", altitude)
+	}
+	if altitude.AirTemperature == nil || *altitude.AirTemperature != -2.5 ||
+		altitude.SnowDepthMM == nil || *altitude.SnowDepthMM != 40 {
+		t.Fatalf("weather did not reach the marker popup: %+v", altitude)
+	}
+
+	plane, err := store.EnvironmentRecords(t.Context(), "plane-agl", []string{point.TrackID}, database.WorkloadEnvironment)
+	if err != nil || string(plane[point.TrackID]) != "true" {
+		t.Fatalf("classification: %v %v", plane, err)
 	}
 }
