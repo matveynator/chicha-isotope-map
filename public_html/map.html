@@ -1872,6 +1872,24 @@ body, html {
           width: auto !important;
         }
 
+        .leaflet-popup.live-marker-popup .leaflet-popup-content-wrapper {
+          background: transparent;
+          border: 0;
+          box-shadow: none;
+          padding: 0;
+        }
+
+        .leaflet-popup.live-marker-popup .leaflet-popup-content {
+          min-inline-size: var(--tooltip-min);
+          max-width: var(--tooltip-max);
+          margin: 0;
+          width: auto !important;
+        }
+
+        .leaflet-popup.live-marker-popup .leaflet-popup-tip {
+          background: var(--modal-bg);
+        }
+
         .leaflet-popup.track-marker-popup .leaflet-popup-tip {
           background: var(--track-marker-bubble-bg, rgba(255, 255, 255, 0.9));
           border: 1px solid var(--track-marker-bubble-border, rgba(255, 255, 255, 0.65));
@@ -7816,7 +7834,7 @@ function renderTrackViewMarker(marker, zoomLevel, index) {
     })
     .addTo(map)
     .bindTooltip(() => getTooltipContent(marker), { direction:'top', className:'custom-tooltip', offset:[0,-8], interactive:true })
-    .bindPopup(getPopupContent(marker));
+    .bindPopup(getPopupContent(marker), { className: 'live-marker-popup' });
   } else {
     rendered = createDoseMarkerWithContrastOutline(marker.lat, marker.lon, marker.doseRate, marker.speed, zoomLevel)
     .addTo(map)
@@ -11468,7 +11486,7 @@ function updateLiveLayerOnly(state, options) {
               icon: L.divIcon({className:'', html: icon.html, iconSize:[icon.size, icon.size], iconAnchor:[icon.radius, icon.radius]})
             })
             .bindTooltip(() => getTooltipContent(entry.marker), { direction:'top', className:'custom-tooltip', offset:[0,-8], interactive:true })
-            .bindPopup(getPopupContent(entry.marker));
+            .bindPopup(getPopupContent(entry.marker), { className: 'live-marker-popup' });
             marker.doseRate = entry.marker.doseRate;
             marker.date = entry.marker.date;
             marker.isRealtime = true;
@@ -11627,7 +11645,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
         icon: L.divIcon({className:'', html: icon.html, iconSize:[icon.size, icon.size], iconAnchor:[icon.radius, icon.radius]})
       })
       .bindTooltip(() => getTooltipContent(m), { direction:'top', className:'custom-tooltip', offset:[0,-8], interactive:true })
-      .bindPopup(getPopupContent(m));
+      .bindPopup(getPopupContent(m), { className: 'live-marker-popup' });
     } else {
       marker = createDoseMarkerWithContrastOutline(m.lat, m.lon, m.doseRate, m.speed, zoom)
       .bindTooltip(() => getTooltipContent(m), { direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true });
