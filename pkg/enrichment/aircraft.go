@@ -16,41 +16,54 @@ type aircraftCursor struct {
 	ReviewAt int64
 }
 
+type AircraftRequest struct {
+	Track string
+	Stop  <-chan struct{}
+	Reply chan<- error
+}
+
 // StartAircraft projects cached heights even on installations with external enrichment disabled.
-func StartAircraft(stop <-chan struct{}, db *database.Database, logf func(string, ...any)) <-chan struct{} {
+func StartAircraft(stop <-chan struct{}, db *database.Database, requests <-chan AircraftRequest, sweep bool, logf func(string, ...any)) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runAircraftSweep(stop, db, logf)
+		var periodic <-chan time.Time
+		if sweep {
+			periodic = time.After(0)
+		}
+		for {
+			select {
+			case <-stop:
+				return
+			case request, open := <-requests:
+				if !open {
+					requests = nil
+					continue
+				}
+				err := classifyAircraftTrack(request.Stop, db, context.Background(), request.Track)
+				select {
+				case <-stop:
+					return
+				case <-request.Stop:
+				case request.Reply <- err:
+				}
+			case <-periodic:
+				delay, err := aircraftSweepPage(stop, db, context.Background())
+				if err != nil {
+					if logf != nil {
+						logf("aircraft classification: %v", err)
+					}
+					delay = time.Minute
+				}
+				periodic = time.After(delay)
+			}
+		}
 	}()
 	return done
 }
 
 // The sweep also reconciles tracks whose measurements changed during an
 // interrupted import. Terrain reads here use cached measurements exclusively.
-func runAircraftSweep(stop <-chan struct{}, db *database.Database, logf func(string, ...any)) {
-	boundary := context.Background()
-	for {
-		select {
-		case <-stop:
-			return
-		default:
-		}
-		delay, err := aircraftSweepPage(stop, db, boundary)
-		if err != nil {
-			if logf != nil {
-				logf("aircraft classification: %v", err)
-			}
-			delay = time.Minute
-		}
-		select {
-		case <-stop:
-			return
-		case <-time.After(delay):
-		}
-	}
-}
-
 func aircraftSweepPage(stop <-chan struct{}, db *database.Database, boundary context.Context) (time.Duration, error) {
 	const cursorKey = "v1"
 	records, err := db.EnvironmentRecords(boundary, "plane-sweep", []string{cursorKey}, database.WorkloadEnvironment)
@@ -101,6 +114,11 @@ func aboveAircraftHeight(details environment.Details, original *environment.Orig
 }
 
 func classifyAircraftTrack(stop <-chan struct{}, db *database.Database, boundary context.Context, track string) error {
+	select {
+	case <-stop:
+		return context.Canceled
+	default:
+	}
 	total, err := db.EnvironmentTrackMarkerCount(boundary, track)
 	if err != nil {
 		return err
@@ -110,7 +128,7 @@ func classifyAircraftTrack(stop <-chan struct{}, db *database.Database, boundary
 	for above < minimum && checked-above <= total-minimum {
 		select {
 		case <-stop:
-			return nil
+			return context.Canceled
 		default:
 		}
 		markers, err := db.EnvironmentMarkers(boundary, track, after, 100)

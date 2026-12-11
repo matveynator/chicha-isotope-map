@@ -5,8 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image/color"
 	"image/png"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,7 +21,9 @@ import (
 	"time"
 
 	"github.com/matveynator/chicha-isotope-map/pkg/database"
+	"github.com/matveynator/chicha-isotope-map/pkg/enrichment"
 	"github.com/matveynator/chicha-isotope-map/pkg/environment"
+	"github.com/matveynator/chicha-isotope-map/pkg/tracksync"
 	"golang.org/x/net/websocket"
 )
 
@@ -1140,5 +1145,175 @@ func TestConcurrentInitialTrackStreamsReleaseDatabaseConnections(t *testing.T) {
 		if bounds < 0 || marker <= bounds || !strings.Contains(body, "event: done\ndata: end") {
 			t.Errorf("incomplete or unordered initial stream: %q", body)
 		}
+	}
+}
+
+func TestSyncRecalculatesPreviouslyEnrichedAndLocalTracks(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "sync.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	first := database.Marker{TrackID: "E2EUMGVPV7", Date: 1704150000, Lat: 49.1, Lon: 14.3, DoseRate: .12, CountRate: 1, Original: &environment.Original{Format: "BNRDD", Datum: "MSL", Fix: "A", Altitude: environment.Number("500")}}
+	second := first
+	second.TrackID = "local"
+	second.Original = nil
+	if err := store.InsertMarkersBulk(t.Context(), nil, []database.Marker{first, second}, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+		t.Fatal(err)
+	}
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/terrain" {
+			_, _ = w.Write([]byte(`{"status":"OK","results":[{"elevation":385,"dataset":"srtm30m"}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"hourly":{"time":[1704150000,1704153600],"temperature_2m":[0,1],"snow_depth":[0.04,null]}}`))
+	}))
+	defer provider.Close()
+	location := environment.Location{Lat: first.Lat, Lon: first.Lon}
+	cell := environment.Cell(location)
+	cacheKey := fmt.Sprintf("%d:%d:%d:%d:false", environment.Hour(first.Date), cell[0], cell[1], cell[2])
+	oldCache := database.EnvironmentRecord{Key: cacheKey, Payload: struct {
+		environment.Location
+		Weather environment.Weather
+	}{location, environment.Weather{AirTemperature: environment.Number("-5")}}}
+	if err := store.SaveEnvironmentRecords(t.Context(), "weather-v1:"+provider.URL+"/weather", []database.EnvironmentRecord{oldCache}); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	refresh := make(chan enrichment.RefreshRequest)
+	aircraft := make(chan enrichment.AircraftRequest)
+	aircraftDone := enrichment.StartAircraft(stop, store, aircraft, false, t.Logf)
+	worker := enrichment.Start(stop, store, enrichment.Config{ExplicitOnly: true, Refresh: refresh, Aircraft: aircraft, Providers: environment.Providers{Archive: provider.URL + "/weather", Elevation: provider.URL + "/terrain", Client: provider.Client()}})
+	defer func() { close(stop); <-worker; <-aircraftDone }()
+	runner := tracksync.Runner{DB: store, Refresh: refresh}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := listener.Addr().String()
+	_ = listener.Close()
+	control := tracksync.Control{Address: address, Path: filepath.Join(t.TempDir(), "control.json")}
+	controlStop := make(chan struct{})
+	controlDone, err := control.Serve(controlStop, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { close(controlStop); <-controlDone }()
+	if err := control.Call(stop, "restart", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	progress, err := runner.Progress(t.Context())
+	if err != nil || !progress.Finished || progress.Completed != 2 {
+		t.Fatalf("progress=%+v err=%v", progress, err)
+	}
+	for _, track := range []string{first.TrackID, second.TrackID} {
+		markers, err := store.EnvironmentMarkers(t.Context(), track, 0, 10)
+		if err != nil || len(markers) != 1 {
+			t.Fatalf("%s: %v %v", track, markers, err)
+		}
+		if err := store.HydrateEnvironment(t.Context(), markers); err != nil {
+			t.Fatal(err)
+		}
+		conditions := environment.AltitudeForMarker(*markers[0].Environmental, nil)
+		if environment.Value(conditions.SnowDepthMM) != 40 || conditions.AirTemperature == nil || *conditions.AirTemperature != 0 {
+			t.Fatalf("%s: %+v", track, conditions)
+		}
+		if track == first.TrackID && (environment.Value(conditions.SeaLevel) != 500 || environment.Value(conditions.AboveGround) != 115) {
+			t.Fatalf("altitude: %+v", conditions)
+		}
+	}
+	plane, err := store.EnvironmentRecords(t.Context(), "plane-agl", []string{first.TrackID}, database.WorkloadEnvironment)
+	if err != nil || string(plane[first.TrackID]) != "true" {
+		t.Fatalf("plane: %v %v", plane, err)
+	}
+}
+
+func TestSyncResumesAfterLastCommittedPage(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "sync.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	point := database.Marker{TrackID: "flight", Date: 1704150000, Lat: 49.1, Lon: 14.3, DoseRate: .12}
+	if err := store.InsertMarkersBulk(t.Context(), nil, []database.Marker{point}, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+		t.Fatal(err)
+	}
+	refresh := make(chan enrichment.RefreshRequest)
+	runner := tracksync.Runner{DB: store, Refresh: refresh}
+	firstStop := make(chan struct{})
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- runner.Run(firstStop, "restart", io.Discard) }()
+	initial := <-refresh
+	initial.Reply <- enrichment.RefreshResult{After: 42}
+	interrupted := <-refresh
+	close(firstStop)
+	if err := <-firstDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted run returned %v", err)
+	}
+	progress, err := runner.Progress(t.Context())
+	if err != nil || initial.After != 0 || interrupted.After != 42 || progress.After != 42 || progress.Track != point.TrackID || !progress.RetryAt.IsZero() {
+		t.Fatalf("initial=%d interrupted=%d checkpoint=%+v err=%v", initial.After, interrupted.After, progress, err)
+	}
+	secondDone := make(chan error, 1)
+	go func() { secondDone <- runner.Run(t.Context().Done(), "continue", io.Discard) }()
+	resumed := <-refresh
+	resumed.Reply <- enrichment.RefreshResult{Complete: true, After: resumed.After}
+	if err := <-secondDone; err != nil {
+		t.Fatal(err)
+	}
+	progress, err = runner.Progress(t.Context())
+	if err != nil || resumed.After != 42 || !progress.Finished || progress.Completed != 1 {
+		t.Fatalf("resumed=%d checkpoint=%+v err=%v", resumed.After, progress, err)
+	}
+}
+
+func TestRepeatedRawUploadRepairsExistingTrack(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "duplicate.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	oldPoint := database.Marker{Date: 1700000000, Lat: 49.1, Lon: 14.3, DoseRate: .12}
+	old := make([]database.Marker, 260)
+	for index := range old {
+		old[index] = oldPoint
+		old[index].Lon += float64(index) / 1000
+	}
+	if _, _, err := processAndStoreMarkersWithContext(t.Context(), old, "original", store, store.Driver); err != nil {
+		t.Fatal(err)
+	}
+	incoming := append(append([]database.Marker(nil), old...), oldPoint)
+	incoming[len(old)].Date += int64(len(old)) * 5
+	incoming[len(old)].Lon += float64(len(old)) / 1000
+	for index := range incoming {
+		incoming[index].Original = &environment.Original{Format: "BNRDD", Datum: "MSL", Fix: "A", Altitude: environment.Number("510")}
+	}
+	for range 2 {
+		_, track, err := processAndStoreMarkersWithContext(t.Context(), append([]database.Marker(nil), incoming...), "repeat", store, store.Driver)
+		if err != nil || track != "original" {
+			t.Fatalf("upload returned %s: %v", track, err)
+		}
+	}
+	markers, err := store.EnvironmentMarkers(t.Context(), "original", 0, len(incoming)+1)
+	if err != nil || len(markers) != len(incoming) {
+		t.Fatalf("raw points: %d want %d, error %v", len(markers), len(incoming), err)
+	}
+	if err := store.HydrateEnvironment(t.Context(), markers); err != nil {
+		t.Fatal(err)
+	}
+	if environment.Value(markers[0].Environmental.Original.Altitude) != 510 {
+		t.Fatal("existing sample did not gain altitude")
 	}
 }

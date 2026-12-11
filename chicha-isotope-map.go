@@ -68,6 +68,7 @@ import (
 	"github.com/matveynator/chicha-isotope-map/pkg/safecastimport"
 	"github.com/matveynator/chicha-isotope-map/pkg/setupwizard"
 	"github.com/matveynator/chicha-isotope-map/pkg/spectrum"
+	"github.com/matveynator/chicha-isotope-map/pkg/tracksync"
 )
 
 // content bundles the UI and the license texts so single-file binaries still
@@ -1126,7 +1127,11 @@ func processBGeigieZenFile(
 	if err != nil {
 		return database.Bounds{}, trackID, err
 	}
-	return processAndStoreMarkers(markers, trackID, db, dbType)
+	bounds, stored, err := processAndStoreMarkers(markers, trackID, db, dbType)
+	if err == nil && stored == trackID {
+		err = db.QueueTrackRefresh(context.Background(), stored)
+	}
+	return bounds, stored, err
 }
 
 func parseBGeigieLog(reader io.Reader) ([]database.Marker, error) {
@@ -3524,61 +3529,83 @@ func recoverOriginalMeasurements(done <-chan struct{}, db *database.Database, tr
 			candidates[original.Date] = append(candidates[original.Date], original)
 		}
 	}
+	// Check uniqueness across the whole track before writing any recovered fields.
+	local := make(map[int64][]database.Marker)
 	var cursor int64
-	var recovered int
 	for {
+		select {
+		case <-done:
+			return 0, context.Canceled
+		default:
+		}
+		markers, err := db.EnvironmentMarkers(context.Background(), trackID, cursor, 100)
+		if err != nil {
+			return 0, err
+		}
+		if len(markers) == 0 {
+			break
+		}
+		for _, marker := range markers {
+			if len(candidates[marker.Date]) > 0 {
+				local[marker.Date] = append(local[marker.Date], marker)
+			}
+		}
+		cursor = markers[len(markers)-1].ID
+	}
+	var matches []database.Marker
+	sourceFor := make(map[int64]*environment.Original)
+	for stamp, points := range local {
+		for _, marker := range points {
+			var match database.Marker
+			for _, original := range candidates[stamp] {
+				if !nearEnvironmentMarker(marker, original) {
+					continue
+				}
+				if match.Original != nil {
+					match.Original = nil
+					break
+				}
+				match = original
+			}
+			if match.Original != nil {
+				for _, other := range points {
+					if marker.ID != other.ID && nearEnvironmentMarker(other, match) {
+						match.Original = nil
+						break
+					}
+				}
+			}
+			if match.Original != nil {
+				matches = append(matches, marker)
+				sourceFor[marker.ID] = match.Original
+			}
+		}
+	}
+	var recovered int
+	for start := 0; start < len(matches); start += 100 {
 		select {
 		case <-done:
 			return recovered, context.Canceled
 		default:
 		}
-		markers, err := db.EnvironmentMarkers(context.Background(), trackID, cursor, 100)
-		if err != nil || len(markers) == 0 {
-			return recovered, err
-		}
-		keys := make([]string, len(markers))
-		for index, marker := range markers {
-			keys[index] = strconv.FormatInt(marker.ID, 10)
+		page := matches[start:min(start+100, len(matches))]
+		keys := make([]string, len(page))
+		for index, marker := range page {
+			keys[index] = database.EnvironmentMarkerKey(marker)
 		}
 		stored, err := db.EnvironmentRecords(context.Background(), "recovered-original", keys, database.WorkloadEnvironment)
 		if err != nil {
 			return recovered, err
 		}
 		var updates []database.EnvironmentRecord
-		for index, marker := range markers {
-			var match *environment.Original
-			for _, candidate := range candidates[marker.Date] {
-				if environment.Distance(environment.Location{Lat: marker.Lat, Lon: marker.Lon}, environment.Location{Lat: candidate.Lat, Lon: candidate.Lon}) > 5 {
-					continue
-				}
-				if match != nil {
-					match = nil
-					break
-				}
-				match = candidate.Original
-			}
-			if match == nil {
-				continue
-			}
-			// A repeated timestamp/position in the database has no unique original.
-			ambiguous := false
-			for _, other := range markers {
-				if marker.ID != other.ID && marker.Date == other.Date &&
-					environment.Distance(environment.Location{Lat: marker.Lat, Lon: marker.Lon}, environment.Location{Lat: other.Lat, Lon: other.Lon}) <= 5 {
-					ambiguous = true
-					break
-				}
-			}
-			if ambiguous {
-				continue
-			}
-			original := *marker.Original
+		for index, marker := range page {
+			original := environment.Value(marker.Original)
 			if payload := stored[keys[index]]; payload != nil {
 				if err := json.Unmarshal(payload, &original); err != nil {
 					return recovered, err
 				}
 			}
-			if fillOriginal(&original, *match, source) {
+			if fillOriginal(&original, *sourceFor[marker.ID], source) {
 				updates = append(updates, database.EnvironmentRecord{Key: keys[index], Payload: original})
 			}
 		}
@@ -3586,8 +3613,12 @@ func recoverOriginalMeasurements(done <-chan struct{}, db *database.Database, tr
 			return recovered, err
 		}
 		recovered += len(updates)
-		cursor = markers[len(markers)-1].ID
 	}
+	return recovered, nil
+}
+
+func nearEnvironmentMarker(a, b database.Marker) bool {
+	return environment.Distance(environment.Location{Lat: a.Lat, Lon: a.Lon}, environment.Location{Lat: b.Lat, Lon: b.Lon}) <= 5
 }
 
 func recoverField[T any](into **T, from *T, name, source string, provenance map[string]string) {
@@ -3763,34 +3794,67 @@ func recoverMetadataFile(done <-chan struct{}, db *database.Database, trackID, p
 }
 
 func recoverUpstream(db *database.Database, trackID string, safecastClient *safecastimport.Client, atomFastClient *atomfastimport.Client) error {
-	source, sourceID, found := strings.Cut(trackID, "-")
-	if !found || (source != "safecast" && source != "atomfast") {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	return syncUpstream(nil, db, trackID, safecastClient, atomFastClient)
+}
+
+func syncUpstream(stop <-chan struct{}, db *database.Database, trackID string, safecastClient *safecastimport.Client, atomFastClient *atomfastimport.Client) error {
+	boundary, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	history, exists, err := db.FindImportHistory(ctx, source, sourceID, db.Driver)
-	if err != nil || !exists || history.TrackID != trackID {
+	go cancelOnSessionClose(stop, boundary.Done(), cancel)
+	sources, err := db.TrackImportSources(boundary, trackID)
+	if err != nil {
 		return err
 	}
+	if len(sources) == 0 {
+		// Earlier automatic imports named tracks after the upstream ID.
+		source, id, found := strings.Cut(trackID, "-")
+		if number, err := strconv.ParseInt(id, 10, 64); found && err == nil && number > 0 {
+			sources = append(sources, database.ImportHistory{Source: source, SourceID: id})
+		}
+	}
+	for _, source := range sources {
+		if source.Source != "safecast" && source.Source != "atomfast" {
+			continue
+		}
+		if err := syncSource(boundary, db, trackID, source.Source, source.SourceID, safecastClient, atomFastClient); err != nil {
+			var status *importhttp.StatusError
+			if errors.As(err, &status) && (status.Code == http.StatusNotFound || status.Code == http.StatusGone) {
+				logT(trackID, "Sync", "%s:%s is no longer available (%v)", source.Source, source.SourceID, err)
+				continue
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func syncSource(ctx context.Context, db *database.Database, track, source, sourceID string, safecastClient *safecastimport.Client, atomFastClient *atomfastimport.Client) error {
+	markers, err := loadSyncSource(ctx, source, sourceID, safecastClient, atomFastClient)
+	if err != nil {
+		return err
+	}
+	return reconcileExistingTrack(ctx, db, track, source+":"+sourceID, markers, false)
+}
+
+func loadSyncSource(ctx context.Context, source, sourceID string, safecastClient *safecastimport.Client, atomFastClient *atomfastimport.Client) ([]database.Marker, error) {
 	var markers []database.Marker
 	switch source {
 	case "safecast":
 		id, err := strconv.ParseInt(sourceID, 10, 64)
 		if err != nil || id <= 0 {
-			return nil
+			return nil, fmt.Errorf("invalid Safecast track ID %q", sourceID)
 		}
 		entry, err := safecastClient.FetchImport(ctx, id)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		body, _, err := safecastClient.DownloadLogFile(ctx, entry.SourceURL)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		markers, err = parseBGeigieLog(bytes.NewReader(body))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		for index := range markers {
 			markers[index].Original.PublicDeviceID = true
@@ -3798,12 +3862,121 @@ func recoverUpstream(db *database.Database, trackID string, safecastClient *safe
 	case "atomfast":
 		entry, err := atomFastClient.FetchTrackPayload(ctx, sourceID)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		markers = entry.Markers
+	default:
+		return nil, fmt.Errorf("unsupported track source %q", source)
 	}
-	_, err = recoverOriginalMeasurements(ctx.Done(), db, trackID, source+":"+sourceID, markers)
-	return err
+	return markers, nil
+}
+
+func linkSyncSource(ctx context.Context, store *database.Database, track, source, sourceID string, safecastClient *safecastimport.Client, atomFastClient *atomfastimport.Client) error {
+	history, exists, err := store.FindImportHistory(ctx, source, sourceID, store.Driver)
+	if err != nil {
+		return err
+	}
+	if exists && history.TrackID != track {
+		return fmt.Errorf("%s:%s уже связан с %s", source, sourceID, history.TrackID)
+	}
+	points, err := loadSyncSource(ctx, source, sourceID, safecastClient, atomFastClient)
+	if err != nil {
+		return err
+	}
+	probe := pickIdentityProbe(points, 128)
+	matched, err := store.DetectExistingTrackID(probe, min(10, len(probe)), store.Driver)
+	if err != nil {
+		return err
+	}
+	if matched != track {
+		return fmt.Errorf("замеры %s:%s не подтверждают связь с %s", source, sourceID, track)
+	}
+	if err := reconcileExistingTrack(ctx, store, track, source+":"+sourceID, points, true); err != nil {
+		return err
+	}
+	return store.EnsureImportHistory(ctx, source, sourceID, track, "imported", "confirmed original log", store.Driver)
+}
+
+func reconcileExistingTrack(ctx context.Context, db *database.Database, track, source string, incoming []database.Marker, queueRefresh bool) error {
+	if _, err := recoverOriginalMeasurements(ctx.Done(), db, track, source, incoming); err != nil {
+		return err
+	}
+	previous, err := db.ArchiveMeasurementSpeeds(ctx, track)
+	if err != nil {
+		return err
+	}
+	positions := make(map[int64][]database.ArchiveMeasurement)
+	for point := range previous {
+		positions[point.Date] = append(positions[point.Date], point)
+	}
+	var missing []database.Marker
+	pending := make(map[database.ArchiveMeasurement]struct{})
+	matched := make(map[database.ArchiveMeasurement]struct{})
+	for _, marker := range incoming {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		position := environment.Location{Lat: marker.Lat, Lon: marker.Lon}
+		hits := 0
+		var existingSample database.ArchiveMeasurement
+		for _, existing := range positions[marker.Date] {
+			if environment.Distance(position, environment.Location{Lat: existing.Lat, Lon: existing.Lon}) <= 5 {
+				existingSample = existing
+				hits++
+			}
+		}
+		if hits == 1 {
+			matched[existingSample] = struct{}{}
+		}
+		if hits == 0 && isValidDate(marker.Date) {
+			sample := database.ArchiveMeasurementOf(marker)
+			if _, duplicate := pending[sample]; duplicate {
+				continue
+			}
+			pending[sample] = struct{}{}
+			marker.TrackID, marker.ID, marker.Zoom = track, 0, 0
+			applyOriginalMetadata(&marker)
+			missing = append(missing, marker)
+		}
+	}
+	// Only append after demonstrating that the incoming run covers the existing run.
+	needsRepair, err := db.TrackLayersNeedRepair(ctx, track)
+	if err != nil {
+		return err
+	}
+	canAppend := len(missing) > 0 && len(matched) >= len(previous) && len(previous) > 0
+	if needsRepair || canAppend {
+		originals, err := loadRawMarkersForZoomRebuild(ctx, db, db.Driver, track)
+		if err != nil {
+			return err
+		}
+		for _, point := range originals {
+			if _, wasPresent := previous[database.ArchiveMeasurementOf(point)]; !wasPresent {
+				return fmt.Errorf("track %s changed during reconciliation", track)
+			}
+		}
+		if !canAppend {
+			missing = nil
+		}
+		all := calculateSpeedForMarkers(append(slices.Clone(originals), missing...))
+		missing = nil
+		for index, point := range all {
+			if point.ID != 0 {
+				all[index].Speed = previous[database.ArchiveMeasurementOf(point)]
+			} else {
+				missing = append(missing, point)
+			}
+		}
+		if err := db.ReplaceTrackLayers(ctx, track, originals, missing, precomputeMarkersForAllZoomLevels(all)); err != nil {
+			return err
+		}
+	}
+	if queueRefresh {
+		return db.QueueTrackRefresh(ctx, track)
+	}
+	return nil
 }
 
 // processTrackExportReader centralises the decoding and duplicate detection shared by
@@ -3870,7 +4043,7 @@ func processTrackExportReader(
 			return bounds, trackID, false, fmt.Errorf("detect duplicate: %w", detectErr)
 		}
 		if existing != "" {
-			if _, err := recoverOriginalMeasurements(ctx.Done(), db, existing, "chicha-export", markers); err != nil {
+			if err := reconcileExistingTrack(ctx, db, existing, "chicha-export", markers, true); err != nil {
 				return bounds, existing, false, err
 			}
 			logT(existing, "CIM", "duplicate payload matches existing track; skipping import")
@@ -4611,11 +4784,11 @@ func processAndStoreMarkersWithContextOptions(
 	}
 	if probeExisting {
 		probe := pickIdentityProbe(markers, 128)
-		if existing, err := db.DetectExistingTrackID(probe, 10, dbType); err != nil {
+		if existing, err := db.DetectExistingTrackID(probe, min(10, len(probe)), dbType); err != nil {
 			return bbox, trackID, err
 		} else if existing != "" {
 			logT(trackID, "Store", "⚠ detected existing trackID %s — reusing", existing)
-			trackID = existing
+			return bbox, existing, reconcileExistingTrack(ctx, db, existing, "uploaded-original", markers, true)
 		} else {
 			logT(trackID, "Store", "unique track, proceed with new trackID (%s)", trackID)
 		}
@@ -4995,6 +5168,23 @@ func (feed archiveFeed) imported(boundary context.Context, track archiveTrack) (
 	if history.Status == "skipped" {
 		return true, nil
 	}
+	if feed.source == "Safecast" && !track.Updated.IsZero() {
+		verified, err := feed.db.EnvironmentRecords(boundary, "safecast-revision", []string{track.ID}, database.WorkloadArchive)
+		if err != nil {
+			return false, err
+		}
+		if payload := verified[track.ID]; payload != nil {
+			var updated time.Time
+			if err := json.Unmarshal(payload, &updated); err != nil {
+				return false, err
+			}
+			if track.Updated.After(updated) {
+				return false, nil
+			}
+		} else if track.Updated.After(time.Unix(history.Imported, 0).Add(time.Second)) {
+			return false, nil
+		}
+	}
 	if feed.source != "AtomFast" || track.ExpectedPoints <= 0 {
 		return feed.db.TrackHasRawMarkers(boundary, history.TrackID)
 	}
@@ -5079,7 +5269,16 @@ func (feed archiveFeed) store(boundary context.Context, track archiveTrack) erro
 			return err
 		}
 	}
-	_, finalID, err := processAndStoreMarkersWithContextOptions(boundary, markers, storedID, feed.db, feed.db.Driver, false, database.WorkloadArchive, previousSpeeds)
+	finalID := storedID
+	hasRaw, err := feed.db.TrackHasRawMarkers(boundary, storedID)
+	if err != nil {
+		return err
+	}
+	if hasRaw {
+		err = reconcileExistingTrack(boundary, feed.db, storedID, identity, markers, true)
+	} else {
+		_, finalID, err = processAndStoreMarkersWithContextOptions(boundary, markers, storedID, feed.db, feed.db.Driver, false, database.WorkloadArchive, previousSpeeds)
+	}
 	if err != nil {
 		return err
 	}
@@ -5093,6 +5292,11 @@ func (feed archiveFeed) store(boundary context.Context, track archiveTrack) erro
 	}
 	if err := feed.db.EnsureImportHistory(boundary, source, track.ID, finalID, "imported", "", feed.db.Driver); err != nil {
 		return err
+	}
+	if source == "safecast" && !track.Updated.IsZero() {
+		if err := feed.db.SaveEnvironmentRecords(boundary, "safecast-revision", []database.EnvironmentRecord{{Key: track.ID, Payload: track.Updated}}); err != nil {
+			return err
+		}
 	}
 	if source == "atomfast" && track.ExpectedPoints > 0 {
 		count, err := feed.db.EnvironmentTrackMarkerCount(boundary, finalID)
@@ -9237,8 +9441,145 @@ func desktopSettingsFileExists() bool {
 // =====================
 // MAIN
 // =====================
+type trackSyncMode string
+
+func (mode *trackSyncMode) String() string   { return string(*mode) }
+func (mode *trackSyncMode) IsBoolFlag() bool { return true }
+func (mode *trackSyncMode) Set(input string) error {
+	if input == "true" {
+		input = "continue"
+	}
+	if !tracksync.ValidMode(input) || input == "status" {
+		return fmt.Errorf("use --sync, --sync=restart, --sync=link:TRACK:SOURCE:ID or --sync=confirm-flight:TRACK")
+	}
+	*mode = trackSyncMode(input)
+	return nil
+}
+
+var syncMode trackSyncMode
+
+func applySyncServiceSettings() error {
+	if isFlagExplicitlySet("db-path") || isFlagExplicitlySet("db-type") || isFlagExplicitlySet("db-conn") {
+		return nil
+	}
+	settings, directory, found, err := setupwizard.SyncSettings(*port, isFlagExplicitlySet("port"))
+	if err != nil || !found {
+		return err
+	}
+	if settings.Port != 0 {
+		*port = settings.Port
+	}
+	*dbType, *dbPath, *dbConn = settings.DBType, settings.DBPath, settings.DBConn
+	if *dbType == "" {
+		*dbType = "sqlite"
+	}
+	*desktopMode = false
+	return os.Chdir(directory)
+}
+
+func syncControl(config database.Config) (tracksync.Control, error) {
+	if config.DBType == "sqlite" || config.DBType == "chai" {
+		path := config.DBPath
+		if path == "" {
+			path = fmt.Sprintf("database-%d.%s", config.Port, config.DBType)
+		}
+		absolute, err := filepath.Abs(path)
+		if err != nil {
+			return tracksync.Control{}, err
+		}
+		if resolved, err := filepath.EvalSymlinks(absolute); err == nil {
+			absolute = resolved
+		}
+		return tracksync.LocalControl(absolute)
+	}
+	return tracksync.LocalControl(config.DBType + ":" + config.DBConn + ":" + fmt.Sprint(config.Port))
+}
+
+func syncCommand(stop <-chan struct{}, mode string, run func(string, io.Writer) error) error {
+	if mode == "continue" {
+		var status strings.Builder
+		if err := run("status", &status); err != nil {
+			return err
+		}
+		if status.Len() > 0 {
+			fmt.Print(status.String())
+			if input, err := os.Stdin.Stat(); err == nil && input.Mode()&os.ModeCharDevice != 0 {
+				fmt.Print("Продолжить [Enter] или начать заново [r]? ")
+				choice := make(chan string, 1)
+				go func() { line, _ := bufio.NewReader(os.Stdin).ReadString('\n'); choice <- strings.TrimSpace(line) }()
+				select {
+				case <-stop:
+					return context.Canceled
+				case answer := <-choice:
+					if strings.EqualFold(answer, "r") {
+						mode = "restart"
+					}
+				}
+			}
+		}
+	}
+	return run(mode, os.Stdout)
+}
+
+func syncSignals() (<-chan struct{}, func()) {
+	stop, done := make(chan struct{}), make(chan struct{})
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		select {
+		case <-signals:
+			close(stop)
+		case <-done:
+		}
+	}()
+	return stop, func() { signal.Stop(signals); close(done) }
+}
+
+func trackEnrichmentConfig(refresh <-chan enrichment.RefreshRequest, aircraft chan<- enrichment.AircraftRequest, httpClient *http.Client, geoid func(environment.Location) *float64) enrichment.Config {
+	return enrichment.Config{Refresh: refresh, Aircraft: aircraft, Live: *safecastRealtimeEnabled,
+		Radius: math.Max(20, math.Min(50, *environmentSnowRadius)), Geoid: geoid, Log: log.Printf,
+		Providers: environment.Providers{Archive: *environmentWeatherArchive, Forecast: *environmentWeatherForecast, Elevation: *environmentElevation, APIKey: os.Getenv("CHICHA_WEATHER_API_KEY"), Client: httpClient}}
+}
+
+func newSyncRunner(store *database.Database, refresh chan<- enrichment.RefreshRequest, safecastClient *safecastimport.Client, atomClient *atomfastimport.Client) tracksync.Runner {
+	return tracksync.Runner{DB: store, Refresh: refresh, Recover: func(stop <-chan struct{}, track string) error {
+		return syncUpstream(stop, store, track, safecastClient, atomClient)
+	}, Link: func(ctx context.Context, track, source, id string) error {
+		return linkSyncSource(ctx, store, track, source, id, safecastClient, atomClient)
+	}}
+}
+
+func runStandaloneSync(stop <-chan struct{}, store *database.Database, mode string) error {
+	workersStop := make(chan struct{})
+	archiveHTTP, archiveDone := importhttp.NewClient(workersStop, 2*time.Second)
+	weatherHTTP, weatherDone := importhttp.NewClient(workersStop, 2*time.Second)
+	refresh := make(chan enrichment.RefreshRequest)
+	aircraft := make(chan enrichment.AircraftRequest)
+	aircraftDone := enrichment.StartAircraft(workersStop, store, aircraft, false, log.Printf)
+	geoid, err := environment.EGM96()
+	if err != nil {
+		log.Printf("environmental geoid: %v", err)
+	}
+	config := trackEnrichmentConfig(refresh, aircraft, weatherHTTP, geoid)
+	config.ExplicitOnly = true
+	done := enrichment.Start(workersStop, store, config)
+	defer func() { close(workersStop); <-done; <-aircraftDone; <-archiveDone; <-weatherDone }()
+	safecastClient := safecastimport.NewClient(safecastimport.Config{HTTPClient: archiveHTTP})
+	atomClient := atomfastimport.NewClient(atomfastimport.Config{HTTPClient: archiveHTTP})
+	runner := newSyncRunner(store, refresh, safecastClient, atomClient)
+	return syncCommand(stop, mode, func(mode string, out io.Writer) error { return runner.Run(stop, mode, out) })
+}
+
 func main() {
+	flag.Var(&syncMode, "sync", "Recalculate altitude, weather and snow for all tracks; resume or use --sync=restart")
 	flag.Parse()
+	if syncMode != "" {
+		if err := applySyncServiceSettings(); err != nil {
+			log.Fatal(err)
+		}
+		runMap(nil, nil)
+		return
+	}
 	install := *installService || *setupWizardEnabled
 	if install && *uninstallService {
 		log.Fatal("choose one of --install or --uninstall")
@@ -9410,6 +9751,36 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 			log.Fatalf("db-conn is only valid for pgx or clickhouse drivers (current: %s)", *dbType)
 		}
 	}
+	control, controlErr := syncControl(dbCfg)
+	if syncMode != "" && controlErr != nil {
+		log.Fatal(controlErr)
+	}
+	var syncStop <-chan struct{}
+	if syncMode != "" {
+		stop, release := syncSignals()
+		defer release()
+		syncStop = stop
+		if control.Active() {
+			if err := syncCommand(stop, string(syncMode), func(mode string, out io.Writer) error { return control.Call(stop, mode, out) }); err != nil {
+				log.Fatal(err)
+			}
+			return
+		}
+		reservation, err := net.Listen("tcp", control.Address)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer reservation.Close()
+		if driverName == "sqlite" || driverName == "chai" {
+			path := dbCfg.DBPath
+			if path == "" {
+				path = fmt.Sprintf("database-%d.%s", dbCfg.Port, driverName)
+			}
+			if _, err := os.Stat(path); err != nil {
+				log.Fatalf("sync database: %v", err)
+			}
+		}
+	}
 	var err error
 	db, err = database.NewDatabase(dbCfg)
 	if err != nil {
@@ -9417,6 +9788,12 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 	}
 	if err = db.InitSchema(dbCfg, log.Printf); err != nil {
 		log.Fatalf("DB schema: %v", err)
+	}
+	if syncMode != "" {
+		if err := runStandaloneSync(syncStop, db, string(syncMode)); err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 	if *environmentRecovery != "" {
 		if err := recoverMetadataManifest(nil, db, *environmentRecovery); err != nil {
@@ -9439,15 +9816,15 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 
 	importers := parseImportSelection(*importSourcesFlag)
 	importStop := make(chan struct{})
-	safecastHTTP, safecastHTTPDone := importhttp.NewClient(importStop, time.Second)
+	safecastHTTP, safecastHTTPDone := importhttp.NewClient(importStop, 2*time.Second)
 	safecastClient := safecastimport.NewClient(safecastimport.Config{HTTPClient: safecastHTTP})
 	var importWorkers []<-chan struct{}
 	importWorkers = append(importWorkers, safecastHTTPDone, startSafecastDeviceRecovery(importStop, db, safecastClient))
-	atomFastClient := atomfastimport.NewClient(atomfastimport.Config{PageLimit: 100})
+	atomFastHTTP, atomFastHTTPDone := importhttp.NewClient(importStop, 2*time.Second)
+	atomFastClient := atomfastimport.NewClient(atomfastimport.Config{PageLimit: 100, HTTPClient: atomFastHTTP})
+	importWorkers = append(importWorkers, atomFastHTTPDone)
 	if importers.AtomFast {
-		atomFastHTTP, atomFastHTTPDone := importhttp.NewClient(importStop, time.Second)
-		atomFastClient = atomfastimport.NewClient(atomfastimport.Config{PageLimit: 100, HTTPClient: atomFastHTTP})
-		importWorkers = append(importWorkers, startArchiveFeed(importStop, atomFastFeed(db, atomFastClient)), atomFastHTTPDone)
+		importWorkers = append(importWorkers, startArchiveFeed(importStop, atomFastFeed(db, atomFastClient)))
 	}
 	if importers.Safecast {
 		importWorkers = append(importWorkers, startArchiveFeed(importStop, safecastFeed(db, safecastClient)))
@@ -9555,22 +9932,31 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 		log.Printf("environmental geoid: %v", geoidErr)
 	}
 	environmentStop := make(chan struct{})
-	aircraftDone := enrichment.StartAircraft(environmentStop, db, log.Printf)
-	var environmentDone <-chan struct{}
+	aircraft := make(chan enrichment.AircraftRequest)
+	aircraftDone := enrichment.StartAircraft(environmentStop, db, aircraft, true, log.Printf)
+	weatherHTTP, weatherDone := importhttp.NewClient(environmentStop, 2*time.Second)
+	refresh := make(chan enrichment.RefreshRequest)
+	config := trackEnrichmentConfig(refresh, aircraft, weatherHTTP, geoid)
+	config.ExplicitOnly = !*environmentEnabled
+	config.Recover = func(track string) error { return recoverUpstream(db, track, safecastClient, atomFastClient) }
+	environmentDone := enrichment.Start(environmentStop, db, config)
+	var syncDone <-chan struct{}
+	if controlErr == nil {
+		syncDone, controlErr = control.Serve(environmentStop, newSyncRunner(db, refresh, safecastClient, atomFastClient))
+	}
+	if controlErr != nil {
+		log.Printf("local sync control: %v", controlErr)
+	}
 	defer func() {
 		close(environmentStop)
-		<-aircraftDone
-		if environmentDone != nil {
-			<-environmentDone
+		if syncDone != nil {
+			<-syncDone
 		}
+		<-aircraftDone
+		<-environmentDone
+		<-weatherDone
 	}()
-	if *environmentEnabled {
-		radius := math.Max(20, math.Min(50, *environmentSnowRadius))
-		environmentDone = enrichment.Start(environmentStop, db, enrichment.Config{
-			Providers: environment.Providers{Archive: *environmentWeatherArchive, Forecast: *environmentWeatherForecast, Elevation: *environmentElevation, APIKey: os.Getenv("CHICHA_WEATHER_API_KEY"), Client: &http.Client{Timeout: 20 * time.Second}},
-			Live:      *safecastRealtimeEnabled, Radius: radius, Geoid: geoid, Log: log.Printf, Recover: func(track string) error { return recoverUpstream(db, track, safecastClient, atomFastClient) },
-		})
-	}
+
 	http.Handle("/ws/environment", websocketEnvironmentHandler(db, geoid))
 	http.HandleFunc("/get_markers", getMarkersHandler)
 	http.HandleFunc("/stream_playback", streamPlaybackHandler)

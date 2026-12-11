@@ -1,0 +1,275 @@
+package tracksync
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/matveynator/chicha-isotope-map/pkg/database"
+	"github.com/matveynator/chicha-isotope-map/pkg/enrichment"
+	"github.com/matveynator/chicha-isotope-map/pkg/importhttp"
+)
+
+const progressKind = "track-sync"
+
+// Progress identifies the completed prefix and the last durable marker page.
+type Progress struct {
+	Upper, Total, Completed, After int64
+	Through, Track                 string
+	Recovered, Finished            bool
+	RetryAt                        time.Time
+}
+
+type Runner struct {
+	DB      *database.Database
+	Refresh chan<- enrichment.RefreshRequest
+	Recover func(<-chan struct{}, string) error
+	Link    func(context.Context, string, string, string) error
+}
+
+func (runner Runner) Progress(ctx context.Context) (Progress, error) {
+	var progress Progress
+	records, err := runner.DB.EnvironmentRecords(ctx, progressKind, []string{"v1"}, database.WorkloadEnvironment)
+	if err != nil {
+		return progress, err
+	}
+	if record := records["v1"]; record != nil {
+		err = json.Unmarshal(record, &progress)
+	}
+	return progress, err
+}
+
+func (runner Runner) save(ctx context.Context, progress Progress) error {
+	return runner.DB.SaveEnvironmentRecords(ctx, progressKind, []database.EnvironmentRecord{{Key: "v1", Payload: progress}})
+}
+
+func (runner Runner) pause(ctx context.Context, stop <-chan struct{}, progress *Progress, out io.Writer, operation string, failure error) error {
+	if errors.Is(failure, context.Canceled) {
+		return failure
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	now := time.Now()
+	var status *importhttp.StatusError
+	var network *net.OpError
+	archiveUnavailable := errors.As(failure, &status) && (status.Code == http.StatusTooManyRequests || status.Code >= 500)
+	if !archiveUnavailable && !enrichment.Retryable(failure) && !errors.As(failure, &network) {
+		return fmt.Errorf("%s %s: %w", operation, progress.Track, failure)
+	}
+	progress.RetryAt = now.Add(enrichment.RetryDelay(failure))
+	if archiveUnavailable && status.RetryAt(now).After(progress.RetryAt) {
+		progress.RetryAt = status.RetryAt(now)
+	}
+	if err := runner.save(ctx, *progress); err != nil {
+		return errors.Join(failure, err)
+	}
+	if _, err := fmt.Fprintf(out, "%s %s: %v. Следующая попытка после %s.\n", operation, progress.Track, failure, progress.RetryAt.Local().Format(time.RFC3339)); err != nil {
+		return err
+	}
+	return waitRetry(stop, progress.RetryAt)
+}
+
+func waitRetry(stop <-chan struct{}, retryAt time.Time) error {
+	if delay := time.Until(retryAt); delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-stop:
+			return context.Canceled
+		case <-timer.C:
+		}
+	}
+	return nil
+}
+
+func (runner Runner) Run(stop <-chan struct{}, mode string, out io.Writer) error {
+	boundary, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-stop:
+			cancel()
+		case <-boundary.Done():
+		}
+	}()
+	if track, source, sourceID, ok := parseLink(mode); ok {
+		if runner.Link == nil {
+			return fmt.Errorf("source linking is unavailable")
+		}
+		if err := runner.Link(boundary, track, source, sourceID); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "Источник %s:%s связан с %s.\n", source, sourceID, track)
+		return nil
+	}
+	if track, ok := strings.CutPrefix(mode, "confirm-flight:"); ok {
+		count, err := runner.DB.EnvironmentTrackMarkerCount(boundary, track)
+		if err != nil {
+			return err
+		}
+		if count == 0 {
+			return fmt.Errorf("track %q not found", track)
+		}
+		confirmation := database.EnvironmentRecord{Key: track, Payload: struct {
+			Source string
+			At     time.Time
+		}{"operator", time.Now().UTC()}}
+		if err := runner.DB.SaveEnvironmentRecords(boundary, "plane-confirmation", []database.EnvironmentRecord{confirmation}); err != nil {
+			return err
+		}
+		if err := runner.DB.SaveEnvironmentRecords(boundary, "plane-confirmed", []database.EnvironmentRecord{{Key: track, Payload: true}}); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(out, "Полёт подтверждён: %s\n", track)
+		return err
+	}
+	progress, err := runner.Progress(boundary)
+	if err != nil {
+		return err
+	}
+	if mode == "status" {
+		if progress.Upper != 0 && !progress.Finished {
+			if progress.Track != "" {
+				_, err = fmt.Fprintf(out, "Продолжение: %d / %d треков, текущий %s, после точки %d\n", progress.Completed, progress.Total, progress.Track, progress.After)
+			} else if progress.Through != "" {
+				_, err = fmt.Fprintf(out, "Продолжение: %d / %d треков, после трека %s\n", progress.Completed, progress.Total, progress.Through)
+			}
+		}
+		return err
+	}
+	if time.Now().Before(progress.RetryAt) {
+		if _, err := fmt.Fprintf(out, "Следующая попытка после %s.\n", progress.RetryAt.Local().Format(time.RFC3339)); err != nil {
+			return err
+		}
+		if err := waitRetry(stop, progress.RetryAt); err != nil {
+			return err
+		}
+	}
+	if mode == "restart" || progress.Finished || progress.Upper == 0 {
+		upper, total, err := runner.DB.TrackSyncScope(boundary)
+		if err != nil {
+			return err
+		}
+		progress = Progress{Upper: upper, Total: total}
+	}
+	if err := runner.save(boundary, progress); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(out, "Треков в базе: %d. Обработано: %d.\n", progress.Total, progress.Completed); err != nil {
+		return err
+	}
+	for {
+		tracks, err := runner.DB.TrackSyncIDs(boundary, progress.Through, progress.Upper, 64)
+		if err != nil {
+			return err
+		}
+		if len(tracks) == 0 {
+			progress.Finished = true
+			if err := runner.save(boundary, progress); err != nil {
+				return err
+			}
+			_, err := fmt.Fprintf(out, "Сверка завершена. Обработано %d треков.\n", progress.Completed)
+			return err
+		}
+		for _, track := range tracks {
+			if progress.Track != track {
+				progress.Track, progress.After, progress.Recovered = track, 0, false
+				if err := runner.save(boundary, progress); err != nil {
+					return err
+				}
+			}
+			if _, err := fmt.Fprintf(out, "%d / %d — %s, после точки %d\n", progress.Completed+1, progress.Total, track, progress.After); err != nil {
+				return err
+			}
+			for !progress.Recovered && runner.Recover != nil {
+				if err := runner.Recover(stop, track); err != nil {
+					if err := runner.pause(boundary, stop, &progress, out, "Сверка", err); err != nil {
+						return err
+					}
+					continue
+				}
+				progress.Recovered = true
+				progress.RetryAt = time.Time{}
+				if err := runner.save(boundary, progress); err != nil {
+					return err
+				}
+			}
+			for {
+				result := runner.refresh(stop, track, progress.After)
+				if result.Err != nil {
+					if err := runner.pause(boundary, stop, &progress, out, "Расчёт", result.Err); err != nil {
+						return err
+					}
+					continue
+				}
+				progress.RetryAt = time.Time{}
+				if result.Complete {
+					progress.Through, progress.Track, progress.After, progress.Recovered = track, "", 0, false
+					progress.Completed++
+				} else {
+					progress.After = result.After
+				}
+				if err := runner.save(boundary, progress); err != nil {
+					return err
+				}
+				if result.Complete {
+					break
+				}
+			}
+		}
+	}
+}
+
+func (runner Runner) refresh(stop <-chan struct{}, track string, after int64) enrichment.RefreshResult {
+	reply := make(chan enrichment.RefreshResult, 1)
+	request := enrichment.RefreshRequest{Track: track, After: after, Stop: stop, Reply: reply}
+	select {
+	case <-stop:
+		return enrichment.RefreshResult{Err: context.Canceled}
+	case runner.Refresh <- request:
+	}
+	select {
+	case <-stop:
+		return enrichment.RefreshResult{Err: context.Canceled}
+	case result := <-reply:
+		return result
+	}
+}
+
+func ValidMode(mode string) bool {
+	if mode == "continue" || mode == "restart" || mode == "status" {
+		return true
+	}
+	track, confirm := strings.CutPrefix(mode, "confirm-flight:")
+	if confirm {
+		return validTrack(track)
+	}
+	_, _, _, ok := parseLink(mode)
+	return ok
+}
+
+func validTrack(track string) bool {
+	return track != "" && len(track) <= 128 && !strings.ContainsAny(track, "\r\n\x00/\\")
+}
+
+func parseLink(mode string) (track, source, id string, ok bool) {
+	fields, linked := strings.CutPrefix(mode, "link:")
+	if !linked {
+		return "", "", "", false
+	}
+	parts := strings.Split(fields, ":")
+	if len(parts) != 3 || !validTrack(parts[0]) || (parts[1] != "safecast" && parts[1] != "atomfast") {
+		return "", "", "", false
+	}
+	if parts[2] == "" || strings.IndexFunc(parts[2], func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+		return "", "", "", false
+	}
+	return parts[0], parts[1], parts[2], true
+}

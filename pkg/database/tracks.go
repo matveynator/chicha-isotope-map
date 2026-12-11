@@ -462,8 +462,8 @@ ORDER BY id%s;`, trackPlaceholder, fromPlaceholder, toPlaceholder, zoomTrackPlac
 	return out, errs
 }
 
-// StreamRawMarkersByTrackID streams only zoom=0 markers for one track. Raw
-// markers are the source of truth for rebuilding map zoom aggregates.
+// StreamRawMarkersByTrackID releases the database worker between pages so a
+// background rebuild can prepare map layers without delaying viewport reads.
 func (db *Database) StreamRawMarkersByTrackID(
 	ctx context.Context,
 	trackID string,
@@ -479,10 +479,8 @@ func (db *Database) StreamRawMarkersByTrackID(
 		ctx, cancel := queueFriendlyContext(ctx, serializedWaitFloor)
 		defer cancel()
 
-		nextPlaceholder := newPlaceholderGenerator(dbType)
-		trackPlaceholder := nextPlaceholder()
-		zoomPlaceholder := nextPlaceholder()
-		query := formatSQL(`SELECT id, doseRate, date, lon, lat, countRate, zoom, speed, trackID,
+		const pageSize = 256
+		const columns = `SELECT id, doseRate, date, lon, lat, countRate, zoom, speed, trackID,
        altitude,
        COALESCE(detector, '') AS detector,
        COALESCE(radiation, '') AS radiation,
@@ -495,66 +493,83 @@ func (db *Database) StreamRawMarkersByTrackID(
        COALESCE(country, '') AS country,
        COALESCE(original_metadata, '')
 FROM markers
-WHERE trackID = %s AND zoom = %s
-ORDER BY date, id;`, trackPlaceholder, zoomPlaceholder)
+WHERE trackID = %s AND zoom = 0`
+		trackPlaceholder := placeholder(dbType, 1)
+		afterDate := placeholder(dbType, 2)
+		sameDate := placeholder(dbType, 3)
+		afterID := placeholder(dbType, 4)
+		query := formatSQL(columns+` AND date >= %s AND (date > %s OR id > %s) ORDER BY date, id LIMIT %s`, trackPlaceholder, afterDate, sameDate, afterID, placeholder(dbType, 5))
+		firstPage := formatSQL(columns+` ORDER BY date, id LIMIT %s`, trackPlaceholder, placeholder(dbType, 2))
 
-		var batch []Marker
-		err := db.withSerializedConnectionFor(ctx, WorkloadWebRead, func(ctx context.Context, conn *sql.DB) error {
-			rows, err := conn.QueryContext(ctx, query, trackID, 0)
+		readPage := func(statement string, args []any) ([]Marker, error) {
+			batch := make([]Marker, 0, pageSize)
+			err := db.withSerializedConnectionFor(ctx, WorkloadArchive, func(ctx context.Context, conn *sql.DB) error {
+				rows, err := conn.QueryContext(ctx, statement, args...)
+				if err != nil {
+					return fmt.Errorf("stream raw markers: %w", err)
+				}
+				defer rows.Close()
+
+				for rows.Next() {
+					var m Marker
+					var altitude sql.NullFloat64
+					var temperature sql.NullFloat64
+					var humidity sql.NullFloat64
+					var rawOriginal string
+					if err := rows.Scan(&m.ID, &m.DoseRate, &m.Date, &m.Lon, &m.Lat, &m.CountRate, &m.Zoom, &m.Speed, &m.TrackID,
+						&altitude, &m.Detector, &m.Radiation, &temperature, &humidity,
+						&m.DeviceID, &m.Transport, &m.DeviceName, &m.Tube, &m.Country, &rawOriginal); err != nil {
+						return fmt.Errorf("scan raw marker: %w", err)
+					}
+					if altitude.Valid {
+						m.Altitude = altitude.Float64
+						m.AltitudeValid = true
+					}
+					if temperature.Valid {
+						m.Temperature = temperature.Float64
+						m.TemperatureValid = true
+					}
+					if humidity.Valid {
+						m.Humidity = humidity.Float64
+						m.HumidityValid = true
+					}
+					if err := decodeOriginal(&m, rawOriginal, dbType); err != nil {
+						return err
+					}
+					batch = append(batch, m)
+				}
+
+				if err := rows.Err(); err != nil {
+					return fmt.Errorf("iterate raw markers: %w", err)
+				}
+				return nil
+			})
 			if err != nil {
-				return fmt.Errorf("stream raw markers: %w", err)
+				return nil, err
 			}
-			defer rows.Close()
-
-			for rows.Next() {
-				var m Marker
-				var altitude sql.NullFloat64
-				var temperature sql.NullFloat64
-				var humidity sql.NullFloat64
-				var rawOriginal string
-				if err := rows.Scan(&m.ID, &m.DoseRate, &m.Date, &m.Lon, &m.Lat, &m.CountRate, &m.Zoom, &m.Speed, &m.TrackID,
-					&altitude, &m.Detector, &m.Radiation, &temperature, &humidity,
-					&m.DeviceID, &m.Transport, &m.DeviceName, &m.Tube, &m.Country, &rawOriginal); err != nil {
-					return fmt.Errorf("scan raw marker: %w", err)
-				}
-				if altitude.Valid {
-					m.Altitude = altitude.Float64
-					m.AltitudeValid = true
-				}
-				if temperature.Valid {
-					m.Temperature = temperature.Float64
-					m.TemperatureValid = true
-				}
-				if humidity.Valid {
-					m.Humidity = humidity.Float64
-					m.HumidityValid = true
-				}
-				if err := decodeOriginal(&m, rawOriginal, dbType); err != nil {
-					return err
-				}
-				batch = append(batch, m)
-			}
-
-			if err := rows.Err(); err != nil {
-				return fmt.Errorf("iterate raw markers: %w", err)
-			}
-			return nil
-		})
-		if err != nil {
-			errs <- err
-			return
+			return batch, nil
 		}
-
-		for _, m := range batch {
-			select {
-			case <-ctx.Done():
-				errs <- ctx.Err()
+		statement, args := firstPage, []any{trackID, pageSize}
+		for {
+			batch, err := readPage(statement, args)
+			if err != nil {
+				errs <- err
 				return
-			case out <- m:
 			}
+			for _, m := range batch {
+				select {
+				case <-ctx.Done():
+					errs <- ctx.Err()
+					return
+				case out <- m:
+				}
+			}
+			if len(batch) < pageSize {
+				return
+			}
+			last := batch[len(batch)-1]
+			statement, args = query, []any{trackID, last.Date, last.Date, last.ID, pageSize}
 		}
-
-		errs <- nil
 	}()
 
 	return out, errs

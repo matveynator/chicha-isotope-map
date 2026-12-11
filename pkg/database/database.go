@@ -779,6 +779,8 @@ func desiredIndexesPortable(dbType string) []struct{ name, sql string } {
 				`CREATE INDEX IF NOT EXISTS idx_markers_trackid_date ON markers (trackID, date)`},
 			{"idx_markers_trackid_id",
 				`CREATE INDEX IF NOT EXISTS idx_markers_trackid_id ON markers (trackID, id)`},
+			{"idx_import_history_track_id",
+				`CREATE INDEX IF NOT EXISTS idx_import_history_track_id ON import_history (track_id)`},
 			{"idx_markers_date",
 				`CREATE INDEX IF NOT EXISTS idx_markers_date ON markers (date)`},
 			{"idx_markers_zoom_date",
@@ -832,6 +834,8 @@ func desiredIndexesPortable(dbType string) []struct{ name, sql string } {
 				`CREATE INDEX IF NOT EXISTS idx_markers_trackid_date ON markers (trackID, date)`},
 			{"idx_markers_trackid_id",
 				`CREATE INDEX IF NOT EXISTS idx_markers_trackid_id ON markers (trackID, id)`},
+			{"idx_import_history_track_id",
+				`CREATE INDEX IF NOT EXISTS idx_import_history_track_id ON import_history (track_id)`},
 			{"idx_markers_date",
 				`CREATE INDEX IF NOT EXISTS idx_markers_date ON markers (date)`},
 			{"idx_markers_zoom_date",
@@ -3271,14 +3275,8 @@ func formatSQL(query string, fragments ...any) string {
 	return fmt.Sprintf(query, fragments...)
 }
 
-// DetectExistingTrackID scans the first incoming markers and tries to
-// recognise an already-stored track.
-// If ≥ threshold identical markers (lat,lon,date,doseRate) point to the
-// same TrackID, that TrackID is returned; otherwise an empty string is returned.
-//
-// – Works with any SQL driver: only simple equality, no vendor features.
-// – No mutexes: each call owns its slice and DB handle is concurrency-safe.
-// – Follows the “return early” advice: exits as soon as threshold is reached.
+// DetectExistingTrackID compares distinct samples against the raw layer and
+// requires a unique match before an importer may modify an existing track.
 func (db *Database) DetectExistingTrackID(
 	markers []Marker, // freshly-parsed markers (any zoom)
 	threshold int, // how many identical points constitute identity
@@ -3315,45 +3313,16 @@ func (db *Database) DetectExistingTrackID(
 		return "", nil
 	}
 
-	// Collect chunked work over a channel so we stay faithful to the project
-	// rule “share memory by communicating”. Each chunk translates into a
-	// single SQL statement, dramatically lowering round-trips for the pure-Go
-	// Chai driver while remaining portable for other engines.
 	const maxChunk = 32
-	chunkSize := maxChunk
-	if len(unique) < chunkSize {
-		chunkSize = len(unique)
-	}
-	chunks := make(chan []identityPoint)
-	done := make(chan struct{})
-	go func(points []identityPoint, size int, stop <-chan struct{}) {
-		defer close(chunks)
-		for start := 0; start < len(points); start += size {
-			end := start + size
-			if end > len(points) {
-				end = len(points)
-			}
-			select {
-			case <-stop:
-				return
-			case chunks <- points[start:end]:
-			}
-		}
-	}(unique, chunkSize, done)
-	defer close(done)
-
 	totals := make(map[string]int) // TrackID → aggregated identical hits
 	engine := strings.ToLower(dbType)
 
-	for block := range chunks {
-		if len(block) == 0 {
-			continue
-		}
-
+	for start := 0; start < len(unique); start += maxChunk {
+		block := unique[start:min(start+maxChunk, len(unique))]
 		var sb strings.Builder
 		// We write the SELECT+GROUP BY statement by hand so we can reuse it
 		// for every engine without relying on vendor-specific helpers.
-		sb.WriteString("SELECT trackID, COUNT(*) FROM markers WHERE ")
+		sb.WriteString("SELECT trackID, COUNT(*) FROM (SELECT DISTINCT trackID,lat,lon,date,doseRate FROM markers WHERE zoom=0 AND (")
 
 		args := make([]interface{}, 0, len(block)*4)
 		argPos := 0
@@ -3382,7 +3351,7 @@ func (db *Database) DetectExistingTrackID(
 			args = append(args, point.lat, point.lon, point.date, point.dose)
 		}
 
-		sb.WriteString(" GROUP BY trackID")
+		sb.WriteString(")) AS samples GROUP BY trackID")
 
 		rows, err := db.DB.Query(sb.String(), args...)
 		if err != nil {
@@ -3398,12 +3367,6 @@ func (db *Database) DetectExistingTrackID(
 				return "", errors.Join(fmt.Errorf("DetectExistingTrackID scan: %w", err), rows.Close())
 			}
 			totals[tid] += hits
-			if totals[tid] >= threshold {
-				if err := rows.Close(); err != nil {
-					return "", fmt.Errorf("DetectExistingTrackID close after match: %w", err)
-				}
-				return tid, nil // FOUND!
-			}
 		}
 
 		if err := rows.Err(); err != nil {
@@ -3414,7 +3377,17 @@ func (db *Database) DetectExistingTrackID(
 		}
 	}
 
-	return "", nil // unique track — safe to create a new one
+	var track string
+	for candidate, hits := range totals {
+		if hits < min(threshold, len(unique)) {
+			continue
+		}
+		if track != "" {
+			return "", fmt.Errorf("ambiguous original track: %s and %s", track, candidate)
+		}
+		track = candidate
+	}
+	return track, nil
 }
 
 // mergeContinuousRanges tries to collapse several [Min,Max] speed ranges

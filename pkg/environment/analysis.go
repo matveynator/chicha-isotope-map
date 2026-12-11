@@ -21,6 +21,9 @@ type Point struct {
 
 // MarkerAltitude projects only the vertical measurements used by the map popup.
 type MarkerAltitude struct {
+	SnowDepthMM       *float64 `json:"snowDepthMM,omitempty"`
+	AirTemperature    *float64 `json:"airTemperature,omitempty"`
+	DeviceTemperature *float64 `json:"deviceTemperature,omitempty"`
 	SeaLevel          *float64 `json:"seaLevel,omitempty"`
 	AboveGround       *float64 `json:"aboveGround,omitempty"`
 	Recorded          *float64 `json:"recorded,omitempty"`
@@ -30,13 +33,17 @@ type MarkerAltitude struct {
 
 func AltitudeForMarker(details Details, geoidHeight *float64) MarkerAltitude {
 	original := Value(details.Original)
+	conditions := Value(details.Environment)
+	altitude := MarkerAltitude{SnowDepthMM: conditions.SnowDepth, AirTemperature: conditions.AirTemperature}
+	if altitude.AirTemperature == nil {
+		altitude.DeviceTemperature = original.Temperature
+	}
 	if original.Altitude == nil || !finiteAltitude(*original.Altitude) ||
 		original.Fix == "V" || original.Fix == "none" || original.FixQuality != nil && *original.FixQuality == 0 {
-		return MarkerAltitude{}
+		return altitude
 	}
 
-	terrain := Value(details.Environment).Terrain
-	var altitude MarkerAltitude
+	terrain := conditions.Terrain
 	if terrain.Relative != nil && finiteAltitude(*terrain.Relative) {
 		altitude.AboveGround = terrain.Relative
 		altitude.GroundEstimated = true
@@ -70,12 +77,14 @@ func finiteAltitude(metres float64) bool {
 }
 
 func CalculateTerrain(original Original, terrain Terrain, undulation *float64) Terrain {
-	if original.Altitude == nil || terrain.Ground == nil || original.Fix == "V" || original.Fix == "none" || original.FixQuality != nil && *original.FixQuality == 0 {
+	if original.Altitude == nil || terrain.Ground == nil || !finiteAltitude(*original.Altitude) || !finiteAltitude(*terrain.Ground) || original.Fix == "V" || original.Fix == "none" || original.FixQuality != nil && *original.FixQuality == 0 {
 		return terrain
 	}
 	altitude := *original.Altitude
 	switch {
 	case original.Datum == terrain.Datum && terrain.Datum != "":
+	case original.Datum == "MSL" && terrain.Datum == "EGM96" && safecastGPSAltitude(original.Format):
+		// These logs report GPS altitude above sea level, so the DEM gives an estimated clearance.
 	case original.Datum == "WGS84" && terrain.Datum == "EGM96" && undulation != nil:
 		altitude -= *undulation
 	case original.Datum == "AGL":
@@ -94,6 +103,15 @@ func CalculateTerrain(original Original, terrain Terrain, undulation *float64) T
 		terrain.Uncertainty = &uncertainty
 	}
 	return terrain
+}
+
+func safecastGPSAltitude(format string) bool {
+	switch format {
+	case "BMRDD", "BNRDD", "BNXRDD", "CZRA1":
+		return true
+	default:
+		return strings.HasPrefix(format, "CZ") && strings.HasSuffix(format, "RDD")
+	}
 }
 
 func gpsUncertainty(original Original) (float64, bool) {

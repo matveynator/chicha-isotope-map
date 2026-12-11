@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -12,13 +13,31 @@ import (
 	"github.com/matveynator/chicha-isotope-map/pkg/environment"
 )
 
+// A refresh request owns its response and cancellation channels; only the
+// enrichment worker reserves quota and writes derived observations.
+type RefreshRequest struct {
+	Track string
+	After int64
+	Stop  <-chan struct{}
+	Reply chan<- RefreshResult
+}
+
+type RefreshResult struct {
+	After    int64
+	Complete bool
+	Err      error
+}
+
 type Config struct {
-	Live      bool
-	Recover   func(string) error
-	Providers environment.Providers
-	Radius    float64
-	Geoid     func(environment.Location) *float64
-	Log       func(string, ...any)
+	Refresh      <-chan RefreshRequest
+	Aircraft     chan<- AircraftRequest
+	ExplicitOnly bool
+	Live         bool
+	Recover      func(string) error
+	Providers    environment.Providers
+	Radius       float64
+	Geoid        func(environment.Location) *float64
+	Log          func(string, ...any)
 }
 
 type cursor struct {
@@ -33,7 +52,8 @@ type cursor struct {
 
 type position struct {
 	environment.Location
-	Weather environment.Weather
+	Weather   environment.Weather
+	CheckedAt time.Time
 }
 
 type weatherJob struct {
@@ -103,8 +123,11 @@ func Start(stop <-chan struct{}, db *database.Database, cfg Config) <-chan struc
 	}()
 	go func() {
 		defer close(done)
-		state := readCursor(db)
-		if !state.TailSet {
+		var state cursor
+		if !cfg.ExplicitOnly {
+			state = readCursor(db)
+		}
+		if !cfg.ExplicitOnly && !state.TailSet {
 			latest, err := db.LatestEnvironmentMarkerID(context.Background())
 			if err == nil {
 				state.NewAfter, state.TailSet = latest, true
@@ -113,64 +136,103 @@ func Start(stop <-chan struct{}, db *database.Database, cfg Config) <-chan struc
 		}
 		tick := 0
 		delay := time.Second
+		var periodic <-chan time.Time
+		if !cfg.ExplicitOnly {
+			periodic = time.After(delay)
+		}
+		var pendingRetry time.Time
 		for {
 			select {
 			case <-stop:
 				return
-			case <-time.After(delay):
-			}
-			tick++
-			nextDelay, err := processPage(stop, db, cfg, weatherJobs, terrainJobs, &state, tick)
-			delay = nextDelay
-			if err != nil && cfg.Log != nil {
-				cfg.Log("environmental enrichment: %v", err)
+			case request, open := <-cfg.Refresh:
+				if !open {
+					cfg.Refresh = nil
+					continue
+				}
+				select {
+				case <-request.Stop:
+					continue
+				default:
+				}
+				result := refreshTrackPage(request.Stop, db, cfg, weatherJobs, terrainJobs, request.Track, request.After)
+				select {
+				case <-stop:
+					return
+				case <-request.Stop:
+				case request.Reply <- result:
+				}
+			case <-periodic:
+				tick++
+				if !time.Now().Before(pendingRetry) && tick%2 == 1 {
+					key, track, after, err := db.NextTrackRefresh(context.Background())
+					if err == nil && key != "" {
+						result := refreshTrackPage(stop, db, cfg, weatherJobs, terrainJobs, track, after)
+						err = result.Err
+						if err == nil {
+							if result.Complete {
+								result.After = -1
+							}
+							err = db.SaveTrackRefresh(context.Background(), key, result.After)
+						}
+						if err != nil {
+							pendingRetry = time.Now().Add(RetryDelay(err))
+							if cfg.Log != nil {
+								cfg.Log("refresh track %s: %v", track, err)
+							}
+						}
+						periodic = time.After(time.Second)
+						continue
+					}
+				}
+				nextDelay, err := processPage(stop, db, cfg, weatherJobs, terrainJobs, &state, tick)
+				delay = nextDelay
+				periodic = time.After(delay)
+				if err != nil && cfg.Log != nil {
+					cfg.Log("environmental enrichment: %v", err)
+				}
 			}
 		}
 	}()
 	return done
 }
 
-func readCursor(db *database.Database) cursor {
-	var state cursor
-	records, err := db.EnvironmentRecords(context.Background(), "backfill", []string{"v1"}, database.WorkloadEnvironment)
-	if err == nil && records["v1"] != nil {
-		_ = json.Unmarshal(records["v1"], &state)
-	}
-	return state
-}
-
-func processPage(stop <-chan struct{}, db *database.Database, cfg Config, weatherJobs chan<- weatherJob, terrainJobs chan<- terrainJob, state *cursor, tick int) (time.Duration, error) {
-	boundary := context.Background()
-	now := time.Now().UTC()
-	if state.RetryAt > now.Unix() {
-		return min(15*time.Second, time.Unix(state.RetryAt, 0).Sub(now)), nil
-	}
-	markers, cursorType, err := loadPage(db, cfg, *state, tick)
+func refreshTrackPage(stop <-chan struct{}, db *database.Database, cfg Config, weatherJobs chan<- weatherJob, terrainJobs chan<- terrainJob, track string, after int64) RefreshResult {
+	markers, err := db.EnvironmentMarkers(context.Background(), track, after, 24)
 	if err != nil {
-		return time.Minute, err
+		return RefreshResult{After: after, Err: err}
 	}
 	if len(markers) == 0 {
-		// Keep following new IDs while periodically revisiting late commits and recent forecasts.
-		if state.ReviewAt == 0 {
-			state.ReviewAt = now.Add(24 * time.Hour).Unix()
-			err = saveCursor(db, *state)
-		} else if now.Unix() >= state.ReviewAt {
-			next := *state
-			next.After, next.LiveAfter, next.ReviewAt = 0, 0, now.Add(24*time.Hour).Unix()
-			if err = saveCursor(db, next); err == nil {
-				*state = next
-			}
+		if cfg.Aircraft == nil {
+			return RefreshResult{After: after, Err: errors.New("aircraft classification worker is unavailable")}
 		}
-		return 15 * time.Second, err
+		reply := make(chan error, 1)
+		select {
+		case <-stop:
+			return RefreshResult{After: after, Err: context.Canceled}
+		case cfg.Aircraft <- AircraftRequest{Track: track, Stop: stop, Reply: reply}:
+		}
+		var err error
+		select {
+		case <-stop:
+			err = context.Canceled
+		case err = <-reply:
+		}
+		return RefreshResult{After: after, Complete: err == nil, Err: err}
 	}
-	if cfg.Recover != nil {
-		recoverPage(db, cfg, markers, now)
+	if err := refreshObservations(stop, db, cfg, weatherJobs, terrainJobs, markers, time.Now().UTC(), true); err != nil {
+		return RefreshResult{After: after, Err: err}
 	}
-	weather, weatherErr := pageWeather(stop, db, cfg, weatherJobs, markers, now)
+	return RefreshResult{After: markers[len(markers)-1].ID}
+}
+
+func refreshObservations(stop <-chan struct{}, db *database.Database, cfg Config, weatherJobs chan<- weatherJob, terrainJobs chan<- terrainJob, markers []database.Marker, now time.Time, recheckWeather bool) error {
+	boundary := context.Background()
+	weather, weatherErr := pageWeather(stop, db, cfg, weatherJobs, markers, now, recheckWeather)
 	terrain, terrainErr := pageTerrain(stop, db, cfg, terrainJobs, markers, now)
 	details, err := getDetails(db, markers)
 	if err != nil {
-		return time.Minute, err
+		return err
 	}
 	for index, marker := range markers {
 		detail := details[index]
@@ -196,13 +258,13 @@ func processPage(stop <-chan struct{}, db *database.Database, cfg Config, weathe
 		details[index] = detail
 	}
 	if err := saveDetails(db, markers, details); err != nil {
-		return time.Minute, err
+		return err
 	}
 	flight := make([]database.EnvironmentRecord, 0, len(markers))
 	for index, marker := range markers {
 		select {
 		case <-stop:
-			return time.Second, nil
+			return context.Canceled
 		default:
 		}
 		if marker.RealtimeSource {
@@ -210,7 +272,7 @@ func processPage(stop <-chan struct{}, db *database.Database, cfg Config, weathe
 		}
 		previous := environment.Value(details[index].Airborne)
 		if err := analyzeMarker(db, cfg, marker, &details[index]); err != nil {
-			return time.Minute, err
+			return err
 		}
 		current := environment.Value(details[index].Airborne)
 		if current.Status == "airborne" || previous.Status == "airborne" {
@@ -218,13 +280,51 @@ func processPage(stop <-chan struct{}, db *database.Database, cfg Config, weathe
 		}
 	}
 	if err := db.SaveEnvironmentRecords(boundary, "flight", flight); err != nil {
-		return time.Minute, err
+		return err
 	}
 	if err := saveDetails(db, markers, details); err != nil {
+		return err
+	}
+	return errors.Join(weatherErr, terrainErr)
+}
+
+func readCursor(db *database.Database) cursor {
+	var state cursor
+	records, err := db.EnvironmentRecords(context.Background(), "backfill", []string{"v1"}, database.WorkloadEnvironment)
+	if err == nil && records["v1"] != nil {
+		_ = json.Unmarshal(records["v1"], &state)
+	}
+	return state
+}
+
+func processPage(stop <-chan struct{}, db *database.Database, cfg Config, weatherJobs chan<- weatherJob, terrainJobs chan<- terrainJob, state *cursor, tick int) (time.Duration, error) {
+	now := time.Now().UTC()
+	if state.RetryAt > now.Unix() {
+		return min(15*time.Second, time.Unix(state.RetryAt, 0).Sub(now)), nil
+	}
+	markers, cursorType, err := loadPage(db, cfg, *state, tick)
+	if err != nil {
 		return time.Minute, err
 	}
-	if failure := errors.Join(weatherErr, terrainErr); failure != nil {
-		return deferProviderRetry(db, state, now, failure)
+	if len(markers) == 0 {
+		// Keep following new IDs while periodically revisiting late commits and recent forecasts.
+		if state.ReviewAt == 0 {
+			state.ReviewAt = now.Add(24 * time.Hour).Unix()
+			err = saveCursor(db, *state)
+		} else if now.Unix() >= state.ReviewAt {
+			next := *state
+			next.After, next.LiveAfter, next.ReviewAt = 0, 0, now.Add(24*time.Hour).Unix()
+			if err = saveCursor(db, next); err == nil {
+				*state = next
+			}
+		}
+		return 15 * time.Second, err
+	}
+	if cfg.Recover != nil {
+		recoverPage(db, cfg, markers, now)
+	}
+	if err := refreshObservations(stop, db, cfg, weatherJobs, terrainJobs, markers, now, false); err != nil {
+		return deferProviderRetry(db, state, now, err)
 	}
 	next := *state
 	next.RetryAt, next.Attempts = 0, 0
@@ -392,7 +492,7 @@ func nearbyKeys(query environment.WeatherQuery, recent bool) []string {
 	return keys
 }
 
-func pageWeather(stop <-chan struct{}, db *database.Database, cfg Config, jobs chan<- weatherJob, markers []database.Marker, now time.Time) ([]environment.Weather, error) {
+func pageWeather(stop <-chan struct{}, db *database.Database, cfg Config, jobs chan<- weatherJob, markers []database.Marker, now time.Time, recheck bool) ([]environment.Weather, error) {
 	results := make([]environment.Weather, len(markers))
 	for _, recent := range []bool{false, true} {
 		kind := "weather-v1:" + cfg.Providers.Archive
@@ -427,6 +527,11 @@ func pageWeather(stop <-chan struct{}, db *database.Database, cfg Config, jobs c
 				if json.Unmarshal(body, &previous) != nil {
 					continue
 				}
+				// Old partial cache entries can predate the available weather fields.
+				missing := previous.Weather.SnowDepth == nil || previous.Weather.AirTemperature == nil
+				if recheck && missing && previous.CheckedAt.Before(now.AddDate(0, -1, 0)) {
+					continue
+				}
 				distance := environment.Distance(request.Location, previous.Location)
 				if distance <= 500 && distance < bestDistance {
 					closest, bestDistance = previous, distance
@@ -457,7 +562,7 @@ func pageWeather(stop <-chan struct{}, db *database.Database, cfg Config, jobs c
 				}
 				records := make([]database.EnvironmentRecord, 0, len(batch))
 				for index, request := range batch {
-					entry := position{request.Location, response.Weather[index]}
+					entry := position{Location: request.Location, Weather: response.Weather[index], CheckedAt: now}
 					entryKey := weatherKey(request, recent)
 					cached[entryKey] = entry
 					records = append(records, database.EnvironmentRecord{Key: entryKey, Payload: entry})
@@ -559,7 +664,7 @@ func reserveQuota(db *database.Database, kind string, now time.Time, units, limi
 	return db.SaveEnvironmentRecords(context.Background(), "environment-quota", []database.EnvironmentRecord{{Key: key, Payload: spent + units}})
 }
 
-func retryDelay(err error) time.Duration {
+func RetryDelay(err error) time.Duration {
 	var quota quotaError
 	if errors.As(err, &quota) {
 		return quota.wait
@@ -569,6 +674,13 @@ func retryDelay(err error) time.Duration {
 		return max(time.Minute, provider.Delay(time.Now()))
 	}
 	return time.Minute
+}
+
+func Retryable(err error) bool {
+	var quota quotaError
+	var provider *environment.ProviderError
+	return errors.As(err, &quota) ||
+		errors.As(err, &provider) && (provider.Status == http.StatusTooManyRequests || provider.Status >= 500)
 }
 
 func recoverPage(db *database.Database, cfg Config, markers []database.Marker, now time.Time) {
@@ -622,7 +734,7 @@ func loadPage(db *database.Database, cfg Config, state cursor, tick int) ([]data
 }
 
 func deferProviderRetry(db *database.Database, state *cursor, now time.Time, failure error) (time.Duration, error) {
-	delay := max(retryDelay(failure), time.Minute<<min(state.Attempts, 6))
+	delay := max(RetryDelay(failure), time.Minute<<min(state.Attempts, 6))
 	next := *state
 	next.Attempts = min(state.Attempts+1, 7)
 	next.RetryAt = now.Add(delay).Unix()

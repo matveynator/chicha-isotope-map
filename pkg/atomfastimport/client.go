@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/matveynator/chicha-isotope-map/pkg/importhttp"
+
 	"github.com/matveynator/chicha-isotope-map/pkg/database"
 )
 
@@ -171,7 +173,7 @@ func (c *Client) getJSON(ctx context.Context, path string, target any) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("AtomCloud %s: HTTP %s", path, resp.Status)
+		return &importhttp.StatusError{Operation: "AtomCloud " + path, Code: resp.StatusCode, RetryAfter: resp.Header.Get("Retry-After")}
 	}
 	decoder := json.NewDecoder(resp.Body)
 	if err := decoder.Decode(target); err != nil {
