@@ -3054,6 +3054,8 @@ func (db *Database) StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 			args = append(args, dateTo)
 		}
 
+		baseWhere := sb.String()
+		baseArgs := append([]any(nil), args...)
 		appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft, wideMarkerViewport(minLat, minLon, maxLat, maxLon))
 
 		where := sb.String()
@@ -3063,25 +3065,6 @@ func (db *Database) StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 			return
 		}
 		const pageSize = 256
-		trackArgs := append(append([]any(nil), args...), "")
-		trackPlaceholder := placeholder(dbType, len(trackArgs))
-		baseQuery := formatSQL(`SELECT id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,
-                                     COALESCE(altitude, 0) AS altitude,
-                                     COALESCE(detector, '') AS detector,
-                                     COALESCE(radiation, '') AS radiation,
-                                     COALESCE(temperature, 0) AS temperature,
-                                     COALESCE(humidity, 0) AS humidity,
-                                     COALESCE(device_id, '') AS device_id,
-                                     COALESCE(transport, '') AS transport,
-                                     COALESCE(device_name, '') AS device_name,
-                                     COALESCE(tube, '') AS tube,
-                                     COALESCE(country, '') AS country
-                              FROM markers WHERE %s AND trackID = %s`, where, trackPlaceholder)
-		firstPage := formatSQL("%s ORDER BY date, id LIMIT %d", baseQuery, pageSize)
-		date1 := placeholder(dbType, len(trackArgs)+1)
-		date2 := placeholder(dbType, len(trackArgs)+2)
-		id := placeholder(dbType, len(trackArgs)+3)
-		nextPage := formatSQL("%s AND (date > %s OR (date = %s AND id > %s)) ORDER BY date, id LIMIT %d", baseQuery, date1, date2, id, pageSize)
 		const transportBatchSize = 100
 		var statuses map[string]AircraftStatus
 		for trackIndex, trackID := range trackIDs {
@@ -3092,7 +3075,29 @@ func (db *Database) StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 					return
 				}
 			}
-			trackArgs[len(trackArgs)-1] = trackID
+			var trackWhere strings.Builder
+				trackWhere.WriteString(baseWhere)
+				trackArgs := append([]any(nil), baseArgs...)
+				appendPlaybackTrackSpeedFilter(&trackWhere, &trackArgs, speedRanges, dbType, aircraft, statuses[trackID])
+				trackArgs = append(trackArgs, trackID)
+			trackPlaceholder := placeholder(dbType, len(trackArgs))
+			baseQuery := formatSQL(`SELECT id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,
+                                     COALESCE(altitude, 0) AS altitude,
+                                     COALESCE(detector, '') AS detector,
+                                     COALESCE(radiation, '') AS radiation,
+                                     COALESCE(temperature, 0) AS temperature,
+                                     COALESCE(humidity, 0) AS humidity,
+                                     COALESCE(device_id, '') AS device_id,
+                                     COALESCE(transport, '') AS transport,
+                                     COALESCE(device_name, '') AS device_name,
+                                     COALESCE(tube, '') AS tube,
+                                     COALESCE(country, '') AS country
+                              FROM markers WHERE %s AND trackID = %s`, trackWhere.String(), trackPlaceholder)
+			firstPage := formatSQL("%s ORDER BY date, id LIMIT %d", baseQuery, pageSize)
+			date1 := placeholder(dbType, len(trackArgs)+1)
+			date2 := placeholder(dbType, len(trackArgs)+2)
+			id := placeholder(dbType, len(trackArgs)+3)
+			nextPage := formatSQL("%s AND (date > %s OR (date = %s AND id > %s)) ORDER BY date, id LIMIT %d", baseQuery, date1, date2, id, pageSize)
 			query, pageArgs := firstPage, trackArgs
 			for {
 				page, err := db.playbackMarkerPage(ctx, query, pageArgs)
