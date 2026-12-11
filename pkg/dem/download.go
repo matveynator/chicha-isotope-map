@@ -116,12 +116,18 @@ func downloadCatalogue(boundary context.Context, stop <-chan struct{}, priority 
 	}
 	completion := filepath.Join(directory, ".complete-v1")
 	if _, err := os.Stat(completion); err == nil {
+		if logf != nil {
+			logf("DEM %s: catalogue already downloaded in %s", model, directory)
+		}
 		return nil
 	} else if !os.IsNotExist(err) {
 		return err
 	}
 	if model == ASTER30 && os.Getenv("EARTHDATA_TOKEN") == "" {
 		return fmt.Errorf("ASTER requires EARTHDATA_TOKEN from NASA Earthdata")
+	}
+	if logf != nil {
+		logf("DEM %s: fetching tile catalogue; cached tiles remain available", model)
 	}
 	catalogue, err := tileCatalogue(boundary, client, model)
 	if err != nil {
@@ -138,7 +144,11 @@ func downloadCatalogue(boundary context.Context, stop <-chan struct{}, priority 
 		names[tile.name] = struct{}{}
 	}
 	publishCoverage(names)
+	if logf != nil {
+		logf("DEM %s: catalogue ready, %d tiles; resuming download", model, len(catalogue))
+	}
 	failed := false
+	nextProgress := time.Now().Add(30 * time.Second)
 	for index, tile := range catalogue {
 		if cancelled(stop, nil) {
 			return context.Canceled
@@ -147,11 +157,16 @@ func downloadCatalogue(boundary context.Context, stop <-chan struct{}, priority 
 		select {
 		case name := <-priority:
 			if urgent, exists := byName[name]; exists {
+				if _, err := os.Stat(filepath.Join(directory, tileFilename(name, model))); errors.Is(err, os.ErrNotExist) && logf != nil {
+					logf("DEM %s: downloading priority tile %s", model, name)
+				}
 				if err := downloadTile(boundary, client, directory, urgent, model); err != nil {
 					failed = true
 					if logf != nil {
 						logf("DEM %s: %v", urgent.name, err)
 					}
+				} else if logf != nil {
+					logf("DEM %s: priority tile %s ready", model, name)
 				}
 			}
 		default:
@@ -162,8 +177,9 @@ func downloadCatalogue(boundary context.Context, stop <-chan struct{}, priority 
 				logf("DEM %s: %v", tile.name, err)
 			}
 		}
-		if logf != nil && (index+1)%500 == 0 {
-			logf("DEM: checked %d/%d tiles", index+1, len(catalogue))
+		if logf != nil && time.Now().After(nextProgress) {
+			logf("DEM %s: checked %d/%d tiles", model, index+1, len(catalogue))
+			nextProgress = time.Now().Add(30 * time.Second)
 		}
 	}
 	if failed {

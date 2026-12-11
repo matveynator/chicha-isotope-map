@@ -1404,7 +1404,7 @@ func TestSyncRecalculatesLocalDEMAfterSourceRecovery(t *testing.T) {
 	}))
 	defer weatherServer.Close()
 	worker := enrichment.Start(stop, store, enrichment.Config{
-		ExplicitOnly: true, Refresh: refresh, Aircraft: aircraft, DEM: requests,
+		Refresh: refresh, Aircraft: aircraft, DEM: requests,
 		Providers: environment.Providers{Archive: weatherServer.URL, Client: weatherServer.Client()},
 	})
 	defer func() { close(stop); <-worker; <-aircraftDone; <-demDone }()
@@ -1428,9 +1428,18 @@ func TestSyncRecalculatesLocalDEMAfterSourceRecovery(t *testing.T) {
 	if environment.Value(altitude.SeaLevel) != 500 || environment.Value(altitude.AboveGround) != 115 {
 		t.Fatalf("recovered GPS and local terrain not combined: %+v", altitude)
 	}
+	deadline := time.Now().Add(8 * time.Second)
+	for altitude.AirTemperature == nil && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+		if err := store.HydrateEnvironment(t.Context(), stored); err != nil {
+			t.Fatal(err)
+		}
+		altitude = environment.AltitudeForMarker(*stored[0].Environmental, nil)
+	}
 	if altitude.AirTemperature == nil || *altitude.AirTemperature != -2.5 ||
-		altitude.SnowDepthMM == nil || *altitude.SnowDepthMM != 40 {
-		t.Fatalf("weather did not reach the marker popup: %+v", altitude)
+		altitude.SnowDepthMM == nil || *altitude.SnowDepthMM != 40 ||
+		altitude.AboveGround == nil || *altitude.AboveGround != 115 {
+		t.Fatalf("weather and terrain did not reach the marker popup: %+v", altitude)
 	}
 
 	plane, err := store.EnvironmentRecords(t.Context(), "plane-agl", []string{point.TrackID}, database.WorkloadEnvironment)

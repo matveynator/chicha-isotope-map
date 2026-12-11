@@ -91,7 +91,9 @@ func Start(stop <-chan struct{}, directory string, model Model, priority chan<- 
 							select {
 							case <-downloaded:
 							default:
-								result.Err = ErrDownloading
+								if result.Err == nil {
+									result.Err = fmt.Errorf("%w: %s", ErrDownloading, name)
+								}
 								select {
 								case priority <- name:
 								default:

@@ -14,8 +14,8 @@ import (
 	"github.com/matveynator/chicha-isotope-map/pkg/environment"
 )
 
-// A refresh request owns its response and cancellation channels; only the
-// enrichment worker reserves quota and writes derived observations.
+// A refresh request transfers the right to reply for one page. Its session
+// closes when the caller no longer needs the result.
 type RefreshRequest struct {
 	Track string
 	After int64
@@ -83,7 +83,15 @@ type terrainReply struct {
 func Start(stop <-chan struct{}, db *database.Database, cfg Config) <-chan struct{} {
 	done := make(chan struct{})
 	weatherJobs := make(chan weatherJob, 1)
-	terrainJobs := make(chan terrainJob, 1)
+	refresh := cfg.Refresh
+	var terrainDone <-chan struct{}
+	var terrainJobs chan terrainJob
+	if cfg.DEM != nil {
+		terrainDone = startTrackTerrain(stop, db, cfg)
+		refresh = nil
+	} else {
+		terrainJobs = make(chan terrainJob, 1)
+	}
 	go func() {
 		for {
 			select {
@@ -104,28 +112,33 @@ func Start(stop <-chan struct{}, db *database.Database, cfg Config) <-chan struc
 			}
 		}
 	}()
-	go func() {
-		for {
-			select {
-			case <-stop:
-				return
-			case job := <-terrainJobs:
+	if terrainJobs != nil {
+		go func() {
+			for {
 				select {
 				case <-stop:
 					return
-				default:
-				}
-				results, err := cfg.Providers.Ground(job.Locations)
-				select {
-				case <-stop:
-					return
-				case job.Reply <- terrainReply{results, err}:
+				case job := <-terrainJobs:
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					results, err := cfg.Providers.Ground(job.Locations)
+					select {
+					case <-stop:
+						return
+					case job.Reply <- terrainReply{results, err}:
+					}
 				}
 			}
-		}
-	}()
+		}()
+	}
 	go func() {
 		defer close(done)
+		if terrainDone != nil {
+			defer func() { <-terrainDone }()
+		}
 		var state cursor
 		if !cfg.ExplicitOnly {
 			state = readCursor(db)
@@ -148,9 +161,9 @@ func Start(stop <-chan struct{}, db *database.Database, cfg Config) <-chan struc
 			select {
 			case <-stop:
 				return
-			case request, open := <-cfg.Refresh:
+			case request, open := <-refresh:
 				if !open {
-					cfg.Refresh = nil
+					refresh = nil
 					continue
 				}
 				select {
@@ -168,23 +181,22 @@ func Start(stop <-chan struct{}, db *database.Database, cfg Config) <-chan struc
 			case <-periodic:
 				tick++
 				if !time.Now().Before(pendingRetry) && tick%2 == 1 {
-					key, track, after, err := db.NextTrackRefresh(context.Background())
+					key, track, after, err := db.NextTrackWeather(context.Background())
 					if err == nil && key != "" {
-						result := refreshTrackPage(stop, db, cfg, weatherJobs, terrainJobs, track, after)
+						result := refreshWeatherTrackPage(stop, db, cfg, weatherJobs, track, after)
 						err = result.Err
 						if err == nil {
-							if result.Complete {
-								result.After = -1
-							}
-							err = db.SaveTrackRefresh(context.Background(), key, result.After)
-						}
-						if err != nil {
-							pendingRetry = time.Now().Add(RetryDelay(err))
-							if cfg.Log != nil {
-								cfg.Log("refresh track %s: %v", track, err)
-							}
+							err = db.SaveTrackWeather(context.Background(), key, result.After)
 						}
 						periodic = time.After(time.Second)
+					}
+					if err != nil {
+						pendingRetry = time.Now().Add(RetryDelay(err))
+						if cfg.Log != nil {
+							cfg.Log("weather refresh %s: %v; retry at %s", track, err, pendingRetry.Format(time.RFC3339))
+						}
+					}
+					if key != "" {
 						continue
 					}
 				}
@@ -200,27 +212,27 @@ func Start(stop <-chan struct{}, db *database.Database, cfg Config) <-chan struc
 	return done
 }
 
+func refreshWeatherTrackPage(stop <-chan struct{}, db *database.Database, cfg Config, weatherJobs chan<- weatherJob, track string, after int64) RefreshResult {
+	markers, err := db.EnvironmentMarkers(context.Background(), track, after, 24)
+	if err != nil {
+		return RefreshResult{After: after, Err: err}
+	}
+	if len(markers) == 0 {
+		return RefreshResult{After: -1, Complete: true}
+	}
+	if err := refreshObservations(stop, db, cfg, weatherJobs, nil, markers, time.Now().UTC(), true); err != nil {
+		return RefreshResult{After: after, Err: err}
+	}
+	return RefreshResult{After: markers[len(markers)-1].ID}
+}
+
 func refreshTrackPage(stop <-chan struct{}, db *database.Database, cfg Config, weatherJobs chan<- weatherJob, terrainJobs chan<- terrainJob, track string, after int64) RefreshResult {
 	markers, err := db.EnvironmentMarkers(context.Background(), track, after, 24)
 	if err != nil {
 		return RefreshResult{After: after, Err: err}
 	}
 	if len(markers) == 0 {
-		if cfg.Aircraft == nil {
-			return RefreshResult{After: after, Err: errors.New("aircraft classification worker is unavailable")}
-		}
-		reply := make(chan error, 1)
-		select {
-		case <-stop:
-			return RefreshResult{After: after, Err: context.Canceled}
-		case cfg.Aircraft <- AircraftRequest{Track: track, Stop: stop, Reply: reply}:
-		}
-		var err error
-		select {
-		case <-stop:
-			err = context.Canceled
-		case err = <-reply:
-		}
+		err := projectTrackAircraft(stop, cfg.Aircraft, track)
 		return RefreshResult{After: after, Complete: err == nil, Err: err}
 	}
 	if err := refreshObservations(stop, db, cfg, weatherJobs, terrainJobs, markers, time.Now().UTC(), true); err != nil {
@@ -231,7 +243,11 @@ func refreshTrackPage(stop <-chan struct{}, db *database.Database, cfg Config, w
 
 func refreshObservations(stop <-chan struct{}, db *database.Database, cfg Config, weatherJobs chan<- weatherJob, terrainJobs chan<- terrainJob, markers []database.Marker, now time.Time, recheckWeather bool) error {
 	boundary := context.Background()
-	terrain, terrainErr := pageTerrain(stop, db, cfg, terrainJobs, markers, now)
+	var terrain []environment.Terrain
+	var terrainErr error
+	if terrainJobs != nil {
+		terrain, terrainErr = pageTerrain(stop, db, cfg, terrainJobs, markers, now)
+	}
 	weather, weatherErr := pageWeather(stop, db, cfg, weatherJobs, markers, now, recheckWeather)
 	details, err := getDetails(db, markers)
 	if err != nil {
@@ -254,7 +270,7 @@ func refreshObservations(stop <-chan struct{}, db *database.Database, cfg Config
 			result.Weather = environment.PreferWeather(weather[index], result.Weather)
 		}
 		if index < len(terrain) && (terrainErr == nil || terrain[index].Ground != nil) {
-			if cfg.DEM != nil || terrain[index].Ground != nil || result.Ground == nil {
+			if terrain[index].Ground != nil || result.Ground == nil {
 				result.Terrain = environment.CalculateTerrain(environment.Value(detail.Original), terrain[index], geoid)
 			}
 		}
@@ -365,39 +381,7 @@ func location(marker database.Marker) environment.Location {
 }
 
 func getDetails(db *database.Database, markers []database.Marker) ([]environment.Details, error) {
-	keys := make([]string, len(markers))
-	for index, marker := range markers {
-		keys[index] = key(marker)
-	}
-	out := make([]environment.Details, len(markers))
-	const batchSize = 100
-	for start := 0; start < len(keys); start += batchSize {
-		end := min(len(keys), start+batchSize)
-		stored, err := db.EnvironmentRecords(context.Background(), "measurement", keys[start:end], database.WorkloadEnvironment)
-		if err != nil {
-			return nil, err
-		}
-		recovered, err := db.EnvironmentRecords(context.Background(), "recovered-original", keys[start:end], database.WorkloadEnvironment)
-		if err != nil {
-			return nil, err
-		}
-		for index := start; index < end; index++ {
-			if payload := stored[keys[index]]; payload != nil {
-				if err := json.Unmarshal(payload, &out[index]); err != nil {
-					return nil, err
-				}
-			}
-			if payload := recovered[keys[index]]; payload != nil {
-				var original environment.Original
-				if err := json.Unmarshal(payload, &original); err != nil {
-					return nil, err
-				}
-				out[index].Original = &original
-			}
-
-		}
-	}
-	return out, nil
+	return db.LoadEnvironmentDetails(context.Background(), markers, database.WorkloadEnvironment)
 }
 
 func saveDetails(db *database.Database, markers []database.Marker, details []environment.Details) error {

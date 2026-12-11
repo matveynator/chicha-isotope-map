@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -54,24 +55,60 @@ func (db *Database) TrackImportSources(ctx context.Context, track string) ([]Imp
 }
 
 const trackRefreshKind = "track-refresh"
+const trackWeatherKind = "track-weather"
 
 func (db *Database) QueueTrackRefresh(ctx context.Context, track string) error {
 	key := track + ":" + strconv.FormatInt(time.Now().UnixNano(), 10)
-	return db.SaveTrackRefresh(ctx, key, 0)
+	// Each stage can make progress even if scheduling the other stage fails.
+	return errors.Join(db.SaveTrackWeather(ctx, key, 0), db.SaveTrackRefresh(ctx, key, 0))
+}
+
+func (db *Database) QueueTrackWeather(ctx context.Context, track string) error {
+	key := track + ":" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	return db.SaveTrackWeather(ctx, key, 0)
 }
 
 func (db *Database) SaveTrackRefresh(ctx context.Context, key string, after int64) error {
 	return db.SaveEnvironmentRecords(ctx, trackRefreshKind, []EnvironmentRecord{{Key: key, Payload: after}})
 }
 
+// EnsureTrackWeather promotes uploads queued by older versions without
+// overwriting weather progress already recorded by the independent worker.
+func (db *Database) EnsureTrackWeather(ctx context.Context, key string) error {
+	records, err := db.EnvironmentRecords(ctx, trackWeatherKind, []string{key}, WorkloadEnvironment)
+	if err != nil || records[key] != nil {
+		return err
+	}
+	return db.SaveTrackWeather(ctx, key, 0)
+}
+
+func (db *Database) SaveTrackWeather(ctx context.Context, key string, after int64) error {
+	return db.SaveEnvironmentRecords(ctx, trackWeatherKind, []EnvironmentRecord{{Key: key, Payload: after}})
+}
+
 func (db *Database) NextTrackRefresh(ctx context.Context) (key, track string, after int64, err error) {
-	query := `SELECT record_key,payload FROM environment_records WHERE kind='track-refresh' AND payload<>'-1' ORDER BY record_key LIMIT 1`
+	return db.NextTrackRefreshAfter(ctx, "")
+}
+
+func (db *Database) NextTrackRefreshAfter(ctx context.Context, afterKey string) (key, track string, after int64, err error) {
+	return db.nextTrackStage(ctx, trackRefreshKind, afterKey)
+}
+
+func (db *Database) NextTrackWeather(ctx context.Context) (key, track string, after int64, err error) {
+	return db.nextTrackStage(ctx, trackWeatherKind, "")
+}
+
+func (db *Database) nextTrackStage(ctx context.Context, kind, afterKey string) (key, track string, after int64, err error) {
+	// Both kind strings are internal constants. Literal predicates let the
+	// planners use the partial queue indexes on SQLite and PostgreSQL.
+	afterArg := placeholder(db.Driver, 1)
+	query := formatSQL("SELECT record_key,payload FROM environment_records WHERE kind='%s' AND payload<>'-1' AND record_key>%s ORDER BY record_key LIMIT 1", kind, afterArg)
 	if db.Driver == "clickhouse" {
-		query = `SELECT record_key,argMax(payload,version) AS latest FROM environment_records WHERE kind='track-refresh' GROUP BY record_key HAVING latest<>'-1' ORDER BY record_key LIMIT 1`
+		query = formatSQL("SELECT record_key,argMax(payload,version) AS latest FROM environment_records WHERE kind='%s' AND record_key>%s GROUP BY record_key HAVING latest<>'-1' ORDER BY record_key LIMIT 1", kind, afterArg)
 	}
 	var payload string
 	err = db.withSerializedConnectionFor(ctx, WorkloadEnvironment, func(boundary context.Context, connection *sql.DB) error {
-		return connection.QueryRowContext(boundary, query).Scan(&key, &payload)
+		return connection.QueryRowContext(boundary, query, afterKey).Scan(&key, &payload)
 	})
 	if err == sql.ErrNoRows {
 		return "", "", 0, nil
@@ -79,15 +116,12 @@ func (db *Database) NextTrackRefresh(ctx context.Context) (key, track string, af
 	if err != nil {
 		return "", "", 0, err
 	}
-	track, _, _ = strings.Cut(key, ":")
-	if end := strings.LastIndexByte(key, ':'); end > 0 {
-		track = key[:end]
-	}
+	end := strings.LastIndexByte(key, ':')
 	after, err = strconv.ParseInt(payload, 10, 64)
-	if err != nil || track == "" {
+	if err != nil || end <= 0 {
 		return "", "", 0, fmt.Errorf("invalid track refresh record %q", key)
 	}
-	return key, track, after, nil
+	return key, key[:end], after, nil
 }
 
 func (db *Database) TrackLayersNeedRepair(ctx context.Context, track string) (bool, error) {

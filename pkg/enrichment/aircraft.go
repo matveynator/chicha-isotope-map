@@ -3,7 +3,6 @@ package enrichment
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"math"
 	"time"
 
@@ -143,33 +142,12 @@ func classifyAircraftTrack(stop <-chan struct{}, db *database.Database, boundary
 		if len(markers) == 0 {
 			break
 		}
-		keys := make([]string, len(markers))
-		for index, marker := range markers {
-			keys[index] = database.EnvironmentMarkerKey(marker)
-		}
-		saved, err := db.EnvironmentRecords(boundary, "measurement", keys, database.WorkloadEnvironment)
-		if err != nil {
-			return err
-		}
-		recovered, err := db.EnvironmentRecords(boundary, "recovered-original", keys, database.WorkloadEnvironment)
+		details, err := db.LoadEnvironmentDetails(boundary, markers, database.WorkloadEnvironment)
 		if err != nil {
 			return err
 		}
 		for index, marker := range markers {
-			var details environment.Details
-			if record := saved[keys[index]]; record != nil {
-				if err := json.Unmarshal(record, &details); err != nil {
-					return fmt.Errorf("decode altitude for %s: %w", track, err)
-				}
-			}
-			if record := recovered[keys[index]]; record != nil {
-				var original environment.Original
-				if err := json.Unmarshal(record, &original); err != nil {
-					return fmt.Errorf("decode recovered altitude for %s: %w", track, err)
-				}
-				details.Original = &original
-			}
-			if height := aircraftHeight(details, marker.Original); height != nil {
+			if height := aircraftHeight(details[index], marker.Original); height != nil {
 				known++
 				if *height > 10 {
 					above++

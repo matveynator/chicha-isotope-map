@@ -2,12 +2,15 @@ package enrichment
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/matveynator/chicha-isotope-map/pkg/database"
 	_ "github.com/matveynator/chicha-isotope-map/pkg/database/drivers"
+	"github.com/matveynator/chicha-isotope-map/pkg/dem"
 	"github.com/matveynator/chicha-isotope-map/pkg/environment"
 )
 
@@ -164,8 +167,8 @@ func TestAircraftTrackAltitudeProjection(t *testing.T) {
 	}
 	for _, test := range []struct {
 		selection database.AircraftSelection
-		speeds []database.SpeedRange
-		want int
+		speeds    []database.SpeedRange
+		want      int
 	}{
 		{database.AircraftInclude, []database.SpeedRange{{Min: 70, Max: 1000}}, 10},
 		{database.AircraftExclude, []database.SpeedRange{{Min: 7, Max: 70}}, 1},
@@ -174,5 +177,104 @@ func TestAircraftTrackAltitudeProjection(t *testing.T) {
 		if err != nil || len(markers) != test.want {
 			t.Fatalf("reviewed ground filter: got %d want %d, error %v", len(markers), test.want, err)
 		}
+	}
+}
+
+func TestQueuedTerrainCompletesWhenWeatherBudgetIsExhausted(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "terrain-quota.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	const archive = "https://weather.example/archive"
+	const track = "helicopter"
+	boundary := t.Context()
+	marker := database.Marker{TrackID: track, Date: 1704150000, Lat: 49.1, Lon: 14.3, Speed: 25, DoseRate: .12,
+		Original: &environment.Original{Format: "BNRDD", Datum: "MSL", Fix: "A", Altitude: environment.Number("500")}}
+	if err := store.InsertMarkersBulk(boundary, nil, []database.Marker{marker}, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.QueueTrackRefresh(boundary, track); err != nil {
+		t.Fatal(err)
+	}
+	if err := reserveQuota(store, "weather-v1:"+archive, time.Now(), 6000, 6000); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	requests := make(chan dem.Request)
+	demDone := make(chan struct{})
+	go func() {
+		defer close(demDone)
+		for {
+			select {
+			case <-stop:
+				return
+			case request := <-requests:
+				elevations := make([]dem.Elevation, len(request.Points))
+				for index := range elevations {
+					elevations[index] = dem.Elevation{Metres: 385, Valid: true}
+				}
+				select {
+				case <-request.Session:
+				case request.Reply <- dem.Result{Elevations: elevations}:
+				}
+			}
+		}
+	}()
+	aircraft := make(chan AircraftRequest)
+	aircraftDone := StartAircraft(stop, store, aircraft, false, t.Logf)
+	weatherWaiting := make(chan struct{}, 1)
+	logf := func(format string, args ...any) {
+		if strings.Contains(fmt.Sprintf(format, args...), "daily provider budget exhausted") {
+			select {
+			case weatherWaiting <- struct{}{}:
+			default:
+			}
+		}
+	}
+	done := Start(stop, store, Config{DEM: requests, Aircraft: aircraft, Log: logf, Providers: environment.Providers{Archive: archive}})
+	defer func() { close(stop); <-done; <-aircraftDone; <-demDone }()
+	select {
+	case <-weatherWaiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("weather did not reach its exhausted budget")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		key, _, _, err := store.NextTrackRefresh(boundary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if key == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("terrain queue remained blocked by the weather budget")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	markers, err := store.EnvironmentMarkers(boundary, track, 0, 10)
+	if err != nil || len(markers) != 1 {
+		t.Fatalf("raw measurements: %d, %v", len(markers), err)
+	}
+	if err := store.HydrateEnvironment(boundary, markers); err != nil {
+		t.Fatal(err)
+	}
+	altitude := environment.AltitudeForMarker(*markers[0].Environmental, nil)
+	if altitude.AboveGround == nil || *altitude.AboveGround != 115 || altitude.AirTemperature != nil {
+		t.Fatalf("terrain projection depends on unavailable weather: %+v", altitude)
+	}
+	statuses, err := store.TrackAircraftStatuses(boundary, []string{track})
+	if err != nil || statuses[track] != database.AircraftConfirmed {
+		t.Fatalf("aircraft projection: %v, %v", statuses, err)
+	}
+	_, weatherTrack, after, err := store.NextTrackWeather(boundary)
+	if err != nil || weatherTrack != track || after != 0 {
+		t.Fatalf("weather stage did not stay queued: %q, %d, %v", weatherTrack, after, err)
 	}
 }
