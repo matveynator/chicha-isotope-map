@@ -16,6 +16,7 @@ type Marker struct {
 	Zoom           int                   `json:"zoom"`                   // Zoom level
 	Speed          float64               `json:"speed"`                  // Speed of the measurement point
 	TrackID        string                `json:"trackID"`                // Identifier of the track
+	TrackType      string                `json:"trackType,omitempty"` // Transport classification for track views and playback.
 	AggregateKey   string                `json:"aggregateKey,omitempty"` // Stable map-cell key used to replace aggregate winners while streaming.
 	Altitude       float64               `json:"altitude,omitempty"`     // Elevation in metres above sea level when provided
 	Detector       string                `json:"detector,omitempty"`     // Detector model or type recorded for the point
