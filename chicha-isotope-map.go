@@ -1129,11 +1129,7 @@ func processBGeigieZenFile(
 	if err != nil {
 		return database.Bounds{}, trackID, err
 	}
-	bounds, stored, err := processAndStoreMarkers(markers, trackID, db, dbType)
-	if err == nil && stored == trackID {
-		err = db.QueueTrackRefresh(context.Background(), stored)
-	}
-	return bounds, stored, err
+	return processAndStoreMarkers(markers, trackID, db, dbType)
 }
 
 func parseBGeigieLog(reader io.Reader) ([]database.Marker, error) {
@@ -4919,6 +4915,11 @@ func processAndStoreMarkersWithContextOptions(
 	<-progressDone
 
 	logT(trackID, "Store", "✔ stored (new %d markers)", len(allZoom))
+	if insertLane == database.WorkloadUserUpload {
+		if err := db.QueueTrackRefresh(context.Background(), trackID); err != nil {
+			logT(trackID, "DEM", "queue elevation: %v", err)
+		}
+	}
 	return bbox, trackID, nil
 }
 
@@ -7942,6 +7943,7 @@ type environmentMessage struct {
 	Marker   *database.Marker            `json:"marker,omitempty"`
 	Summary  *markerStreamSummary        `json:"summary,omitempty"`
 	Altitude *environment.MarkerAltitude `json:"altitude,omitempty"`
+	TrackType string                     `json:"trackType,omitempty"`
 	Error    string                      `json:"error,omitempty"`
 }
 
@@ -8052,7 +8054,20 @@ func markerAltitudeWebSocket(store *database.Database, geoid func(environment.Lo
 		geoidHeight = geoid(environment.Location{Lat: marker.Lat, Lon: marker.Lon})
 	}
 	altitude := environment.AltitudeForMarker(details, geoidHeight)
-	_ = websocket.JSON.Send(connection, environmentMessage{Event: "altitude", Altitude: &altitude})
+	trackType := "ped"
+	if marker.Speed >= 70 {
+		trackType = "plane"
+	} else if marker.Speed >= 7 {
+		trackType = "car"
+	}
+	for _, kind := range []string{"plane-agl", "plane-confirmed"} {
+		records, err := store.EnvironmentRecords(boundary, kind, []string{marker.TrackID}, database.WorkloadWebRead)
+		if err == nil && string(records[marker.TrackID]) == "true" {
+			trackType = "plane"
+			break
+		}
+	}
+	_ = websocket.JSON.Send(connection, environmentMessage{Event: "altitude", Altitude: &altitude, TrackType: trackType})
 }
 
 func streamFilteredMarkersWebSocket(store *database.Database, connection *websocket.Conn, request *http.Request) {
