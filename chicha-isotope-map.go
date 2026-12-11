@@ -3675,7 +3675,7 @@ func fillOriginal(target *environment.Original, source environment.Original, ori
 		return false
 	}
 	target.Provenance = provenance
-	if target.Format == "legacy" {
+	if target.Format == "legacy" || target.Format == "" {
 		target.Format = source.Format
 	}
 	return true
