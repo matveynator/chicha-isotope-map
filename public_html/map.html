@@ -2114,7 +2114,8 @@ body, html {
           width: min(260px, calc(100vw - 22px));
         }
 
-        .track-marker-bubble.has-terrain-altitude {
+        .track-marker-bubble.has-terrain-altitude,
+        .track-marker-bubble.has-marker-weather {
           width: min(336px, calc(100vw - 22px));
         }
 
@@ -2129,7 +2130,8 @@ body, html {
           grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
         }
 
-        .has-terrain-altitude .track-marker-meta {
+        .has-terrain-altitude .track-marker-meta,
+        .has-marker-weather .track-marker-meta {
           grid-template-columns: minmax(0, 4fr) minmax(0, 5fr);
         }
 
@@ -2184,11 +2186,11 @@ body, html {
         }
 
         @media (max-width: 380px) {
-          .has-terrain-altitude .track-marker-meta {
+          .has-altitude .track-marker-meta {
             grid-template-columns: minmax(0, 1fr);
           }
 
-          .has-terrain-altitude .track-marker-altitude {
+          .has-altitude .track-marker-altitude {
             padding-inline-start: 0;
             padding-top: 5px;
             border-inline-start: 0;
@@ -10599,23 +10601,22 @@ function renderDetectorName(detectorName, trackID, clickable) {
     if (!altitude) return '';
     const belowGround = groundMetres < 0;
     const readings = [
-      ['marker_altitude_label', altitude.seaLevel, altitude.seaLevelEstimated],
+      ['marker_altitude_label', altitude.seaLevel, 'meter', altitude.seaLevelEstimated, ''],
       [belowGround ? 'marker_altitude_below' : 'marker_altitude_ground',
-        Math.abs(groundMetres), altitude.groundEstimated, belowGround ? '↓' : '↑'],
-      ['marker_altitude_recorded', altitude.recorded, false]
+        Number.isFinite(groundMetres) ? Math.abs(groundMetres) : undefined,
+        'meter', altitude.groundEstimated, belowGround ? '↓' : '↑'],
+      ['marker_altitude_recorded', altitude.recorded, 'meter', false, ''],
+      ['marker_snow_depth', altitude.snowDepthMM > 0 ? altitude.snowDepthMM : undefined, 'millimeter', true, '❄'],
+      ['marker_air_temperature', altitude.airTemperature, 'celsius', true, ''],
+      ['marker_device_temperature', altitude.deviceTemperature, 'celsius', false, '']
     ];
-    const formatter = new Intl.NumberFormat([currentAppLocale(), 'en'], {
-      style: 'unit', unit: 'meter', unitDisplay: 'short', maximumFractionDigits: 0
-    });
-    const rows = readings.filter(([, metres]) => Number.isFinite(metres)).map(([label, metres, estimated, direction]) => {
-      const formattedMetres = formatter.format(metres);
-      const directionIcon = direction
-        ? `<span class="track-marker-altitude-direction" aria-hidden="true">${direction}</span>`
-        : '';
-      const seaLevelHint = label === 'marker_altitude_label'
-        ? ` title="${escapeHtml(translate('marker_altitude_sea'))}"`
-        : '';
-      return `<dt${seaLevelHint}>${directionIcon}${escapeHtml(translate(label))}</dt><dd>${estimated ? '≈ ' : ''}${escapeHtml(formattedMetres)}</dd>`;
+    const rows = readings.filter(([, reading]) => Number.isFinite(reading)).map(([label, reading, unit, estimated, icon]) => {
+      const formatter = new Intl.NumberFormat([currentAppLocale(), 'en'], {
+        style: 'unit', unit, unitDisplay: 'short', maximumFractionDigits: unit === 'meter' ? 0 : 1
+      });
+      const symbol = icon ? `<span class="track-marker-altitude-direction" aria-hidden="true">${icon}</span>` : '';
+      const hint = label === 'marker_altitude_label' ? ` title="${escapeHtml(translate('marker_altitude_sea'))}"` : '';
+      return `<dt${hint}>${symbol}${escapeHtml(translate(label))}:</dt><dd>${estimated ? '≈ ' : ''}${escapeHtml(formatter.format(reading))}</dd>`;
     });
     return rows.length ? `<dl class="track-marker-altitude">${rows.join('')}</dl>` : '';
   }
@@ -10635,6 +10636,8 @@ function renderDetectorName(detectorName, trackID, clickable) {
     const altitudeBlock = fixed ? buildTrackMarkerAltitude(altitude, showGroundAltitude ? groundMetres : undefined) : '';
     const altitudeClass = altitudeBlock ? ' has-altitude' : '';
     const terrainClass = showGroundAltitude ? ' has-terrain-altitude' : '';
+    const weatherClass = fixed && altitude && (altitude.snowDepthMM > 0 ||
+      Number.isFinite(altitude.airTemperature) || Number.isFinite(altitude.deviceTemperature)) ? ' has-marker-weather' : '';
     const altitudeStatus = fixed && altitudeUnavailable
       ? `<div class="track-marker-altitude-status" role="status">${escapeHtml(translate('marker_altitude_unavailable'))}</div>`
       : '';
@@ -10662,7 +10665,7 @@ function renderDetectorName(detectorName, trackID, clickable) {
       : `<span class="track-marker-track-pill is-inactive">${trackIDContent}</span>`;
 
     return `
-      <div class="track-marker-bubble${fixedClass}${altitudeClass}${terrainClass}" style="--marker-level-color:${doseColor};">
+      <div class="track-marker-bubble${fixedClass}${altitudeClass}${terrainClass}${weatherClass}" style="--marker-level-color:${doseColor};">
         <div class="track-marker-bubble-main">
           <p class="track-marker-label">${translate('radiation_reading_label')}:</p>
           <div class="track-marker-primary"><span class="track-marker-dose-number">${(doseRate * 100).toFixed(2)}</span> <span class="track-marker-dose-unit">${translate('unit_micro_roentgen_per_hour')}</span></div>

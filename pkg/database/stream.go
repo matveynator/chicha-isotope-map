@@ -44,9 +44,9 @@ func appendMarkerSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []
 		appendSpeedRangeClause(sb, args, ranges, dbType)
 		return
 	}
-	qualified := "SELECT record_key FROM environment_records WHERE kind='plane-agl' AND payload='true'"
+	qualified := "SELECT record_key FROM environment_records WHERE kind IN ('plane-agl','plane-confirmed') AND payload='true'"
 	if dbType == "clickhouse" {
-		qualified = "SELECT record_key FROM environment_records WHERE kind='plane-agl' GROUP BY record_key HAVING argMax(payload,version)='true'"
+		qualified = "SELECT record_key FROM environment_records WHERE kind IN ('plane-agl','plane-confirmed') GROUP BY kind,record_key HAVING argMax(payload,version)='true'"
 	}
 	if aircraft[0] == AircraftInclude {
 		sb.WriteString(" AND (trackID IN (" + qualified + ")")

@@ -1,11 +1,26 @@
 package importhttp
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"time"
 )
+
+type StatusError struct {
+	Operation  string
+	Code       int
+	RetryAfter string
+}
+
+func (failure *StatusError) Error() string {
+	return fmt.Sprintf("%s: HTTP %d", failure.Operation, failure.Code)
+}
+
+func (failure *StatusError) RetryAt(now time.Time) time.Time {
+	return retryTime(now, failure.RetryAfter)
+}
 
 type requestJob struct {
 	request *http.Request

@@ -185,3 +185,54 @@ func OpenRuntime(port int) ([]string, *os.File, error) {
 	logFile, err := os.OpenFile(paths.log, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 	return arguments, logFile, err
 }
+
+// SyncSettings resolves an installed service without opening its runtime log.
+func SyncSettings(port int, explicitPort bool) (Defaults, string, bool, error) {
+	programRoot, _, _, err := serviceRoots()
+	if err != nil {
+		return Defaults{}, "", false, err
+	}
+	entries, err := os.ReadDir(programRoot)
+	if errors.Is(err, os.ErrNotExist) {
+		return Defaults{}, "", false, nil
+	}
+	if err != nil {
+		return Defaults{}, "", false, err
+	}
+	executable, _ := os.Executable()
+	executable, _ = filepath.EvalSymlinks(executable)
+	var candidates []servicePaths
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		candidatePort, err := strconv.Atoi(entry.Name())
+		if err != nil || explicitPort && candidatePort != port {
+			continue
+		}
+		paths, err := resolveServicePaths(candidatePort)
+		if err != nil {
+			continue
+		}
+		if _, err := os.Stat(paths.settings); err != nil {
+			continue
+		}
+		if installed, err := filepath.EvalSymlinks(paths.binary); err == nil && installed == executable {
+			settings, err := readServiceDefaults(paths)
+			return settings, paths.data, true, err
+		}
+		candidates = append(candidates, paths)
+	}
+	if len(candidates) == 0 {
+		return Defaults{}, "", false, nil
+	}
+	if len(candidates) > 1 {
+		ports := make([]int, len(candidates))
+		for index, paths := range candidates {
+			ports[index] = paths.port
+		}
+		return Defaults{}, "", false, fmt.Errorf("установлено несколько экземпляров на портах %v, выберите --port", ports)
+	}
+	settings, err := readServiceDefaults(candidates[0])
+	return settings, candidates[0].data, true, err
+}

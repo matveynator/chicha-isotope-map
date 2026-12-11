@@ -9,6 +9,8 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"github.com/matveynator/chicha-isotope-map/pkg/importhttp"
 )
 
 // DownloadLogFile downloads a bGeigie log payload from the Safecast source URL
@@ -37,7 +39,7 @@ func (c *Client) DownloadLogFile(ctx context.Context, sourceURL string) ([]byte,
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("download http %d", resp.StatusCode)
+		return nil, "", &importhttp.StatusError{Operation: "Safecast log download", Code: resp.StatusCode, RetryAfter: resp.Header.Get("Retry-After")}
 	}
 
 	content, err := io.ReadAll(resp.Body)

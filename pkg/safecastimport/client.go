@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/matveynator/chicha-isotope-map/pkg/importhttp"
 )
 
 // Config collects Safecast API options so callers can stay explicit about
@@ -195,13 +197,16 @@ func (c *Client) FetchImport(ctx context.Context, id int64) (Import, error) {
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return Import{}, fmt.Errorf("safecast import %d HTTP %d", id, response.StatusCode)
+		return Import{}, &importhttp.StatusError{Operation: fmt.Sprintf("Safecast import %d", id), Code: response.StatusCode, RetryAfter: response.Header.Get("Retry-After")}
 	}
 	var record importRaw
 	if err := json.NewDecoder(response.Body).Decode(&record); err != nil {
 		return Import{}, err
 	}
-	if record.ID != id || strings.TrimSpace(record.Source.URL) == "" {
+	if record.ID == id && strings.TrimSpace(record.Source.URL) == "" {
+		return Import{}, &importhttp.StatusError{Operation: fmt.Sprintf("Safecast original log %d", id), Code: http.StatusNotFound}
+	}
+	if record.ID != id {
 		return Import{}, fmt.Errorf("no original log for Safecast import %d", id)
 	}
 	return Import{ID: record.ID, SourceURL: record.Source.URL, Status: record.Status}, nil
