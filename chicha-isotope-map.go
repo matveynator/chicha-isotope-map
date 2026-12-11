@@ -9487,6 +9487,9 @@ func applySyncServiceSettings() error {
 		*port = settings.Port
 	}
 	*dbType, *dbPath, *dbConn = settings.DBType, settings.DBPath, settings.DBConn
+	if !isFlagExplicitlySet("high-resolution") && !isFlagExplicitlySet("hight-resolution") {
+		*highResolution = settings.HighResolution
+	}
 	if *dbType == "" {
 		*dbType = "sqlite"
 	}
@@ -9636,6 +9639,7 @@ func main() {
 		defaults := setupwizard.Defaults{
 			Port: *port, Domain: *domain, DBType: databaseType, DBPath: *dbPath, DBConn: *dbConn,
 			SafecastLive: *safecastRealtimeEnabled, ArchivePath: *jsonArchivePathFlag,
+			HighResolution: *highResolution, ResolutionSet: isFlagExplicitlySet("high-resolution") || isFlagExplicitlySet("hight-resolution"),
 			ImportTGZURL: *importTGZURLFlag, SupportEmail: *supportEmail,
 		}
 		if err := setupwizard.Run(os.Stdin, os.Stdout, defaults); err != nil {
