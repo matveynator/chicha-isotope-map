@@ -7742,12 +7742,12 @@ function renderTrackViewMarker(marker, zoomLevel, index) {
       icon: L.divIcon({className:'', html: icon.html, iconSize:[icon.size, icon.size], iconAnchor:[icon.radius, icon.radius]})
     })
     .addTo(map)
-    .bindTooltip(getTooltipContent(marker), { direction:'top', className:'custom-tooltip', offset:[0,-8], interactive:true })
+    .bindTooltip(() => getTooltipContent(marker), { direction:'top', className:'custom-tooltip', offset:[0,-8], interactive:true })
     .bindPopup(getPopupContent(marker));
   } else {
     rendered = createDoseMarkerWithContrastOutline(marker.lat, marker.lon, marker.doseRate, marker.speed, zoomLevel)
     .addTo(map)
-    .bindTooltip(getTooltipContent(marker), { direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true });
+    .bindTooltip(() => getTooltipContent(marker), { direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true });
     bindTrackMarkerPopup(rendered, marker);
   }
 
@@ -9975,7 +9975,7 @@ function createDateRangeSlider(){
     }
     const circle = createDoseMarkerWithContrastOutline(marker.lat, marker.lon, marker.doseRate, marker.speed, zoomLevel)
     .addTo(map)
-    .bindTooltip(getTooltipContent(marker), { direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true });
+    .bindTooltip(() => getTooltipContent(marker), { direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true });
     bindTrackMarkerPopup(circle, marker);
 
     circle.doseRate = marker.doseRate;
@@ -10746,7 +10746,7 @@ function getTooltipContent(marker) {
 
 function bindTrackMarkerPopup(layer, marker) {
   layer.sourceMarker = marker;
-  layer.bindPopup(() => getPopupContent(marker), { className: 'track-marker-popup' });
+  layer.bindPopup(() => getPopupContent(marker, marker.popupAltitude), { className: 'track-marker-popup' });
   layer.on('popupopen', openTrackMarkerAltitude);
   layer.on('popupclose', closeTrackMarkerAltitude);
 }
@@ -10764,6 +10764,7 @@ function openTrackMarkerAltitude(event) {
   const layer = event.target;
   const marker = layer.sourceMarker;
   const popup = event.popup;
+  popup.setContent(getPopupContent(marker, marker.popupAltitude));
   if (!marker.trackID) return;
 
   const endpoint = new URL('/ws/environment', window.location.href);
@@ -10787,10 +10788,13 @@ function openTrackMarkerAltitude(event) {
   function finish(altitude, failure) {
     if (layer.markerAltitudeSocket !== socket) return;
     closeTrackMarkerAltitude(event);
-    if (altitude?.trackType) marker.trackType = altitude.trackType;
+    if (altitude) {
+      marker.popupAltitude = altitude;
+      if (altitude.trackType) marker.trackType = altitude.trackType;
+    }
     if (failure) console.warn('Marker altitude lookup:', failure);
     if (layer.isPopupOpen()) {
-      popup.setContent(getPopupContent(marker, altitude, Boolean(failure)));
+      popup.setContent(getPopupContent(marker, marker.popupAltitude, Boolean(failure)));
     }
   }
 
@@ -11043,7 +11047,7 @@ function attachTrackMarkerHitTarget(visibleMarker, markerData, targetLayer) {
     keyboard: false,
     zIndexOffset: 1000
   })
-  .bindTooltip(getTooltipContent(markerData), { direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true });
+  .bindTooltip(() => getTooltipContent(markerData), { direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true });
   bindTrackMarkerPopup(hitTarget, markerData);
 
   visibleMarker.__hitTarget = hitTarget;
@@ -11434,7 +11438,7 @@ function updateLiveLayerOnly(state, options) {
             const marker = L.marker([placedLatLng.lat, placedLatLng.lng], {
               icon: L.divIcon({className:'', html: icon.html, iconSize:[icon.size, icon.size], iconAnchor:[icon.radius, icon.radius]})
             })
-            .bindTooltip(getTooltipContent(entry.marker), { direction:'top', className:'custom-tooltip', offset:[0,-8], interactive:true })
+            .bindTooltip(() => getTooltipContent(entry.marker), { direction:'top', className:'custom-tooltip', offset:[0,-8], interactive:true })
             .bindPopup(getPopupContent(entry.marker));
             marker.doseRate = entry.marker.doseRate;
             marker.date = entry.marker.date;
@@ -11593,11 +11597,11 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
       marker = L.marker([placedLatLng.lat, placedLatLng.lng], {
         icon: L.divIcon({className:'', html: icon.html, iconSize:[icon.size, icon.size], iconAnchor:[icon.radius, icon.radius]})
       })
-      .bindTooltip(getTooltipContent(m), { direction:'top', className:'custom-tooltip', offset:[0,-8], interactive:true })
+      .bindTooltip(() => getTooltipContent(m), { direction:'top', className:'custom-tooltip', offset:[0,-8], interactive:true })
       .bindPopup(getPopupContent(m));
     } else {
       marker = createDoseMarkerWithContrastOutline(m.lat, m.lon, m.doseRate, m.speed, zoom)
-      .bindTooltip(getTooltipContent(m), { direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true });
+      .bindTooltip(() => getTooltipContent(m), { direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true });
       bindTrackMarkerPopup(marker, m);
     }
 
