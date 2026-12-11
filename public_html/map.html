@@ -1940,6 +1940,7 @@ body, html {
         .track-marker-bubble {
           --track-marker-dose-number-size: 17.25px;
           --track-marker-hazard-dose-number-size: 15.5px;
+          --track-marker-reading-gap: 3px;
           --marker-level-color: #2fa344;
           --track-marker-text: #263142;
           --track-marker-muted: rgba(38, 49, 66, 0.76);
@@ -1994,7 +1995,7 @@ body, html {
         }
 
         .track-marker-label {
-          margin: 0 0 -1px;
+          margin: 0 0 var(--track-marker-reading-gap);
           font-size: 7px;
           line-height: 1;
           color: var(--track-marker-muted);
@@ -2036,7 +2037,7 @@ body, html {
         }
 
         .track-marker-limit {
-          margin-top: 3px;
+          margin-top: var(--track-marker-reading-gap);
           font-size: 7px;
           line-height: 1.3;
           color: var(--track-marker-muted);
