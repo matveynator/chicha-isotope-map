@@ -180,7 +180,7 @@ func cachedSamples(directory, name string, model Model, cacheLimit int, cache *[
 // readTile only accepts a path chosen by the local cache or downloader and
 // validates the decoded raster before it can enter the cache.
 func readTile(path, name string, model Model) (raster, error) {
-	if model == SRTM30 || model == Copernicus30 {
+	if model != SRTM90 {
 		// #nosec G304 -- path is a generated tile filename or private temporary download.
 		file, err := os.Open(path)
 		if err != nil { return raster{}, err }
@@ -194,19 +194,6 @@ func readTile(path, name string, model Model) (raster, error) {
 	var readErr error = fmt.Errorf("DEM archive lacks elevation raster for %s", name)
 	for _, entry := range archive.File {
 		filename := filepath.Base(entry.Name)
-		if model == ASTER30 {
-			if filename != "ASTGTMV003_"+name+"_dem.tif" { continue }
-			if entry.UncompressedSize64 > 64<<20 { readErr = fmt.Errorf("oversized ASTER tile"); break }
-			reader, err := entry.Open()
-			if err != nil { readErr = err; break }
-			var raw []byte
-			raw, err = io.ReadAll(io.LimitReader(reader, (64<<20)+1))
-			readErr = errors.Join(err, reader.Close())
-			if readErr == nil {
-				if len(raw)>64<<20 { readErr = fmt.Errorf("oversized ASTER tile") } else { result, readErr = readTIFFBytes(raw, model, name) }
-			}
-			break
-		}
 		if filename != name+".hgt" { continue }
 		const tileBytes = 1201*1201*2
 		if entry.UncompressedSize64 != tileBytes { readErr = fmt.Errorf("invalid SRTM90 tile size: %s", name); break }
