@@ -158,7 +158,7 @@ func Start(stop <-chan struct{}, db *database.Database, cfg Config) <-chan struc
 					continue
 				default:
 				}
-				result := refreshTrackPage(request.Stop, db, cfg, weatherJobs, terrainJobs, request.Track, request.After, false)
+				result := refreshTrackPage(request.Stop, db, cfg, weatherJobs, terrainJobs, request.Track, request.After, cfg.DEM != nil)
 				select {
 				case <-stop:
 					return
@@ -254,7 +254,7 @@ func refreshObservations(stop <-chan struct{}, db *database.Database, cfg Config
 		}
 		result := environment.Value(detail.Environment)
 		if index < len(terrain) && (terrainErr == nil || terrain[index].Ground != nil) {
-			if terrain[index].Ground != nil || result.Ground == nil {
+			if cfg.DEM != nil || terrain[index].Ground != nil || result.Ground == nil {
 				result.Terrain = environment.CalculateTerrain(environment.Value(detail.Original), terrain[index], geoid)
 			}
 		}
@@ -683,6 +683,9 @@ func reserveQuota(db *database.Database, kind string, now time.Time, units, limi
 }
 
 func RetryDelay(err error) time.Duration {
+	if errors.Is(err, dem.ErrDownloading) {
+		return 10 * time.Second
+	}
 	var quota quotaError
 	if errors.As(err, &quota) {
 		return quota.wait
@@ -697,7 +700,7 @@ func RetryDelay(err error) time.Duration {
 func Retryable(err error) bool {
 	var quota quotaError
 	var provider *environment.ProviderError
-	return errors.As(err, &quota) ||
+	return errors.Is(err, dem.ErrDownloading) || errors.As(err, &quota) ||
 		errors.As(err, &provider) && (provider.Status == http.StatusTooManyRequests || provider.Status >= 500)
 }
 
