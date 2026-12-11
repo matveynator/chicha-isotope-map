@@ -9620,7 +9620,7 @@ func runStandaloneSync(stop <-chan struct{}, store *database.Database, mode stri
 
 func main() {
 	flag.BoolVar(highResolution, "hight-resolution", false, "Alias for --high-resolution")
-	flag.Var(&syncMode, "sync", "Recalculate altitude, weather and snow for all tracks; resume or use --sync=restart")
+	flag.Var(&syncMode, "sync", "Refresh original track data and recalculate local terrain and altitude for all tracks; resume or use --sync=restart")
 	flag.Parse()
 	if syncMode != "" {
 		if err := applySyncServiceSettings(); err != nil {
