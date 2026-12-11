@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -107,6 +108,40 @@ func appendMarkerSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []
 		sb.WriteString("NOT (" + airborne + ")")
 	}
 	sb.WriteString(")")
+}
+
+// Playback resolves the track's classification once before reading its pages.
+// This keeps repeated page queries independent of the global classification table.
+func appendPlaybackTrackSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []SpeedRange, dbType string, aircraft []AircraftSelection, status AircraftStatus) {
+	if len(aircraft) == 0 || aircraft[0] == AircraftUnfiltered {
+		appendSpeedRangeClause(sb, args, ranges, dbType)
+		return
+	}
+	if status == AircraftConfirmed {
+		if aircraft[0] != AircraftInclude {
+			sb.WriteString(" AND 1=0")
+		}
+		return
+	}
+	if status == AircraftUnknown {
+		appendSpeedRangeClause(sb, args, ranges, dbType)
+		return
+	}
+	groundRanges := make([]SpeedRange, 0, len(ranges))
+	for _, speedRange := range ranges {
+		if aircraft[0] == AircraftInclude && speedRange.Min >= 70 {
+			continue
+		}
+		if speedRange.Max == 70 {
+			speedRange.Max = math.MaxFloat64
+		}
+		groundRanges = append(groundRanges, speedRange)
+	}
+	if len(groundRanges) == 0 && aircraft[0] == AircraftInclude {
+		sb.WriteString(" AND 1=0")
+		return
+	}
+	appendSpeedRangeClause(sb, args, groundRanges, dbType)
 }
 
 // StreamMarkersByZoomAndBounds streams markers row by row through a channel.
