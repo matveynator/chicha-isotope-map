@@ -491,3 +491,51 @@ func (db *Database) EnvironmentTrackMarkerCount(ctx context.Context, track strin
 	})
 	return count, err
 }
+
+
+// AircraftStatus distinguishes an unreviewed track from a reviewed ground track.
+type AircraftStatus uint8
+
+const (
+	AircraftUnknown AircraftStatus = iota
+	AircraftGround
+	AircraftConfirmed
+)
+
+func (status AircraftStatus) Transport(speed float64) string {
+	if status == AircraftConfirmed || (status == AircraftUnknown && speed >= 70) {
+		return "plane"
+	}
+	if speed >= 7 {
+		return "car"
+	}
+	return "ped"
+}
+
+// TrackAircraftStatuses performs two indexed reads for a bounded set of tracks,
+// never one query per marker. The returned map belongs solely to the caller.
+func (db *Database) TrackAircraftStatuses(ctx context.Context, tracks []string) (map[string]AircraftStatus, error) {
+	statuses := make(map[string]AircraftStatus, len(tracks))
+	automatic, err := db.EnvironmentRecords(ctx, "plane-agl", tracks, WorkloadWebRead)
+	if err != nil {
+		return nil, err
+	}
+	for track, payload := range automatic {
+		switch string(payload) {
+		case "true":
+			statuses[track] = AircraftConfirmed
+		case "false":
+			statuses[track] = AircraftGround
+		}
+	}
+	confirmed, err := db.EnvironmentRecords(ctx, "plane-confirmed", tracks, WorkloadWebRead)
+	if err != nil {
+		return nil, err
+	}
+	for track, payload := range confirmed {
+		if string(payload) == "true" {
+			statuses[track] = AircraftConfirmed
+		}
+	}
+	return statuses, nil
+}
