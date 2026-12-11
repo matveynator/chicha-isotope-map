@@ -29,6 +29,7 @@ type TrackPayload struct {
 }
 
 type RecentTrack struct {
+	Points     int
 	ID         string
 	Author     string
 	UploadedAt time.Time
@@ -79,6 +80,7 @@ func (c *Client) FetchCatalog(ctx context.Context, offset int) ([]RecentTrack, e
 	var catalog struct {
 		Items []struct {
 			ID         int64     `json:"id"`
+			Points     int       `json:"points"`
 			UploadedAt time.Time `json:"uploadedAt"`
 			Author     *struct {
 				Name     string `json:"name"`
@@ -97,7 +99,7 @@ func (c *Client) FetchCatalog(ctx context.Context, offset int) ([]RecentTrack, e
 		if item.ID <= 0 {
 			return nil, errors.New("AtomCloud catalog has an invalid track ID")
 		}
-		track := RecentTrack{ID: strconv.FormatInt(item.ID, 10), UploadedAt: item.UploadedAt}
+		track := RecentTrack{ID: strconv.FormatInt(item.ID, 10), UploadedAt: item.UploadedAt, Points: item.Points}
 		if item.Author != nil {
 			track.Author = strings.TrimSpace(item.Author.Name)
 			if track.Author == "" {

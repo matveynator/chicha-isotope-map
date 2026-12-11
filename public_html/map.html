@@ -45,8 +45,7 @@
 
     <!-- Leaflet CSS -->
     <link rel="stylesheet" href="/static/leaflet.css">
-    <link rel="stylesheet" href="/static/maplibre-gl.css">
-    <link rel="stylesheet" href="/static/nouislider.min.css">
+    <link rel="preload" href="/static/leaflet.js" as="script">
 
 		<!-- favicon -->
 		<link rel="apple-touch-icon" sizes="180x180" href="/static/images/apple-touch-icon.png">
@@ -2110,6 +2109,93 @@ body, html {
           line-height: 1.25;
         }
 
+        .track-marker-bubble.has-altitude {
+          box-sizing: border-box;
+          width: min(260px, calc(100vw - 22px));
+        }
+
+        .track-marker-bubble.has-terrain-altitude {
+          width: min(336px, calc(100vw - 22px));
+        }
+
+        .track-marker-meta {
+          grid-column: 1 / -1;
+          display: grid;
+          gap: 8px;
+          align-items: start;
+        }
+
+        .has-altitude .track-marker-meta {
+          grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+        }
+
+        .has-terrain-altitude .track-marker-meta {
+          grid-template-columns: minmax(0, 4fr) minmax(0, 5fr);
+        }
+
+        .track-marker-motion {
+          display: grid;
+          grid-template-columns: 13px minmax(0, 1fr);
+          row-gap: 4px;
+          column-gap: 4px;
+          align-items: center;
+        }
+
+        .has-altitude .track-marker-motion .track-marker-row-text,
+        .track-marker-altitude {
+          font-size: 10px;
+          line-height: 1.35;
+        }
+
+        .track-marker-altitude {
+          display: grid;
+          grid-template-columns: minmax(0, 1fr) max-content;
+          align-items: baseline;
+          gap: 4px 6px;
+          min-width: 0;
+          margin: 0;
+          padding-inline-start: 8px;
+          border-inline-start: 1px solid var(--track-marker-soft-line);
+        }
+
+        .track-marker-altitude dt {
+          color: var(--track-marker-muted);
+          overflow-wrap: anywhere;
+        }
+
+        .track-marker-altitude-direction {
+          margin-inline-end: 3px;
+          color: var(--track-marker-text);
+          font-weight: 600;
+        }
+
+        .leaflet-popup-content .track-marker-altitude dd {
+          margin: 0;
+          font-weight: 600;
+          font-variant-numeric: tabular-nums;
+          white-space: nowrap;
+          text-align: end;
+        }
+
+        .track-marker-altitude-status {
+          grid-column: 1 / -1;
+          color: var(--track-marker-muted);
+          font-size: 10px;
+        }
+
+        @media (max-width: 380px) {
+          .has-terrain-altitude .track-marker-meta {
+            grid-template-columns: minmax(0, 1fr);
+          }
+
+          .has-terrain-altitude .track-marker-altitude {
+            padding-inline-start: 0;
+            padding-top: 5px;
+            border-inline-start: 0;
+            border-top: 1px solid var(--track-marker-soft-line);
+          }
+        }
+
         .track-marker-track-pill {
           display: inline-flex;
           align-items: center;
@@ -2195,6 +2281,11 @@ body, html {
           .track-marker-footer {
             grid-template-columns: 12px minmax(0, 1fr);
             gap: 3px 4px;
+          }
+
+          .track-marker-motion {
+            grid-template-columns: 12px minmax(0, 1fr);
+            row-gap: 3px;
           }
         }
 
@@ -5067,12 +5158,7 @@ body, html {
 
     <!-- Load Leaflet JavaScript library -->
     <script src="/static/leaflet.js"></script>
-    <script src="/static/maplibre-gl.js"></script>
-    <script src="/static/leaflet-maplibre-gl.js"></script>
 
-    <!-- Slider -->
-    <script src="/static/nouislider.min.js"></script>
-    <script src="/static/wNumb.min.js"></script>
 
 
 
@@ -7124,8 +7210,8 @@ L.CachedTileLayer = L.TileLayer.extend({
         latestCacheTrafficMode = 'network';
         renderOfflineCacheStatus();
       } catch (error) {
-        // Keep rendering path resilient: tile draw must not depend on cache write success.
-        updateInternetConnectivityState(false);
+        // The tile provider and the same-origin marker stream can fail independently.
+        if (!navigator.onLine) updateInternetConnectivityState(false);
       }
     }
 
@@ -7179,6 +7265,59 @@ L.CachedTileLayer = L.TileLayer.extend({
 const osmRasterTileURL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
 const osmAttributionHTML = '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors';
 
+function loadMapAsset(path, kind) {
+  return new Promise(function(resolve, reject) {
+    const asset = document.createElement(kind);
+    if (kind === 'link') {
+      asset.rel = 'stylesheet';
+      asset.href = path;
+    } else {
+      asset.src = path;
+    }
+    asset.onload = resolve;
+    asset.onerror = function() { reject(new Error('Could not load ' + path)); };
+    document.head.appendChild(asset);
+  });
+}
+
+let osmVectorAssets;
+function loadOSMVectorAssets() {
+  if (!osmVectorAssets) {
+    osmVectorAssets = Promise.all([
+      loadMapAsset('/static/maplibre-gl.css', 'link'),
+      loadMapAsset('/static/maplibre-gl.js', 'script').then(function() {
+        return loadMapAsset('/static/leaflet-maplibre-gl.js', 'script');
+      })
+    ]);
+  }
+  return osmVectorAssets;
+}
+
+let dateSliderAssets;
+let latestDateSliderRange;
+function renderDateSliderRange(minTs, maxTs) {
+  latestDateSliderRange = [minTs, maxTs];
+  const requestedRange = latestDateSliderRange;
+  if (!dateSliderAssets) {
+    dateSliderAssets = Promise.all([
+      loadMapAsset('/static/nouislider.min.css', 'link'),
+      loadMapAsset('/static/nouislider.min.js', 'script'),
+      loadMapAsset('/static/wNumb.min.js', 'script')
+    ]);
+  }
+  dateSliderAssets.then(function() {
+    if (latestDateSliderRange !== requestedRange) return;
+    if (window.__initSliderOnce) {
+      window.__initSliderOnce(minTs, maxTs);
+      window.__initSliderOnce = null;
+    }
+    if (window.__syncDateSliders) window.__syncDateSliders(minTs, maxTs);
+  }).catch(function(error) {
+    console.warn('Date slider load failed:', error);
+    if (window.__setDateSliderVisibility) window.__setDateSliderVisibility(false);
+  });
+}
+
 function browserSupportsOSMVectorMap() {
   try {
     return !!(
@@ -7208,7 +7347,20 @@ L.OSMBaseLayer = L.Layer.extend({
 
   onAdd: function(leafletMap) {
     this._leafletMap = leafletMap;
-    this._showPreferredRenderer();
+    const ownerLayer = this;
+    if (!this._selectedStyleURL()) {
+      this._showRasterFallback('vector style URL is empty');
+      return;
+    }
+    const operation = loadOSMVectorAssets();
+    this._vectorLoad = operation;
+    operation.then(function() {
+      if (ownerLayer._vectorLoad === operation && ownerLayer._leafletMap === leafletMap && !ownerLayer._activeBaseRenderer) {
+        ownerLayer._showPreferredRenderer();
+      }
+    }).catch(function(error) {
+      if (ownerLayer._leafletMap === leafletMap) ownerLayer._showRasterFallback(error.message);
+    });
   },
 
   onRemove: function(leafletMap) {
@@ -7568,8 +7720,8 @@ function renderTrackViewMarker(marker, zoomLevel, index) {
   } else {
     rendered = createDoseMarkerWithContrastOutline(marker.lat, marker.lon, marker.doseRate, marker.speed, zoomLevel)
     .addTo(map)
-    .bindTooltip(getTooltipContent(marker), { direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true })
-    .bindPopup(getPopupContent(marker), { className:'track-marker-popup' });
+    .bindTooltip(getTooltipContent(marker), { direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true });
+    bindTrackMarkerPopup(rendered, marker);
   }
 
   rendered.doseRate = marker.doseRate;
@@ -9252,22 +9404,12 @@ document.addEventListener('DOMContentLoaded', function () {
     });
 
   if (isTrackView) {
-    // Rely on whenReady so marker loading does not depend on tile fetch success.
-    map.whenReady(function() {
-      debounceUpdateMarkers();
-    });
-
-    // Adjust marker size on zoom
     map.on('zoomend', function() {
       adjustMarkerRadius();
       scheduleTrackViewReload();
     });
     map.on('moveend', scheduleTrackViewReload);
   } else {
-    // Dynamic marker updates in global mode
-    map.whenReady(function() {
-      debounceUpdateMarkers();
-    });
     map.on('zoomend', function() {
       adjustMarkerRadius();
       if (trackPlaybackActive) {
@@ -9313,6 +9455,8 @@ document.addEventListener('DOMContentLoaded', function () {
   initializeMobileControlDock();
   initializeDesktopAdminUI();
   createPlaybackCalendarControl();
+  cancelDebouncedMarkerUpdate();
+  updateMarkers(false);
 
   // Periodically refresh realtime styling so markers fade without map motion.
   setInterval(adjustMarkerRadius, 60 * 1000);
@@ -9804,8 +9948,8 @@ function createDateRangeSlider(){
     }
     const circle = createDoseMarkerWithContrastOutline(marker.lat, marker.lon, marker.doseRate, marker.speed, zoomLevel)
     .addTo(map)
-    .bindTooltip(getTooltipContent(marker), { direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true })
-    .bindPopup(getPopupContent(marker), { className:'track-marker-popup' });
+    .bindTooltip(getTooltipContent(marker), { direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true });
+    bindTrackMarkerPopup(circle, marker);
 
     circle.doseRate = marker.doseRate;
     circle.date = marker.date;
@@ -10451,7 +10595,32 @@ function renderDetectorName(detectorName, trackID, clickable) {
       </svg>`;
   }
 
-  function buildTrackMarkerBubble(marker, fixed) {
+  function buildTrackMarkerAltitude(altitude, groundMetres) {
+    if (!altitude) return '';
+    const belowGround = groundMetres < 0;
+    const readings = [
+      ['marker_altitude_label', altitude.seaLevel, altitude.seaLevelEstimated],
+      [belowGround ? 'marker_altitude_below' : 'marker_altitude_ground',
+        Math.abs(groundMetres), altitude.groundEstimated, belowGround ? '↓' : '↑'],
+      ['marker_altitude_recorded', altitude.recorded, false]
+    ];
+    const formatter = new Intl.NumberFormat([currentAppLocale(), 'en'], {
+      style: 'unit', unit: 'meter', unitDisplay: 'short', maximumFractionDigits: 0
+    });
+    const rows = readings.filter(([, metres]) => Number.isFinite(metres)).map(([label, metres, estimated, direction]) => {
+      const formattedMetres = formatter.format(metres);
+      const directionIcon = direction
+        ? `<span class="track-marker-altitude-direction" aria-hidden="true">${direction}</span>`
+        : '';
+      const seaLevelHint = label === 'marker_altitude_label'
+        ? ` title="${escapeHtml(translate('marker_altitude_sea'))}"`
+        : '';
+      return `<dt${seaLevelHint}>${directionIcon}${escapeHtml(translate(label))}</dt><dd>${estimated ? '≈ ' : ''}${escapeHtml(formattedMetres)}</dd>`;
+    });
+    return rows.length ? `<dl class="track-marker-altitude">${rows.join('')}</dl>` : '';
+  }
+
+  function buildTrackMarkerBubble(marker, fixed, altitude, altitudeUnavailable) {
     const speedText = (typeof marker.speed === 'number' && isFinite(marker.speed))
       ? `${(marker.speed * 3.6).toFixed(1)} km/h`
       : '—';
@@ -10460,6 +10629,15 @@ function renderDetectorName(detectorName, trackID, clickable) {
     const statusLabel = translate(doseCategory(doseRate));
     const trackID = marker.trackID ? String(marker.trackID) : '';
     const fixedClass = fixed ? ' is-fixed' : '';
+    const groundMetres = altitude?.aboveGround;
+    // Keep below-surface readings when they round to at least one metre.
+    const showGroundAltitude = fixed && Number.isFinite(groundMetres) && (groundMetres > 10 || groundMetres <= -0.5);
+    const altitudeBlock = fixed ? buildTrackMarkerAltitude(altitude, showGroundAltitude ? groundMetres : undefined) : '';
+    const altitudeClass = altitudeBlock ? ' has-altitude' : '';
+    const terrainClass = showGroundAltitude ? ' has-terrain-altitude' : '';
+    const altitudeStatus = fixed && altitudeUnavailable
+      ? `<div class="track-marker-altitude-status" role="status">${escapeHtml(translate('marker_altitude_unavailable'))}</div>`
+      : '';
     const detectorName = markerDetectorName(marker) || marker.tube || '';
     const detectorLabel = renderDetectorName(detectorName, trackID, fixed);
     const detectorBlock = detectorLabel
@@ -10484,7 +10662,7 @@ function renderDetectorName(detectorName, trackID, clickable) {
       : `<span class="track-marker-track-pill is-inactive">${trackIDContent}</span>`;
 
     return `
-      <div class="track-marker-bubble${fixedClass}" style="--marker-level-color:${doseColor};">
+      <div class="track-marker-bubble${fixedClass}${altitudeClass}${terrainClass}" style="--marker-level-color:${doseColor};">
         <div class="track-marker-bubble-main">
           <p class="track-marker-label">${translate('radiation_reading_label')}:</p>
           <div class="track-marker-primary"><span class="track-marker-dose-number">${(doseRate * 100).toFixed(2)}</span> <span class="track-marker-dose-unit">${translate('unit_micro_roentgen_per_hour')}</span></div>
@@ -10496,9 +10674,15 @@ function renderDetectorName(detectorName, trackID, clickable) {
         <div class="track-marker-symbol" aria-hidden="true">${buildRadiationSymbolSvg()}</div>
         <div class="track-marker-footer">
           ${detectorBlock}
-          ${markerDateBlock}
-          <span class="track-marker-row-icon" aria-hidden="true">${buildTrackBubbleIcon('speed')}</span>
-          <div class="track-marker-row-text">${translate('speed')}: ${escapeHtml(speedText)}</div>
+          <div class="track-marker-meta">
+            <div class="track-marker-motion">
+              ${markerDateBlock}
+              <span class="track-marker-row-icon" aria-hidden="true">${buildTrackBubbleIcon('speed')}</span>
+              <div class="track-marker-row-text">${translate('speed')}: ${escapeHtml(speedText)}</div>
+            </div>
+            ${altitudeBlock}
+          </div>
+          ${altitudeStatus}
           <span class="track-marker-row-icon" aria-hidden="true">${buildTrackBubbleIcon('link')}</span>
           <div class="track-marker-row-text">${trackIDBlock}</div>
           ${qualitativeBlock}
@@ -10506,21 +10690,87 @@ function renderDetectorName(detectorName, trackID, clickable) {
       </div>`;
   }
 
-  function buildMarkerContent(marker, fixed) {
+  function buildMarkerContent(marker, fixed, altitude, altitudeUnavailable) {
     if (marker.speed < 0) {
       return buildLiveMarkerPopup(marker);
     }
-    return buildTrackMarkerBubble(marker, fixed);
+    return buildTrackMarkerBubble(marker, fixed, altitude, altitudeUnavailable);
   }
 
 // Popup uses fixed marker content, so track IDs become links only after click.
-function getPopupContent(marker) {
-  return buildMarkerContent(marker, true);
+function getPopupContent(marker, altitude, altitudeUnavailable) {
+  return buildMarkerContent(marker, true, altitude, altitudeUnavailable);
 }
 
 // Tooltip uses preview content; it never exposes fixed-popup actions.
 function getTooltipContent(marker) {
   return buildMarkerContent(marker, false);
+}
+
+function bindTrackMarkerPopup(layer, marker) {
+  layer.sourceMarker = marker;
+  layer.bindPopup(getPopupContent(marker), { className: 'track-marker-popup' });
+  layer.on('popupopen', openTrackMarkerAltitude);
+  layer.on('popupclose', closeTrackMarkerAltitude);
+}
+
+function closeTrackMarkerAltitude(event) {
+  const layer = event.target;
+  const socket = layer.markerAltitudeSocket;
+  if (socket) {
+    layer.markerAltitudeSocket = null;
+    socket.close();
+  }
+}
+
+function openTrackMarkerAltitude(event) {
+  const layer = event.target;
+  const marker = layer.sourceMarker;
+  const popup = event.popup;
+  popup.setContent(getPopupContent(marker));
+  if (!marker.trackID) return;
+
+  const endpoint = new URL('/ws/environment', window.location.href);
+  endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';
+  endpoint.search = new URLSearchParams({
+    marker_altitude: '1',
+    trackID: marker.trackID,
+    date: marker.date,
+    lat: marker.lat,
+    lon: marker.lon,
+    doseRate: marker.doseRate,
+    countRate: marker.countRate,
+    speed: marker.speed
+  });
+  if (marker.zoom === 0 && Number.isSafeInteger(marker.id) && marker.id > 0) {
+    endpoint.searchParams.set('rawID', marker.id);
+  }
+  const socket = new WebSocket(endpoint);
+  layer.markerAltitudeSocket = socket;
+
+  function finish(altitude, failure) {
+    if (layer.markerAltitudeSocket !== socket) return;
+    closeTrackMarkerAltitude(event);
+    if (failure) console.warn('Marker altitude lookup:', failure);
+    if (layer.isPopupOpen()) {
+      popup.setContent(getPopupContent(marker, altitude, Boolean(failure)));
+    }
+  }
+
+  socket.addEventListener('message', function(message) {
+    try {
+      const reply = JSON.parse(message.data);
+      if (reply.event === 'altitude' && reply.altitude) {
+        finish(reply.altitude);
+      } else {
+        finish(null, reply.error || 'Invalid altitude reply');
+      }
+    } catch (error) {
+      finish(null, error);
+    }
+  });
+  socket.addEventListener('error', () => finish(null, 'WebSocket error'));
+  socket.addEventListener('close', () => finish(null, 'Connection closed before the altitude reply'));
 }
 
 
@@ -10756,8 +11006,8 @@ function attachTrackMarkerHitTarget(visibleMarker, markerData, targetLayer) {
     keyboard: false,
     zIndexOffset: 1000
   })
-  .bindTooltip(getTooltipContent(markerData), { direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true })
-  .bindPopup(getPopupContent(markerData), { className:'track-marker-popup' });
+  .bindTooltip(getTooltipContent(markerData), { direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true });
+  bindTrackMarkerPopup(hitTarget, markerData);
 
   visibleMarker.__hitTarget = hitTarget;
   if (targetLayer && typeof targetLayer.addLayer === 'function') {
@@ -10793,6 +11043,13 @@ function removeMarkerByKey(markerKey) {
   if (layer) {
     delete circleMarkers[markerKey];
   }
+}
+
+function markerWinsCell(candidate, existing) {
+  if (candidate.doseRate !== existing.doseRate) return candidate.doseRate > existing.doseRate;
+  if (candidate.date !== existing.date) return candidate.date > existing.date;
+  if (candidate.trackID !== existing.trackID) return candidate.trackID < existing.trackID;
+  return candidate.id < existing.id;
 }
 
 function markerRenderKey(marker) {
@@ -10960,7 +11217,7 @@ function startMarkerLayerStream(layerName, params, viewKey, handlers) {
     await applyMarkerStatsDelta(previousEntry || null, nextEntry);
   }
 
-  const shouldReadMarkerStreamFromOfflineCache = !isInternetOnlineNow() && !window.desktopWebViewMode;
+  const shouldReadMarkerStreamFromOfflineCache = !navigator.onLine && !window.desktopWebViewMode;
   if (shouldReadMarkerStreamFromOfflineCache) {
     if (!enableMarkerStreamCache) {
       if (handlers && typeof handlers.onError === 'function') {
@@ -11232,6 +11489,10 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
   let renderScheduled = false;
   let pendingRenderItems = 0;
   let streamsFinalized = false;
+  let prefetchStarted = false;
+  let prefetchRunning = false;
+  const prioritizeViewport = shouldReload && !canUseIncrementalReload;
+  const peripheralRegions = prioritizeViewport ? buildIncrementalBoundsRegions(viewportBounds, prefetchBounds) : [];
 
   function isActiveLoad() {
     return loadToken === markerLoadToken;
@@ -11279,6 +11540,10 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
     if (!group) {
       return;
     }
+    const markerKey = markerRenderKey(m);
+    const existing = circleMarkers[markerKey];
+    if (m.aggregateKey && existing && existing.layerGroupName === layerName &&
+        existing.sourceMarker && !markerWinsCell(m, existing.sourceMarker)) return;
     let marker;
     if (m.speed < 0) { // realtime marker with value inside the circle
       const nowSec = Date.now() / 1000;
@@ -11294,8 +11559,8 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
       .bindPopup(getPopupContent(m));
     } else {
       marker = createDoseMarkerWithContrastOutline(m.lat, m.lon, m.doseRate, m.speed, zoom)
-      .bindTooltip(getTooltipContent(m), { direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true })
-      .bindPopup(getPopupContent(m), { className:'track-marker-popup' });
+      .bindTooltip(getTooltipContent(m), { direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true });
+      bindTrackMarkerPopup(marker, m);
     }
 
     marker.doseRate = m.doseRate;
@@ -11304,7 +11569,6 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
     marker.sourceMarker = m;
     marker.markerLat = m.lat;
     marker.markerLon = m.lon;
-    const markerKey = markerRenderKey(m);
     removeMarkerByKey(markerKey);
     marker.markerKey = markerKey;
     marker.layerGroupName = layerName;
@@ -11351,6 +11615,21 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
       return;
     }
     streamsFinalized = true;
+    if (prioritizeViewport && !prefetchStarted && !baseStreamFailed && peripheralRegions.length) {
+      prefetchStarted = true;
+      requestAnimationFrame(function() {
+        if (!isActiveLoad()) return;
+        streamsFinalized = false;
+        prefetchRunning = true;
+        markerLayerNames.forEach(function(name) {
+          if (!markerLayerEnabled(name, state)) return;
+          peripheralRegions.forEach(function(region) {
+            requestLayerStream(name, buildStreamParamsForBounds(name, false, false, region), true, false);
+          });
+        });
+        if (!pendingStreams) streamsFinalized = true;
+      });
+    }
     function collectRenderedVisibleDateRange() {
       const renderedRange = {
         count: 0,
@@ -11398,19 +11677,13 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
     } else if (!baseStreamFailed && canUseDateRangeSummary && window.__setDateSliderVisibility) {
       window.__setDateSliderVisibility(false);
     }
-    if (needSlider && window.__initSliderOnce){
-      window.__initSliderOnce(sliderRange[0], sliderRange[1]);
-      window.__initSliderOnce = null;
-    }
-    if (needSlider && window.__syncDateSliders){
-      window.__syncDateSliders(sliderRange[0], sliderRange[1]);
-    }
+    if (needSlider) renderDateSliderRange(sliderRange[0], sliderRange[1]);
     if (waitForDangerFit && storedUserCenter) {
       reframeAroundUser();
     }
     markerViewportState = {
       zoom: zoom,
-      bounds: baseStreamFailed ? null : prefetchBounds,
+      bounds: baseStreamFailed ? null : (prioritizeViewport && !prefetchRunning ? viewportBounds : prefetchBounds),
     };
     markerSettledToken = loadToken;
     if (loadingEl) loadingEl.style.display = 'none';
@@ -11525,7 +11798,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
       if (!canUseIncrementalReload && markerLayerState && markerLayerState[name]) {
         markerLayerState[name].viewKey = viewKey;
       }
-      const requestRegions = canUseIncrementalReload ? missingRegions : [prefetchBounds];
+      const requestRegions = canUseIncrementalReload ? missingRegions : [viewportBounds];
       requestRegions.forEach(function(regionBounds) {
         const params = buildStreamParamsForBounds(name, false, false, regionBounds);
         requestLayerStream(name, params, true, boundsContainBounds(regionBounds, viewportBounds));
@@ -11581,7 +11854,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
 /* Request markers for current bounds/zoom, render them,
  * and keep the date sliders in sync with the viewport.
  */
-function updateMarkers(forceReload){
+function updateMarkers(forceReload, retainTrackPreview){
   const loadToken = ++markerLoadToken;
   const loadingEl = document.getElementById('loadingOverlay');
   if (trackPlaybackActive || trackViewPlaybackActive) {
@@ -11620,6 +11893,7 @@ function updateMarkers(forceReload){
   if (currentTrackID) {
     params.trackID = currentTrackID; // focus on a single track when set
     params.realtime = 0;
+    if (!trackViewInitialFitDone) params.initialTrack = 1;
     if (!shouldLimitTrackViewToViewport() || trackViewInitialViewportFallbackPending) {
       params.minLat = -90;
       params.minLon = -180;
@@ -11628,18 +11902,15 @@ function updateMarkers(forceReload){
     }
   }
 
-  const savedRange = isTrackView ? null : loadCustomDateRangeState();
-
-  for (const key in circleMarkers) removeMarkerByKey(key);
-  circleMarkers = {};
-  if (isTrackView) {
-    trackViewMarkers = [];
-    trackViewMarkersReady = false;
+  const previewMarkers = retainTrackPreview ? Object.entries(circleMarkers) : [];
+  if (!retainTrackPreview) {
+    for (const key in circleMarkers) removeMarkerByKey(key);
+    circleMarkers = {};
   }
+  trackViewMarkers = [];
+  trackViewMarkersReady = false;
+  let refreshTrackZoom = false;
 
-  let minTs = Infinity, maxTs = -Infinity;
-  const livePlacement = createLivePlacementGrid(map, zoom);
-  const pruneOverlap = createMarkerOverlapPruner(map);
   const renderQueue = [];
   let renderQueueIndex = 0;
   let renderScheduled = false;
@@ -11651,11 +11922,23 @@ function updateMarkers(forceReload){
   }
 
   function finalizeTrackStream() {
-    if (!isActiveLoad() || !streamDone || pendingRenderItems > 0) {
+    if (!isActiveLoad() || !streamDone || pendingRenderItems > 0 || trackViewMarkersReady) return;
+    if (refreshTrackZoom) {
+      updateMarkers(true, true);
       return;
     }
+    previewMarkers.forEach(function([key, preview]) {
+      if (circleMarkers[key] === preview) removeMarkerByKey(key);
+    });
+    trackViewMarkersReady = true;
     markerSettledToken = loadToken;
-    if (loadingEl) loadingEl.style.display='none';
+    if (loadingEl) loadingEl.style.display = 'none';
+    const displayMarkers = trackViewMarkers.slice().sort(compareTrackMarkersForLayerOrder);
+    displayMarkers.forEach(function(marker) {
+      const rendered = circleMarkers[markerRenderKey(marker)];
+      if (rendered && typeof rendered.bringToFront === 'function') rendered.bringToFront();
+    });
+    maybeAutoplayTrackViewPlayback();
   }
 
   function enqueueMarker(marker) {
@@ -11694,74 +11977,34 @@ function updateMarkers(forceReload){
     finalizeTrackStream();
   }
 
-  function renderQueuedMarker(m) {
-    let marker;
-    if (m.speed < 0) { // realtime marker with value inside the circle
-      const nowSec = Date.now() / 1000;
-      const icon = buildRealtimeIcon(m, zoom, nowSec);
-      if (!icon) return; // device is older than 24 hours
-      const placedLatLng = livePlacement.place(L.latLng(m.lat, m.lon), icon.radius);
-      marker = L.marker([placedLatLng.lat, placedLatLng.lng], {
-        icon: L.divIcon({className:'', html: icon.html, iconSize:[icon.size, icon.size], iconAnchor:[icon.radius, icon.radius]})
-      })
-      .addTo(map)
-      .bindTooltip(getTooltipContent(m), { direction:'top', className:'custom-tooltip', offset:[0,-8], interactive:true })
-      .bindPopup(getPopupContent(m));
-    } else {
-      marker = createDoseMarkerWithContrastOutline(m.lat, m.lon, m.doseRate, m.speed, zoom)
-      .addTo(map)
-      .bindTooltip(getTooltipContent(m), { direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true })
-      .bindPopup(getPopupContent(m), { className:'track-marker-popup' });
-    }
-
-    // Store dose rate and timestamp on marker for later size updates.
-    marker.doseRate  = m.doseRate;
-    marker.date      = m.date;
-    marker.isRealtime = m.speed < 0;
-    marker.sourceMarker = m;
-    const markerKey = markerRenderKey(m);
-    removeMarkerByKey(markerKey);
-    marker.markerKey = markerKey;
-    circleMarkers[markerKey] = marker;
-    if (m.speed >= 0) {
-      attachTrackMarkerHitTarget(marker, m, map);
-      pruneOverlap(markerKey, m.lat, m.lon, marker.options && marker.options.radius, m.doseRate);
-    }
+  function renderQueuedMarker(marker) {
+    renderTrackViewMarker(marker, map.getZoom(), marker.id || markerRenderKey(marker));
   }
 
   const es = new EventSource('/stream_markers?' + new URLSearchParams(params));
   markerStreamSource = es;
-  let streamSummary = null;
+
+  es.addEventListener('bounds', function(event) {
+    if (!isActiveLoad() || trackViewInitialFitDone) return;
+    let bounds;
+    try { bounds = JSON.parse(event.data); } catch { return; }
+    if (![bounds.MinLat, bounds.MinLon, bounds.MaxLat, bounds.MaxLon].every(Number.isFinite)) return;
+    trackBounds = L.latLngBounds([bounds.MinLat, bounds.MinLon], [bounds.MaxLat, bounds.MaxLon]);
+    fitTrackViewBoundsToScreen(trackBounds);
+    refreshTrackZoom = shouldLimitTrackViewToViewport() && map.getZoom() !== zoom;
+    trackViewInitialViewportFallbackPending = false;
+  });
 
   es.onmessage = e => {
     if (!isActiveLoad()) {
       return;
     }
-    let m; try { m = JSON.parse(e.data); } catch { return; }
-    const isLive = m.speed < 0; // negative speed denotes realtime marker
-    minTs = Math.min(minTs, m.date);
-    maxTs = Math.max(maxTs, m.date);
-    // Keep realtime Safecast markers visible regardless of the date slider so live sensors are never filtered out.
-    if (!isLive && savedRange && (m.date < savedRange[0] || m.date > savedRange[1])) return;
-    if (!shouldDisplayBySpeed(m.speed)) return;
-    if (isTrackView) {
-      // Buffer track markers so we can render them in chronological order.
-      trackViewMarkers.push(m);
-      return;
-    }
-
-    enqueueMarker(m);
+    let marker;
+    try { marker = JSON.parse(e.data); } catch { return; }
+    if (!shouldDisplayBySpeed(marker.speed)) return;
+    trackViewMarkers.push(marker);
+    enqueueMarker(marker);
   };
-
-  es.addEventListener('meta', e => {
-    // Keep stream-wide stats separate from aggregated markers so UI controls
-    // remain accurate even when one dominant track owns most cells.
-    try {
-      streamSummary = JSON.parse(e.data);
-    } catch {
-      streamSummary = null;
-    }
-  });
 
   es.addEventListener('done', e => {
     if (!isActiveLoad()) {
@@ -11774,23 +12017,6 @@ function updateMarkers(forceReload){
       return;
     }
     streamDone = true;
-    const summaryMin = streamSummary && Number.isFinite(streamSummary.minTs) ? streamSummary.minTs : minTs;
-    const summaryMax = streamSummary && Number.isFinite(streamSummary.maxTs) ? streamSummary.maxTs : maxTs;
-    const needSlider = !isTrackView && isFinite(summaryMin) && isFinite(summaryMax) && summaryMax > summaryMin;
-    if (window.__setDateSliderVisibility){
-      window.__setDateSliderVisibility(needSlider);
-    }
-    if (needSlider && window.__initSliderOnce && isFinite(summaryMin) && isFinite(summaryMax)){
-      window.__initSliderOnce(summaryMin, summaryMax);
-      window.__initSliderOnce = null;
-    }
-    if (needSlider && window.__syncDateSliders && isFinite(summaryMin) && isFinite(summaryMax)){
-      window.__syncDateSliders(summaryMin, summaryMax);
-    }
-    if (waitForDangerFit && storedUserCenter) {
-      reframeAroundUser();
-    }
-    finalizeTrackStream();
     es.close();
     if (isTrackView) {
       trackViewMarkers.sort(function(a, b) {
@@ -11816,8 +12042,6 @@ function updateMarkers(forceReload){
       }
 
       trackViewInitialViewportFallbackPending = false;
-      trackViewMarkersReady = true;
-      renderTrackViewSnapshot();
       if (trackViewAutoplayRequested && !trackViewAutoplayDone && !trackViewPlaybackActive && !trackViewMarkers.length) {
         trackViewAutoplayFromUrl = false;
         clearTrackViewAutoplayRetryTimer();
@@ -11828,7 +12052,7 @@ function updateMarkers(forceReload){
       if (!trackViewInitialFitDone) {
         fitTrackViewToFullTrack();
       }
-      maybeAutoplayTrackViewPlayback();
+      finalizeTrackStream();
     }
   });
 

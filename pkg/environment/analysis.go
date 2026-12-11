@@ -3,6 +3,7 @@ package environment
 import (
 	"math"
 	"slices"
+	"strings"
 )
 
 type Point struct {
@@ -16,6 +17,56 @@ type Point struct {
 	Original  Original
 	Result    Result
 	Flight    Flight
+}
+
+// MarkerAltitude projects only the vertical measurements used by the map popup.
+type MarkerAltitude struct {
+	SeaLevel          *float64 `json:"seaLevel,omitempty"`
+	AboveGround       *float64 `json:"aboveGround,omitempty"`
+	Recorded          *float64 `json:"recorded,omitempty"`
+	SeaLevelEstimated bool     `json:"seaLevelEstimated,omitempty"`
+	GroundEstimated   bool     `json:"groundEstimated,omitempty"`
+}
+
+func AltitudeForMarker(details Details, geoidHeight *float64) MarkerAltitude {
+	original := Value(details.Original)
+	if original.Altitude == nil || !finiteAltitude(*original.Altitude) ||
+		original.Fix == "V" || original.Fix == "none" || original.FixQuality != nil && *original.FixQuality == 0 {
+		return MarkerAltitude{}
+	}
+
+	terrain := Value(details.Environment).Terrain
+	var altitude MarkerAltitude
+	if terrain.Relative != nil && finiteAltitude(*terrain.Relative) {
+		altitude.AboveGround = terrain.Relative
+		altitude.GroundEstimated = true
+	}
+	switch strings.ToUpper(strings.TrimSpace(original.Datum)) {
+	case "MSL", "EGM96":
+		altitude.SeaLevel = original.Altitude
+	case "WGS84":
+		if geoidHeight != nil && finiteAltitude(*geoidHeight) {
+			seaLevel := *original.Altitude - *geoidHeight
+			altitude.SeaLevel = &seaLevel
+		}
+	case "AGL":
+		altitude.AboveGround = original.Altitude
+		altitude.GroundEstimated = false
+		if terrain.Ground != nil && finiteAltitude(*terrain.Ground) &&
+			(terrain.Datum == "EGM96" || terrain.Datum == "MSL") {
+			seaLevel := *original.Altitude + *terrain.Ground
+			altitude.SeaLevel = &seaLevel
+			altitude.SeaLevelEstimated = true
+		}
+	}
+	if altitude.SeaLevel == nil && altitude.AboveGround == nil {
+		altitude.Recorded = original.Altitude
+	}
+	return altitude
+}
+
+func finiteAltitude(metres float64) bool {
+	return !math.IsNaN(metres) && !math.IsInf(metres, 0)
 }
 
 func CalculateTerrain(original Original, terrain Terrain, undulation *float64) Terrain {
