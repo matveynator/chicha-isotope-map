@@ -18,6 +18,9 @@ import (
 
 const progressKind = "track-sync"
 
+// A new checkpoint version forces a full pass over tracks processed by the old terrain provider.
+const progressVersion = "v2"
+
 // Progress identifies the completed prefix and the last durable marker page.
 type Progress struct {
 	Upper, Total, Completed, After int64
@@ -35,18 +38,18 @@ type Runner struct {
 
 func (runner Runner) Progress(ctx context.Context) (Progress, error) {
 	var progress Progress
-	records, err := runner.DB.EnvironmentRecords(ctx, progressKind, []string{"v1"}, database.WorkloadEnvironment)
+	records, err := runner.DB.EnvironmentRecords(ctx, progressKind, []string{progressVersion}, database.WorkloadEnvironment)
 	if err != nil {
 		return progress, err
 	}
-	if record := records["v1"]; record != nil {
+	if record := records[progressVersion]; record != nil {
 		err = json.Unmarshal(record, &progress)
 	}
 	return progress, err
 }
 
 func (runner Runner) save(ctx context.Context, progress Progress) error {
-	return runner.DB.SaveEnvironmentRecords(ctx, progressKind, []database.EnvironmentRecord{{Key: "v1", Payload: progress}})
+	return runner.DB.SaveEnvironmentRecords(ctx, progressKind, []database.EnvironmentRecord{{Key: progressVersion, Payload: progress}})
 }
 
 func (runner Runner) pause(ctx context.Context, stop <-chan struct{}, progress *Progress, out io.Writer, operation string, failure error) error {
@@ -144,7 +147,7 @@ func (runner Runner) Run(stop <-chan struct{}, mode string, out io.Writer) error
 		}
 		return err
 	}
-	if time.Now().Before(progress.RetryAt) {
+	if mode != "restart" && time.Now().Before(progress.RetryAt) {
 		if _, err := fmt.Fprintf(out, "Следующая попытка после %s.\n", progress.RetryAt.Local().Format(time.RFC3339)); err != nil {
 			return err
 		}
