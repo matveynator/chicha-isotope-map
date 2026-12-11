@@ -160,18 +160,24 @@ func cachedSamples(directory, name string, high bool, cacheLimit int, cache *[]c
 	}
 	if len(*cache) == cacheLimit {
 		copy(*cache, (*cache)[1:])
-		*cache = (*cache)[:cacheTiles-1]
+		*cache = (*cache)[:cacheLimit-1]
 	}
 	*cache = append(*cache, cachedTile{name, samples})
 	return samples, nil
 }
 
 func gridSide(high bool) int {
-	if high { return highSide }; return lowSide
+	if high {
+		return highSide
+	}
+	return lowSide
 }
 
 func tileFilename(name string, high bool) string {
-	if high { return name+".hgt.gz" }; return name+".hgt.zip"
+	if high {
+		return name + ".hgt.gz"
+	}
+	return name + ".hgt.zip"
 }
 
 func readTile(path, name string, high bool) ([]byte, error) {
@@ -179,9 +185,15 @@ func readTile(path, name string, high bool) ([]byte, error) {
 	tileBytes := side*side*2
 	if high {
 		file, err := os.Open(path)
-		if err != nil { return nil, err }; defer file.Close()
+		if err != nil {
+			return nil, err
+		}
+		defer file.Close()
 		reader, err := gzip.NewReader(file)
-		if err != nil { return nil, err }; defer reader.Close()
+		if err != nil {
+			return nil, err
+		}
+		defer reader.Close()
 		return readSamples(reader, tileBytes, name)
 	}
 	archive, err := zip.OpenReader(path)
@@ -209,8 +221,12 @@ func readTile(path, name string, high bool) ([]byte, error) {
 
 func readSamples(reader io.Reader, tileBytes int, name string) ([]byte, error) {
 	samples, err := io.ReadAll(io.LimitReader(reader, int64(tileBytes)+1))
-	if err != nil { return nil, err }
-	if len(samples) != tileBytes { return nil, fmt.Errorf("invalid DEM tile size: %s", name) }
+	if err != nil {
+		return nil, err
+	}
+	if len(samples) != tileBytes {
+		return nil, fmt.Errorf("invalid DEM tile size: %s", name)
+	}
 	return samples, nil
 }
 
