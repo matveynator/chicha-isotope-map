@@ -8062,9 +8062,18 @@ func markerAltitudeWebSocket(store *database.Database, geoid func(environment.Lo
 	}
 	for _, kind := range []string{"plane-agl", "plane-confirmed"} {
 		records, err := store.EnvironmentRecords(boundary, kind, []string{marker.TrackID}, database.WorkloadWebRead)
-		if err == nil && string(records[marker.TrackID]) == "true" {
+		if err != nil {
+			log.Printf("marker transport lookup: %v", err)
+			_ = websocket.JSON.Send(connection, environmentMessage{Event: "error", Error: "marker transport lookup failed"})
+			return
+		}
+		switch string(records[marker.TrackID]) {
+		case "true":
 			trackType = "plane"
-			break
+		case "false":
+			if kind == "plane-agl" && trackType == "plane" {
+				trackType = "car"
+			}
 		}
 	}
 	_ = websocket.JSON.Send(connection, environmentMessage{Event: "altitude", Altitude: &altitude, TrackType: trackType})
