@@ -749,7 +749,9 @@ func desiredIndexesPortable(dbType string) []struct{ name, sql string } {
 		return []struct{ name, sql string }{
 			{"idx_markers_environment_id", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_markers_environment_id ON markers (zoom,id)`},
 			{"idx_markers_raw_track_id", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_markers_raw_track_id ON markers (trackID,id) WHERE zoom=0`},
-			{"idx_environment_pending_refresh", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_environment_pending_refresh ON environment_records (record_key) WHERE kind='track-refresh' AND payload<>'-1'`},
+			{"idx_environment_pending_refresh_cover", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_environment_pending_refresh_cover ON environment_records (kind,record_key,payload) WHERE kind='track-refresh' AND payload<>'-1'`},
+			{"idx_environment_plane_agl", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_environment_plane_agl ON environment_records (payload,record_key) WHERE kind='plane-agl'`},
+			{"idx_environment_plane_confirmed", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_environment_plane_confirmed ON environment_records (payload,record_key) WHERE kind='plane-confirmed'`},
 			{"idx_analytics_fingerprint_seen", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_analytics_fingerprint_seen ON analytics_sessions (fingerprint,last_seen_at DESC)`},
 			// 1) Composite first — biggest wins for rendering/bounds
 			{"idx_markers_zoom_bounds",
@@ -809,7 +811,9 @@ func desiredIndexesPortable(dbType string) []struct{ name, sql string } {
 		if low == "sqlite" {
 			backgroundIndexes = append(backgroundIndexes,
 				struct{ name, sql string }{"idx_markers_raw_track_id", `CREATE INDEX IF NOT EXISTS idx_markers_raw_track_id ON markers (trackID,id) WHERE zoom=0`},
-				struct{ name, sql string }{"idx_environment_pending_refresh", `CREATE INDEX IF NOT EXISTS idx_environment_pending_refresh ON environment_records (record_key) WHERE kind='track-refresh' AND payload<>'-1'`},
+				struct{ name, sql string }{"idx_environment_pending_refresh_cover", `CREATE INDEX IF NOT EXISTS idx_environment_pending_refresh_cover ON environment_records (kind,record_key,payload) WHERE kind='track-refresh' AND payload<>'-1'`},
+				struct{ name, sql string }{"idx_environment_plane_agl", `CREATE INDEX IF NOT EXISTS idx_environment_plane_agl ON environment_records (payload,record_key) WHERE kind='plane-agl'`},
+				struct{ name, sql string }{"idx_environment_plane_confirmed", `CREATE INDEX IF NOT EXISTS idx_environment_plane_confirmed ON environment_records (payload,record_key) WHERE kind='plane-confirmed'`},
 			)
 		} else {
 			backgroundIndexes = append(backgroundIndexes, struct{ name, sql string }{"idx_markers_raw_track_id", `CREATE INDEX IF NOT EXISTS idx_markers_raw_track_id ON markers (trackID,zoom,id)`})
@@ -2991,7 +2995,7 @@ func (db *Database) GetMarkersByZoomBoundsSpeed(
 		args = append(args, dateTo)
 	}
 
-	appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft)
+	appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft, wideMarkerViewport(minLat, minLon, maxLat, maxLon))
 
 	return db.queryMarkers(ctx, sb.String(), args, dbType, WorkloadWebRead)
 }
@@ -3050,7 +3054,7 @@ func (db *Database) StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 			args = append(args, dateTo)
 		}
 
-		appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft)
+		appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft, wideMarkerViewport(minLat, minLon, maxLat, maxLon))
 
 		where := sb.String()
 		trackIDs, err := db.playbackTrackOrder(ctx, where, args)
@@ -3207,7 +3211,7 @@ func (db *Database) GetMarkersByTrackIDZoomBoundsSpeed(
 		args = append(args, dateTo)
 	}
 
-	appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft)
+	appendMarkerSpeedFilter(&sb, &args, speedRanges, dbType, aircraft, false)
 
 	return db.queryMarkers(ctx, sb.String(), args, dbType, WorkloadWebRead)
 }
