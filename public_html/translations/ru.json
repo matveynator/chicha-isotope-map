@@ -81,6 +81,7 @@
   "live_marker_desc_transport_walk": "передвигается пешком",
   "live_marker_desc_tube": "использует детектор [[tube]].",
   "live_marker_detector": "Детектор",
+  "marker_detector_get_one": "Хочу такой же",
   "live_marker_device_id": "ID датчика",
   "live_marker_device_label": "Прибор",
   "live_marker_extra_intro": "Окружение",
