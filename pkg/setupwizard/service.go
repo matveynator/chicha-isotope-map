@@ -83,7 +83,7 @@ func installService(platform string, paths servicePaths, settings Defaults) erro
 	stored := Defaults{
 		Port: settings.Port, Domain: settings.Domain, DBType: settings.DBType, DBPath: settings.DBPath,
 		DBConn: settings.DBConn, SupportEmail: settings.SupportEmail, SafecastLive: settings.SafecastLive,
-		ArchivePath: settings.ArchivePath,
+		ArchivePath: settings.ArchivePath, HighResolution: settings.HighResolution,
 	}
 	encoded, err := json.Marshal(stored)
 	if err != nil {
@@ -178,6 +178,9 @@ func OpenRuntime(port int) ([]string, *os.File, error) {
 	}
 	arguments := buildExecArgs(port, settings.Domain, settings.DBType, settings.DBPath,
 		settings.DBConn, settings.SupportEmail, settings.SafecastLive, settings.ArchivePath, false, "")
+	if settings.HighResolution {
+		arguments = append(arguments, "--high-resolution")
+	}
 	if err := os.Chdir(paths.data); err != nil {
 		return nil, nil, err
 	}
