@@ -100,7 +100,7 @@ var osmVectorLightStyleURL = flag.String("osm-vector-light-style-url", "https://
 var osmVectorDarkStyleURL = flag.String("osm-vector-dark-style-url", "https://vector.openstreetmap.org/styles/shortbread/eclipse.json", "MapLibre style URL for the dark OpenStreetMap vector base layer; empty uses the raster fallback")
 var autoLocateDefault = flag.Bool("auto-locate-default", true, "Auto-center initial map view using browser or GeoIP fallbacks when no URL bounds are provided.")
 var environmentRecovery = flag.String("recover-metadata", "", "Recover original metadata using a track ID and file CSV manifest, then exit")
-var highResolution = flag.Bool("high-resolution", false, "Use the higher resolution 30 m terrain model instead of SRTM90")
+var demModel = flag.String("dem", string(dem.DefaultModel), dem.Help)
 var environmentEnabled = flag.Bool("environment", true, "Enrich measurement history in the background")
 var environmentSnowRadius = flag.Float64("snow-radius-m", 35, "Maximum snow comparison distance (20–50 metres)")
 var environmentWeatherArchive = flag.String("environment-weather-url", environment.DefaultArchive, "Open-Meteo compatible weather archive")
@@ -9496,8 +9496,8 @@ func applySyncServiceSettings() error {
 		*port = settings.Port
 	}
 	*dbType, *dbPath, *dbConn = settings.DBType, settings.DBPath, settings.DBConn
-	if !isFlagExplicitlySet("high-resolution") && !isFlagExplicitlySet("hight-resolution") {
-		*highResolution = settings.HighResolution
+	if !isFlagExplicitlySet("dem") && settings.DEM != "" {
+		*demModel = settings.DEM
 	}
 	if *dbType == "" {
 		*dbType = "sqlite"
@@ -9571,20 +9571,19 @@ func trackEnrichmentConfig(refresh <-chan enrichment.RefreshRequest, aircraft ch
 }
 
 func startLocalDEM(stop <-chan struct{}, config *enrichment.Config) (<-chan struct{}, <-chan struct{}) {
-	directory, err := dem.Directory(*desktopMode, *highResolution)
+	model, err := dem.ParseModel(*demModel)
 	if err != nil {
-		log.Printf("DEM directory: %v", err)
-		// Keep elevation local even if the configured application directory is unavailable.
-		directory = filepath.Join("dem", "srtm90")
-		if *highResolution {
-			directory = filepath.Join("dem", "mapzen30")
-		}
+		log.Fatal(err)
 	}
-	log.Printf("DEM: %s", directory)
-	priority, complete, downloadDone := dem.StartDownloader(stop, directory, *highResolution, log.Printf)
-	requests, serviceDone := dem.Start(stop, directory, *highResolution, priority, complete)
+	directory, err := dem.Directory(*desktopMode, model)
+	if err != nil {
+		log.Fatalf("DEM directory: %v", err)
+	}
+	log.Printf("DEM %s: %s", model, directory)
+	priority, complete, downloadDone := dem.StartDownloader(stop, directory, model, log.Printf)
+	requests, serviceDone := dem.Start(stop, directory, model, priority, complete)
 	config.DEM = requests
-	config.HighResolution = *highResolution
+	config.DEMModel = model
 	return serviceDone, downloadDone
 }
 
@@ -9619,9 +9618,11 @@ func runStandaloneSync(stop <-chan struct{}, store *database.Database, mode stri
 }
 
 func main() {
-	flag.BoolVar(highResolution, "hight-resolution", false, "Alias for --high-resolution")
 	flag.Var(&syncMode, "sync", "Refresh original track data and recalculate local terrain and altitude for all tracks; resume or use --sync=restart")
 	flag.Parse()
+	if _, err := dem.ParseModel(*demModel); err != nil {
+		log.Fatal(err)
+	}
 	if syncMode != "" {
 		if err := applySyncServiceSettings(); err != nil {
 			log.Fatal(err)
@@ -9648,7 +9649,7 @@ func main() {
 		defaults := setupwizard.Defaults{
 			Port: *port, Domain: *domain, DBType: databaseType, DBPath: *dbPath, DBConn: *dbConn,
 			SafecastLive: *safecastRealtimeEnabled, ArchivePath: *jsonArchivePathFlag,
-			HighResolution: *highResolution, ResolutionSet: isFlagExplicitlySet("high-resolution") || isFlagExplicitlySet("hight-resolution"),
+			DEM: *demModel, DEMSet: isFlagExplicitlySet("dem"),
 			ImportTGZURL: *importTGZURLFlag, SupportEmail: *supportEmail,
 		}
 		if err := setupwizard.Run(os.Stdin, os.Stdout, defaults); err != nil {
@@ -9689,6 +9690,9 @@ func main() {
 }
 
 func runMap(serviceStop <-chan struct{}, ready func()) {
+	if _, err := dem.ParseModel(*demModel); err != nil {
+		log.Fatal(err)
+	}
 	loadTranslations(content, "public_html/translations")
 	// Resolve UI branding early so handlers can rely on the final logo settings.
 	activeLogoConfig, customLogoAsset = resolveLogoConfig(*logoPath, *logoLink, log.Printf)
