@@ -10629,10 +10629,16 @@ function renderDetectorName(detectorName, trackID, clickable) {
     const doseColor = getGradientColor(doseRate);
     const statusLabel = translate(doseCategory(doseRate));
     const trackID = marker.trackID ? String(marker.trackID) : '';
+    const trackTypeIcon = {ped: 'pedestrian', car: 'car', plane: 'airplane'}[altitude?.trackType];
+    const trackTypeBlock = fixed && trackTypeIcon
+      ? '<span style="display:inline-flex;vertical-align:middle;margin-left:6px" title="' +
+        escapeHtml(translate('speed_filter_button_' + altitude.trackType + '_title')) + '">' +
+        buildTrackBubbleIcon(trackTypeIcon) + '</span>'
+      : '';
     const fixedClass = fixed ? ' is-fixed' : '';
     const groundMetres = altitude?.aboveGround;
-    // Keep below-surface readings when they round to at least one metre.
-    const showGroundAltitude = fixed && Number.isFinite(groundMetres) && (groundMetres > 10 || groundMetres <= -0.5);
+    // Zero and low heights are real measurements, not missing values.
+    const showGroundAltitude = fixed && Number.isFinite(groundMetres);
     const altitudeBlock = fixed ? buildTrackMarkerAltitude(altitude, showGroundAltitude ? groundMetres : undefined) : '';
     const altitudeClass = altitudeBlock ? ' has-altitude' : '';
     const terrainClass = showGroundAltitude ? ' has-terrain-altitude' : '';
@@ -10681,7 +10687,7 @@ function renderDetectorName(detectorName, trackID, clickable) {
             <div class="track-marker-motion">
               ${markerDateBlock}
               <span class="track-marker-row-icon" aria-hidden="true">${buildTrackBubbleIcon('speed')}</span>
-              <div class="track-marker-row-text">${translate('speed')}: ${escapeHtml(speedText)}</div>
+              <div class="track-marker-row-text">${translate('speed')}: ${escapeHtml(speedText)}${trackTypeBlock}</div>
             </div>
             ${altitudeBlock}
           </div>
@@ -10764,7 +10770,7 @@ function openTrackMarkerAltitude(event) {
     try {
       const reply = JSON.parse(message.data);
       if (reply.event === 'altitude' && reply.altitude) {
-        finish(reply.altitude);
+        finish({...reply.altitude, trackType: reply.trackType});
       } else {
         finish(null, reply.error || 'Invalid altitude reply');
       }
