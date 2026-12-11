@@ -83,7 +83,7 @@ func installService(platform string, paths servicePaths, settings Defaults) erro
 	stored := Defaults{
 		Port: settings.Port, Domain: settings.Domain, DBType: settings.DBType, DBPath: settings.DBPath,
 		DBConn: settings.DBConn, SupportEmail: settings.SupportEmail, SafecastLive: settings.SafecastLive,
-		ArchivePath: settings.ArchivePath, HighResolution: settings.HighResolution,
+		ArchivePath: settings.ArchivePath, DEM: settings.DEM,
 	}
 	encoded, err := json.Marshal(stored)
 	if err != nil {
@@ -93,6 +93,9 @@ func installService(platform string, paths servicePaths, settings Defaults) erro
 		if settings.ImportEnable && settings.ImportTGZURL != "" {
 			importArgs := buildExecArgs(settings.Port, settings.Domain, settings.DBType, settings.DBPath,
 				settings.DBConn, settings.SupportEmail, settings.SafecastLive, settings.ArchivePath, true, settings.ImportTGZURL)
+			if settings.DEM != "" {
+				importArgs = append(importArgs, "-dem", settings.DEM)
+			}
 			if err := importBeforeStart(source, paths.data, importArgs); err != nil {
 				return fmt.Errorf("initial archive import: %w", err)
 			}
@@ -178,8 +181,8 @@ func OpenRuntime(port int) ([]string, *os.File, error) {
 	}
 	arguments := buildExecArgs(port, settings.Domain, settings.DBType, settings.DBPath,
 		settings.DBConn, settings.SupportEmail, settings.SafecastLive, settings.ArchivePath, false, "")
-	if settings.HighResolution {
-		arguments = append(arguments, "--high-resolution")
+	if settings.DEM != "" {
+		arguments = append(arguments, "-dem", settings.DEM)
 	}
 	if err := os.Chdir(paths.data); err != nil {
 		return nil, nil, err
