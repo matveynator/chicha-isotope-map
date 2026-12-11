@@ -156,6 +156,10 @@ func Start(stop <-chan struct{}, db *database.Database, cfg Config) <-chan struc
 		if !cfg.ExplicitOnly {
 			periodic = time.After(delay)
 		}
+		var analysisTimer <-chan time.Time
+		if !cfg.ExplicitOnly && cfg.DEM != nil {
+			analysisTimer = time.After(0)
+		}
 		var pendingRetry time.Time
 		for {
 			select {
@@ -178,6 +182,12 @@ func Start(stop <-chan struct{}, db *database.Database, cfg Config) <-chan struc
 				case <-request.Stop:
 				case request.Reply <- result:
 				}
+			case <-analysisTimer:
+				delay, err := processTerrainAnalysis(stop, db, cfg)
+				if err != nil && cfg.Log != nil {
+					cfg.Log("terrain analysis: %v", err)
+				}
+				analysisTimer = time.After(delay)
 			case <-periodic:
 				tick++
 				if !time.Now().Before(pendingRetry) && tick%2 == 1 {
@@ -242,7 +252,6 @@ func refreshTrackPage(stop <-chan struct{}, db *database.Database, cfg Config, w
 }
 
 func refreshObservations(stop <-chan struct{}, db *database.Database, cfg Config, weatherJobs chan<- weatherJob, terrainJobs chan<- terrainJob, markers []database.Marker, now time.Time, recheckWeather bool) error {
-	boundary := context.Background()
 	var terrain []environment.Terrain
 	var terrainErr error
 	if terrainJobs != nil {
@@ -284,6 +293,49 @@ func refreshObservations(stop <-chan struct{}, db *database.Database, cfg Config
 	if err := saveMarkerWeatherCards(db, markers, details); err != nil {
 		return err
 	}
+	if err := analyzeObservations(stop, db, cfg, markers, details); err != nil {
+		return err
+	}
+	return errors.Join(weatherErr, terrainErr)
+}
+
+// The weather worker also owns the derived analyses. Pending terrain jobs run
+// from stored data even while weather retries are paused by a provider quota.
+func processTerrainAnalysis(stop <-chan struct{}, db *database.Database, cfg Config) (time.Duration, error) {
+	boundary := context.Background()
+	key, job, err := db.NextTerrainAnalysis(boundary)
+	if err != nil {
+		return time.Minute, err
+	}
+	if key == "" {
+		return time.Second, nil
+	}
+	markers, err := db.EnvironmentMarkersThrough(boundary, job.Track, job.After, job.Through, 24)
+	if err != nil {
+		return time.Minute, err
+	}
+	if len(markers) == 0 {
+		if err := db.SaveTerrainAnalysis(boundary, key, job, true); err != nil {
+			return time.Minute, err
+		}
+		return 0, nil
+	}
+	details, err := getDetails(db, markers)
+	if err != nil {
+		return time.Minute, err
+	}
+	if err := analyzeObservations(stop, db, cfg, markers, details); err != nil {
+		return time.Minute, err
+	}
+	job.After = markers[len(markers)-1].ID
+	if err := db.SaveTerrainAnalysis(boundary, key, job, false); err != nil {
+		return time.Minute, err
+	}
+	return 0, nil
+}
+
+func analyzeObservations(stop <-chan struct{}, db *database.Database, cfg Config, markers []database.Marker, details []environment.Details) error {
+	boundary := context.Background()
 	flight := make([]database.EnvironmentRecord, 0, len(markers))
 	for index, marker := range markers {
 		select {
@@ -306,10 +358,7 @@ func refreshObservations(stop <-chan struct{}, db *database.Database, cfg Config
 	if err := db.SaveEnvironmentRecords(boundary, "flight", flight); err != nil {
 		return err
 	}
-	if err := saveDetails(db, markers, details); err != nil {
-		return err
-	}
-	return errors.Join(weatherErr, terrainErr)
+	return saveDetails(db, markers, details)
 }
 
 func saveMarkerWeatherCards(db *database.Database, markers []database.Marker, details []environment.Details) error {

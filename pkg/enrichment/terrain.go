@@ -30,8 +30,8 @@ func startTrackTerrain(stop <-chan struct{}, db *database.Database, cfg Config) 
 		}
 		var afterKey string
 		var nextWaitLog time.Time
-		var history terrainHistory
-		var nextHistory time.Time
+		var history, liveHistory terrainHistory
+		var nextHistory, nextLive time.Time
 		for {
 			select {
 			case <-stop:
@@ -71,6 +71,13 @@ func startTrackTerrain(stop <-chan struct{}, db *database.Database, cfg Config) 
 				case request.Reply <- result:
 				}
 			case <-timer:
+				if cfg.Live && time.Now().After(nextLive) {
+					delay, err := refreshTerrainHistory(stop, db, cfg, &liveHistory, true)
+					nextLive = time.Now().Add(delay)
+					if err != nil && cfg.Log != nil {
+						cfg.Log("DEM live measurements: %v", err)
+					}
+				}
 				key, track, after, err := db.NextTrackRefreshAfter(context.Background(), afterKey)
 				if err != nil || key == "" {
 					afterKey = ""
@@ -78,7 +85,7 @@ func startTrackTerrain(stop <-chan struct{}, db *database.Database, cfg Config) 
 						cfg.Log("DEM upload queue: %v", err)
 					}
 					if err == nil && time.Now().After(nextHistory) {
-						delay, historyErr := refreshTerrainHistory(stop, db, cfg, &history)
+						delay, historyErr := refreshTerrainHistory(stop, db, cfg, &history, false)
 						nextHistory = time.Now().Add(delay)
 						if historyErr != nil && cfg.Log != nil {
 							cfg.Log("DEM history: %v", historyErr)
@@ -138,6 +145,9 @@ func refreshLocalTrack(stop <-chan struct{}, db *database.Database, cfg Config, 
 	}
 	if len(markers) == 0 {
 		err := projectTrackAircraft(stop, cfg.Aircraft, track)
+		if err == nil {
+			err = db.QueueTerrainAnalysis(context.Background(), database.TerrainAnalysis{Track: track})
+		}
 		if err == nil && cfg.Log != nil {
 			statuses, statusErr := db.TrackAircraftStatuses(context.Background(), []string{track})
 			if statusErr != nil {
@@ -155,7 +165,7 @@ func refreshLocalTrack(stop <-chan struct{}, db *database.Database, cfg Config, 
 		}
 		return RefreshResult{After: after, Complete: err == nil, Err: err}
 	}
-	withGround, withClearance, err := saveLocalTerrain(stop, db, cfg, markers)
+	withGround, withClearance, err := saveLocalTerrain(stop, db, cfg, markers, 0, false)
 	if err != nil {
 		return RefreshResult{After: after, Err: err}
 	}
@@ -172,8 +182,12 @@ type terrainHistory struct {
 	Retry    bool
 }
 
-func refreshTerrainHistory(stop <-chan struct{}, db *database.Database, cfg Config, history *terrainHistory) (time.Duration, error) {
-	const kind, cursorKey = "terrain-backfill", "v3"
+func refreshTerrainHistory(stop <-chan struct{}, db *database.Database, cfg Config, history *terrainHistory, realtime bool) (time.Duration, error) {
+	const kind = "terrain-backfill"
+	cursorKey := "v3"
+	if realtime {
+		cursorKey = "live-v1"
+	}
 	boundary := context.Background()
 	if history.After == 0 && history.ReviewAt.IsZero() {
 		records, err := db.EnvironmentRecords(boundary, kind, []string{cursorKey}, database.WorkloadEnvironment)
@@ -189,7 +203,13 @@ func refreshTerrainHistory(stop <-chan struct{}, db *database.Database, cfg Conf
 	if delay := time.Until(history.ReviewAt); delay > 0 {
 		return delay, nil
 	}
-	markers, err := db.EnvironmentMarkers(boundary, "", history.After, terrainPageSize)
+	var markers []database.Marker
+	var err error
+	if realtime {
+		markers, err = db.EnvironmentLiveMarkers(boundary, history.After, terrainPageSize)
+	} else {
+		markers, err = db.EnvironmentMarkers(boundary, "", history.After, terrainPageSize)
+	}
 	if err != nil {
 		return time.Minute, err
 	}
@@ -200,7 +220,7 @@ func refreshTerrainHistory(stop <-chan struct{}, db *database.Database, cfg Conf
 		}
 		next = terrainHistory{ReviewAt: time.Now().Add(24 * time.Hour)}
 	} else {
-		_, _, err := saveLocalTerrain(stop, db, cfg, markers)
+		_, _, err := saveLocalTerrain(stop, db, cfg, markers, history.After, !realtime)
 		if err != nil && !errors.Is(err, dem.ErrDownloading) {
 			return time.Minute, err
 		}
@@ -236,7 +256,7 @@ type terrainUpdate struct {
 	card          terrainCard
 }
 
-func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, markers []database.Marker) (int, int, error) {
+func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, markers []database.Marker, after int64, queueAnalysis bool) (int, int, error) {
 	boundary := context.Background()
 	details, err := getDetails(db, markers)
 	if err != nil {
@@ -330,6 +350,14 @@ func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, m
 	}
 	if err := db.SaveEnvironmentRecords(boundary, database.LocalTerrainKind, records); err != nil {
 		return 0, 0, err
+	}
+	// Commit the analysis request before marking the card complete. A failed
+	// handoff is then retried with the same page after restart.
+	if queueAnalysis && len(cards) != 0 && withGround != 0 {
+		job := database.TerrainAnalysis{After: after, Through: markers[len(markers)-1].ID}
+		if err := db.QueueTerrainAnalysis(boundary, job); err != nil {
+			return 0, 0, err
+		}
 	}
 	if err := db.SaveEnvironmentRecords(boundary, database.MarkerCardTerrainKind, cards); err != nil {
 		return 0, 0, err

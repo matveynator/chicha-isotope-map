@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -56,6 +57,7 @@ func (db *Database) TrackImportSources(ctx context.Context, track string) ([]Imp
 
 const trackRefreshKind = "track-refresh"
 const trackWeatherKind = "track-weather"
+const trackAnalysisKind = "track-terrain-analysis"
 
 func (db *Database) QueueTrackRefresh(ctx context.Context, track string) error {
 	key := track + ":" + strconv.FormatInt(time.Now().UnixNano(), 10)
@@ -99,21 +101,8 @@ func (db *Database) NextTrackWeather(ctx context.Context) (key, track string, af
 }
 
 func (db *Database) nextTrackStage(ctx context.Context, kind, afterKey string) (key, track string, after int64, err error) {
-	// Both kind strings are internal constants. Literal predicates let the
-	// planners use the partial queue indexes on SQLite and PostgreSQL.
-	afterArg := placeholder(db.Driver, 1)
-	query := formatSQL("SELECT record_key,payload FROM environment_records WHERE kind='%s' AND payload<>'-1' AND record_key>%s ORDER BY record_key LIMIT 1", kind, afterArg)
-	if db.Driver == "clickhouse" {
-		query = formatSQL("SELECT record_key,argMax(payload,version) AS latest FROM environment_records WHERE kind='%s' AND record_key>%s GROUP BY record_key HAVING latest<>'-1' ORDER BY record_key LIMIT 1", kind, afterArg)
-	}
-	var payload string
-	err = db.withSerializedConnectionFor(ctx, WorkloadEnvironment, func(boundary context.Context, connection *sql.DB) error {
-		return connection.QueryRowContext(boundary, query, afterKey).Scan(&key, &payload)
-	})
-	if err == sql.ErrNoRows {
-		return "", "", 0, nil
-	}
-	if err != nil {
+	key, payload, err := db.nextEnvironmentTask(ctx, kind, afterKey)
+	if err != nil || key == "" {
 		return "", "", 0, err
 	}
 	end := strings.LastIndexByte(key, ':')
@@ -122,6 +111,51 @@ func (db *Database) nextTrackStage(ctx context.Context, kind, afterKey string) (
 		return "", "", 0, fmt.Errorf("invalid track refresh record %q", key)
 	}
 	return key, key[:end], after, nil
+}
+
+// TerrainAnalysis identifies a track or a bounded part of the raw marker stream.
+type TerrainAnalysis struct {
+	Track          string
+	After, Through int64
+}
+
+func (db *Database) QueueTerrainAnalysis(ctx context.Context, job TerrainAnalysis) error {
+	key := "terrain:" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	return db.SaveEnvironmentRecords(ctx, trackAnalysisKind, []EnvironmentRecord{{Key: key, Payload: job}})
+}
+
+func (db *Database) NextTerrainAnalysis(ctx context.Context) (string, TerrainAnalysis, error) {
+	var job TerrainAnalysis
+	key, payload, err := db.nextEnvironmentTask(ctx, trackAnalysisKind, "")
+	if err == nil && key != "" {
+		err = json.Unmarshal([]byte(payload), &job)
+	}
+	return key, job, err
+}
+
+func (db *Database) SaveTerrainAnalysis(ctx context.Context, key string, job TerrainAnalysis, complete bool) error {
+	var payload any = job
+	if complete {
+		payload = -1
+	}
+	return db.SaveEnvironmentRecords(ctx, trackAnalysisKind, []EnvironmentRecord{{Key: key, Payload: payload}})
+}
+
+func (db *Database) nextEnvironmentTask(ctx context.Context, kind, afterKey string) (key, payload string, err error) {
+	// Kind strings come from the internal queue constants. Literal predicates
+	// let the planners use partial indexes on SQLite and PostgreSQL.
+	afterArg := placeholder(db.Driver, 1)
+	query := formatSQL("SELECT record_key,payload FROM environment_records WHERE kind='%s' AND payload<>'-1' AND record_key>%s ORDER BY record_key LIMIT 1", kind, afterArg)
+	if db.Driver == "clickhouse" {
+		query = formatSQL("SELECT record_key,argMax(payload,version) AS latest FROM environment_records WHERE kind='%s' AND record_key>%s GROUP BY record_key HAVING latest<>'-1' ORDER BY record_key LIMIT 1", kind, afterArg)
+	}
+	err = db.withSerializedConnectionFor(ctx, WorkloadEnvironment, func(boundary context.Context, connection *sql.DB) error {
+		return connection.QueryRowContext(boundary, query, afterKey).Scan(&key, &payload)
+	})
+	if err == sql.ErrNoRows {
+		return "", "", nil
+	}
+	return key, payload, err
 }
 
 func (db *Database) TrackLayersNeedRepair(ctx context.Context, track string) (bool, error) {

@@ -751,6 +751,7 @@ func desiredIndexesPortable(dbType string) []struct{ name, sql string } {
 			{"idx_markers_raw_track_id", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_markers_raw_track_id ON markers (trackID,id) WHERE zoom=0`},
 			{"idx_environment_pending_refresh_cover", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_environment_pending_refresh_cover ON environment_records (kind,record_key,payload) WHERE kind='track-refresh' AND payload<>'-1'`},
 			{"idx_environment_pending_weather_cover", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_environment_pending_weather_cover ON environment_records (kind,record_key,payload) WHERE kind='track-weather' AND payload<>'-1'`},
+			{"idx_environment_pending_terrain_analysis_cover", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_environment_pending_terrain_analysis_cover ON environment_records (kind,record_key,payload) WHERE kind='track-terrain-analysis' AND payload<>'-1'`},
 			{"idx_environment_plane_agl", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_environment_plane_agl ON environment_records (payload,record_key) WHERE kind='plane-agl'`},
 			{"idx_environment_plane_confirmed", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_environment_plane_confirmed ON environment_records (payload,record_key) WHERE kind='plane-confirmed'`},
 			{"idx_analytics_fingerprint_seen", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_analytics_fingerprint_seen ON analytics_sessions (fingerprint,last_seen_at DESC)`},
@@ -814,6 +815,7 @@ func desiredIndexesPortable(dbType string) []struct{ name, sql string } {
 				struct{ name, sql string }{"idx_markers_raw_track_id", `CREATE INDEX IF NOT EXISTS idx_markers_raw_track_id ON markers (trackID,id) WHERE zoom=0`},
 				struct{ name, sql string }{"idx_environment_pending_refresh_cover", `CREATE INDEX IF NOT EXISTS idx_environment_pending_refresh_cover ON environment_records (kind,record_key,payload) WHERE kind='track-refresh' AND payload<>'-1'`},
 				struct{ name, sql string }{"idx_environment_pending_weather_cover", `CREATE INDEX IF NOT EXISTS idx_environment_pending_weather_cover ON environment_records (kind,record_key,payload) WHERE kind='track-weather' AND payload<>'-1'`},
+				struct{ name, sql string }{"idx_environment_pending_terrain_analysis_cover", `CREATE INDEX IF NOT EXISTS idx_environment_pending_terrain_analysis_cover ON environment_records (kind,record_key,payload) WHERE kind='track-terrain-analysis' AND payload<>'-1'`},
 				struct{ name, sql string }{"idx_environment_plane_agl", `CREATE INDEX IF NOT EXISTS idx_environment_plane_agl ON environment_records (payload,record_key) WHERE kind='plane-agl'`},
 				struct{ name, sql string }{"idx_environment_plane_confirmed", `CREATE INDEX IF NOT EXISTS idx_environment_plane_confirmed ON environment_records (payload,record_key) WHERE kind='plane-confirmed'`},
 			)

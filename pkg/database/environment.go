@@ -168,9 +168,17 @@ func (db *Database) SaveEnvironmentRecords(ctx context.Context, kind string, rec
 const environmentMarkerColumns = "id,date,lat,lon,speed,trackID,doseRate,countRate,COALESCE(device_name,''),COALESCE(detector,''),COALESCE(transport,''),altitude,temperature,humidity,COALESCE(original_metadata,'')"
 
 func (db *Database) EnvironmentMarkers(ctx context.Context, track string, afterID int64, limit int) ([]Marker, error) {
+	return db.EnvironmentMarkersThrough(ctx, track, afterID, 0, limit)
+}
+
+func (db *Database) EnvironmentMarkersThrough(ctx context.Context, track string, afterID, throughID int64, limit int) ([]Marker, error) {
 	next := newPlaceholderGenerator(db.Driver)
 	query := "SELECT " + environmentMarkerColumns + " FROM markers WHERE zoom=0 AND id > " + next()
 	args := []any{afterID}
+	if throughID > 0 {
+		query += " AND id <= " + next()
+		args = append(args, throughID)
+	}
 	if track != "" {
 		query += " AND trackID=" + next()
 		args = append(args, track)

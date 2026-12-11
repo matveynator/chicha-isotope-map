@@ -19,6 +19,9 @@ const MarkerCardWeatherKind = "marker-card-weather"
 // The zoom layers retain the selected raw point's measurement fields but
 // assign a different row ID. Both layers therefore look up the same card.
 func MarkerCardKey(marker Marker) string {
+	if marker.RealtimeSource {
+		return EnvironmentMarkerKey(marker)
+	}
 	key := make([]byte, 0, len(marker.TrackID)+48)
 	key = append(key, marker.TrackID...)
 	key = binary.BigEndian.AppendUint64(key, uint64(marker.Date)) // #nosec G115 -- use the timestamp's bit representation for identity.
