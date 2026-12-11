@@ -3082,7 +3082,16 @@ func (db *Database) StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 		date2 := placeholder(dbType, len(trackArgs)+2)
 		id := placeholder(dbType, len(trackArgs)+3)
 		nextPage := formatSQL("%s AND (date > %s OR (date = %s AND id > %s)) ORDER BY date, id LIMIT %d", baseQuery, date1, date2, id, pageSize)
-		for _, trackID := range trackIDs {
+		const transportBatchSize = 100
+		var statuses map[string]AircraftStatus
+		for trackIndex, trackID := range trackIDs {
+			if trackIndex%transportBatchSize == 0 {
+				statuses, err = db.TrackAircraftStatuses(ctx, trackIDs[trackIndex:min(trackIndex+transportBatchSize, len(trackIDs))])
+				if err != nil {
+					errCh <- err
+					return
+				}
+			}
 			trackArgs[len(trackArgs)-1] = trackID
 			query, pageArgs := firstPage, trackArgs
 			for {
@@ -3092,6 +3101,7 @@ func (db *Database) StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 					return
 				}
 				for _, marker := range page {
+					marker.TrackType = statuses[trackID].Transport(marker.Speed)
 					select {
 					case out <- marker:
 					case <-ctx.Done():
