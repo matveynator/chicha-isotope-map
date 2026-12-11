@@ -27,10 +27,12 @@ type Progress struct {
 	Through, Track                 string
 	Recovered, Finished            bool
 	RetryAt                        time.Time
+	DEM                            string `json:"dem,omitempty"`
 }
 
 type Runner struct {
 	DB      *database.Database
+	DEM     string
 	Refresh chan<- enrichment.RefreshRequest
 	Recover func(<-chan struct{}, string) error
 	Link    func(context.Context, string, string, string) error
@@ -45,10 +47,14 @@ func (runner Runner) Progress(ctx context.Context) (Progress, error) {
 	if record := records[progressVersion]; record != nil {
 		err = json.Unmarshal(record, &progress)
 	}
+	if err == nil && progress.DEM != runner.DEM {
+		progress = Progress{}
+	}
 	return progress, err
 }
 
 func (runner Runner) save(ctx context.Context, progress Progress) error {
+	progress.DEM = runner.DEM
 	return runner.DB.SaveEnvironmentRecords(ctx, progressKind, []database.EnvironmentRecord{{Key: progressVersion, Payload: progress}})
 }
 
