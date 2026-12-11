@@ -9840,6 +9840,18 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 		log.Fatalf("DB schema: %v", err)
 	}
 	if syncMode != "" {
+		// Standalone sync must migrate the existing database before scanning it.
+		// The running-server path already uses the normal background index worker.
+		indexBoundary, cancelIndexes := context.WithCancel(context.Background())
+		defer cancelIndexes()
+		go cancelOnSessionClose(syncStop, indexBoundary.Done(), cancelIndexes)
+		if indexDone := db.EnsureIndexesAsync(indexBoundary, dbCfg, log.Printf); indexDone != nil {
+			select {
+			case <-syncStop:
+				return
+			case <-indexDone:
+			}
+		}
 		if err := runStandaloneSync(syncStop, db, string(syncMode)); err != nil {
 			log.Fatal(err)
 		}
