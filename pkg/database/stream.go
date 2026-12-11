@@ -50,6 +50,14 @@ func appendMarkerSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []
 		qualified = "SELECT record_key FROM environment_records WHERE kind IN ('plane-agl','plane-confirmed') GROUP BY kind,record_key HAVING argMax(payload,version)='true'"
 		ground = "SELECT record_key FROM environment_records WHERE kind='plane-agl' GROUP BY record_key HAVING argMax(payload,version)='false'"
 	}
+	airborne := "trackID IN (" + qualified + ")"
+	reviewedGround := "trackID IN (" + ground + ")"
+	if dbType == "sqlite" || dbType == "pgx" {
+		// The composite primary key resolves membership for visible markers
+		// without materializing the entire global track classification.
+		airborne = "(EXISTS (SELECT 1 FROM environment_records WHERE kind='plane-agl' AND record_key=markers.trackID AND payload='true') OR EXISTS (SELECT 1 FROM environment_records WHERE kind='plane-confirmed' AND record_key=markers.trackID AND payload='true'))"
+		reviewedGround = "EXISTS (SELECT 1 FROM environment_records WHERE kind='plane-agl' AND record_key=markers.trackID AND payload='false')"
+	}
 	// Once a track has been reviewed using elevation, speed alone cannot turn
 	// a ground track into an aircraft. Keep the legacy speed fallback only
 	// for tracks without a usable height.
@@ -63,9 +71,9 @@ func appendMarkerSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []
 	}
 	sb.WriteString(" AND (")
 	if aircraft[0] == AircraftInclude {
-		sb.WriteString("trackID IN (" + qualified + ")")
+		sb.WriteString(airborne)
 		if len(planeRanges) > 0 {
-			sb.WriteString(" OR (trackID NOT IN (" + ground + ")")
+			sb.WriteString(" OR (NOT (" + reviewedGround + ")")
 			appendSpeedRangeClause(sb, args, planeRanges, dbType)
 			sb.WriteString(")")
 		}
@@ -74,20 +82,20 @@ func appendMarkerSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []
 		if aircraft[0] == AircraftInclude {
 			sb.WriteString(" OR ")
 		}
-		sb.WriteString("(trackID NOT IN (" + qualified + ") AND ((1=1")
+		sb.WriteString("(NOT (" + airborne + ") AND ((1=1")
 		appendSpeedRangeClause(sb, args, groundRanges, dbType)
 		// The car filter also contains reviewed ground tracks above the
 		// historical speed-only aircraft threshold.
 		sb.WriteString(")")
 		for _, speedRange := range groundRanges {
 			if speedRange.Max == 70 {
-				sb.WriteString(" OR (trackID IN (" + ground + ") AND speed >= 70)")
+				sb.WriteString(" OR (speed >= 70 AND (" + reviewedGround + "))")
 				break
 			}
 		}
 		sb.WriteString("))")
 	} else if aircraft[0] == AircraftExclude {
-		sb.WriteString("trackID NOT IN (" + qualified + ")")
+		sb.WriteString("NOT (" + airborne + ")")
 	}
 	sb.WriteString(")")
 }
