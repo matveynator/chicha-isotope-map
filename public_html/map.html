@@ -71,6 +71,7 @@ body, html {
         /* Color and typography variables adapt to system theme */
         :root {
           --overlay-bg: rgba(255, 255, 255, 0.78);
+          --track-marker-bubble-bg: rgba(255, 255, 255, 0.9);
           --progress-bg: #ffffff;
           --progress-color: #333333;
           --progress-bar-bg: #f4f4f4;
@@ -1897,7 +1898,6 @@ body, html {
         }
 
         :root[data-theme='dark'] .leaflet-popup.track-marker-popup .leaflet-popup-tip {
-          background: rgba(11, 18, 22, 0.78);
           border-color: rgba(255, 255, 255, 0.18);
         }
 
@@ -1937,6 +1937,10 @@ body, html {
           background: rgba(28, 39, 45, 0.9);
         }
 
+        :root[data-theme='dark'] {
+          --track-marker-bubble-bg: rgba(11, 18, 22, 0.78);
+        }
+
         .track-marker-bubble {
           --track-marker-dose-number-size: 17.25px;
           --track-marker-hazard-dose-number-size: 15.5px;
@@ -1945,7 +1949,6 @@ body, html {
           --track-marker-text: #263142;
           --track-marker-muted: rgba(38, 49, 66, 0.76);
           --track-marker-soft-line: rgba(38, 49, 66, 0.14);
-          --track-marker-bubble-bg: rgba(255, 255, 255, 0.9);
           --track-marker-bubble-border: rgba(255, 255, 255, 0.72);
           --track-marker-close-bg: rgba(255, 255, 255, 0.76);
           --track-marker-close-bg-hover: rgba(255, 255, 255, 0.96);
@@ -1979,7 +1982,6 @@ body, html {
           --track-marker-text: rgba(255, 255, 255, 0.92);
           --track-marker-muted: rgba(255, 255, 255, 0.72);
           --track-marker-soft-line: rgba(255, 255, 255, 0.16);
-          --track-marker-bubble-bg: rgba(11, 18, 22, 0.78);
           --track-marker-bubble-border: rgba(255, 255, 255, 0.18);
           --track-marker-close-bg: rgba(11, 18, 22, 0.62);
           --track-marker-close-bg-hover: rgba(28, 39, 45, 0.9);
