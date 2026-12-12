@@ -1945,9 +1945,11 @@ body, html {
         }
 
         .track-marker-bubble {
-          --track-marker-dose-number-size: 17.25px;
+          --track-marker-dose-number-size: 18.5px;
+          --track-marker-status-font-size: 17.25px;
           --track-marker-hazard-dose-number-size: 11px;
           --track-marker-reading-gap: 3px;
+          --track-marker-reading-block-gap: 11px;
           --marker-level-color: #2fa344;
           --track-marker-text: #263142;
           --track-marker-muted: rgba(38, 49, 66, 0.76);
@@ -2041,8 +2043,17 @@ body, html {
           font-size: var(--track-marker-hazard-dose-number-size);
         }
 
+        .track-marker-hazard-row {
+          display: flex;
+          align-items: baseline;
+          gap: 4px;
+          min-width: 0;
+          margin-top: var(--track-marker-reading-block-gap);
+        }
+
         .track-marker-hazard-label {
-          margin-top: 7px;
+          flex: 0 0 auto;
+          margin: 0;
         }
 
         .track-marker-limit {
@@ -2063,7 +2074,7 @@ body, html {
           border-radius: 999px;
           background: color-mix(in srgb, var(--marker-level-color) 20%, transparent);
           color: var(--marker-level-color);
-          font-size: var(--track-marker-dose-number-size);
+          font-size: var(--track-marker-status-font-size);
           font-weight: 700;
           line-height: 1;
           text-decoration: none;
@@ -2379,8 +2390,10 @@ body, html {
 
         @media (max-width: 480px) {
           .track-marker-bubble {
-            --track-marker-dose-number-size: 14.95px;
+            --track-marker-dose-number-size: 16px;
+            --track-marker-status-font-size: 14.95px;
             --track-marker-hazard-dose-number-size: 10px;
+            --track-marker-reading-block-gap: 10px;
             grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
             gap: 3px;
             padding: 6px 6px 6px 8px;
@@ -10827,8 +10840,10 @@ function renderMarkerDetector(detectorName, trackID, clickable, labelKey) {
         <div class="track-marker-bubble-main">
           <p class="track-marker-label">${translate('radiation_reading_label')}:</p>
           <div class="track-marker-primary"><span class="track-marker-dose-number">${(doseRate * 100).toFixed(2)}</span> <span class="track-marker-dose-unit">${translate('unit_micro_roentgen_per_hour')}</span></div>
-          <p class="track-marker-label track-marker-hazard-label">${translate('radiation_hazard_label')}:</p>
-          <div class="track-marker-secondary"><span class="track-marker-dose-number">${doseRate.toFixed(2)}</span> <span class="track-marker-dose-unit">${translate('unit_micro_sievert_per_hour')}</span></div>
+          <div class="track-marker-hazard-row">
+            <span class="track-marker-label track-marker-hazard-label">${translate('radiation_hazard_label')}:</span>
+            <div class="track-marker-secondary"><span class="track-marker-dose-number">${doseRate.toFixed(2)}</span> <span class="track-marker-dose-unit">${translate('unit_micro_sievert_per_hour')}</span></div>
+          </div>
           <div class="track-marker-limit">${annualExposureLimitLabel()}</div>
           <a href="#" class="track-marker-status risk-link">${escapeHtml(statusLabel)}</a>
         </div>
