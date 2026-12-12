@@ -7526,7 +7526,7 @@ function openMapLibreGlobe(getStyle, camera) {
   });
 
   const session = { native: null, timer: null, ready: false, syncing: false,
-    revision: -1, legend: null, popup: null, failed: false, cleanup: cleanup, refreshStyle: refreshStyle };
+    revision: -1, legend: null, popup: null, failed: false, frame: null, building: false, cleanup: cleanup, refreshStyle: refreshStyle };
   activeGlobeSession = session;
   let themeObserver = null;
   let styleKey = '';
@@ -7539,6 +7539,7 @@ function openMapLibreGlobe(getStyle, camera) {
     map.off('baselayerchange', refreshStyle);
     if (themeObserver) themeObserver.disconnect();
     if (session.timer !== null) clearInterval(session.timer);
+    if (session.frame !== null) cancelAnimationFrame(session.frame);
     if (session.native) session.native.remove();
     surface.remove();
     status.remove();
@@ -7570,58 +7571,93 @@ function openMapLibreGlobe(getStyle, camera) {
     } finally { session.syncing = false; }
   }
 
-  // Reuse the filtered, already rendered markers; no duplicate radiation API.
-  // Bound the GPU source and sample evenly when the current view is very dense.
+  // Snapshot existing streamed markers in short frame-budgeted slices. Never
+  // run a second query or block the existing marker rendering queue.
   function refreshMarkers() {
-    if (!current() || !session.ready) return;
+    if (!current() || !session.ready || session.building) return;
     if (session.revision === globeMarkerRevision && session.legend === currentLegendScheme) return;
     const source = session.native.getSource('pelora-radiation');
     if (!source) return;
-    const visible = [];
-    for (const key in circleMarkers) {
-      const layer = circleMarkers[key];
-      const m = layer && layer.sourceMarker;
-      if (!m || !map.hasLayer(layer) || !Number.isFinite(m.lon) ||
-          !Number.isFinite(m.lat) || Math.abs(m.lat) > 90 ||
-          !Number.isFinite(m.doseRate)) continue;
-      visible.push(m);
+    const revision = globeMarkerRevision;
+    const legend = currentLegendScheme;
+    const keys = Object.keys(circleMarkers);
+    const air = [], ground = [];
+    let airTotal = 0, groundTotal = 0, unknown = 0, index = 0, seed = 0x12345678;
+    const limit = 25000;
+    session.building = true;
+    // Bound each reservoir; reserve space for flight measurements even when
+    // the map is densely populated by ground tracks.
+    function sample(items, marker, count) {
+      if (items.length < limit) { items.push(marker); return; }
+      seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+      const slot = (seed >>> 0) % count;
+      if (slot < limit) items[slot] = marker;
     }
-    const maxPoints = 25000;
-    const count = Math.min(visible.length, maxPoints);
-    const features = [];
-    const air = [];
-    let unknown = 0;
-    for (let i = 0; i < count; i++) {
-      const m = visible[Math.floor(i * visible.length / count)];
-      const properties = { dose: m.doseRate, color: getGradientColor(m.doseRate) };
-      if (Number.isFinite(m.popupAltitude?.seaLevel)) {
-        properties.altitude = m.popupAltitude.seaLevel;
-        properties.altitudeReference = 'sea';
-      } else if (Number.isFinite(m.altitude)) {
-        properties.altitude = m.altitude;
-        properties.altitudeReference = 'recorded';
-      }
-      const altitude = m.popupAltitude;
-      const above = altitude?.aboveGround;
-      const msl = altitude?.seaLevel;
-      const flight = m.trackType === 'plane';
-      // Use only a normalized sea-level height and a confirmed above-ground
-      // measurement. A mixed track's ground segments stay on the terrain.
-      if (Number.isFinite(msl) && Number.isFinite(above) && above > 10) {
-        air.push({lon:m.lon, lat:m.lat, height:msl, color:properties.color, estimated:!!altitude.seaLevelEstimated, above:above, dose:m.doseRate});
-      } else {
-        if (flight && !Number.isFinite(above)) unknown++;
-        features.push({type:'Feature', geometry:{type:'Point', coordinates:[m.lon,m.lat]}, properties:properties});
-      }
+    function nextFrame(callback) {
+      session.frame = requestAnimationFrame(function() {
+        session.frame = null;
+        if (!current() || !session.ready) return;
+        if (legend !== currentLegendScheme) { session.building = false; return; }
+        callback();
+      });
     }
-    source.setData({type:'FeatureCollection', features:features});
-    session.airLayer.setPoints(air);
-    session.revision = globeMarkerRevision;
-    session.legend = currentLegendScheme;
-    status.textContent = words.surface + ' · ' + count.toLocaleString() +
-      (visible.length > count ? ' / ' + visible.length.toLocaleString() + ' (' + words.limited + ')' : '') +
-      ' · ↑ ' + air.length.toLocaleString() + (unknown ? ' · ' + unknown + ' ' + words.unknown : '') +
-      ' · ' + words.terrain;
+    function scan() {
+      const until = performance.now() + 4;
+      do {
+        const layer = circleMarkers[keys[index++]];
+        const m = layer && layer.sourceMarker;
+        if (m && map.hasLayer(layer) && Number.isFinite(m.lon) &&
+            Number.isFinite(m.lat) && Math.abs(m.lat) <= 90 && Number.isFinite(m.doseRate)) {
+          if (globeAirHeight(m) !== null) sample(air,m,++airTotal);
+          else {
+            if (m.trackType === 'plane' && !Number.isFinite(m.popupAltitude?.seaLevel)) unknown++;
+            sample(ground,m,++groundTotal);
+          }
+        }
+      } while (index < keys.length && performance.now() < until);
+      if (index < keys.length) { nextFrame(scan); return; }
+      const airCount = Math.min(air.length, limit - Math.min(ground.length, 5000));
+      const groundCount = Math.min(ground.length, limit-airCount);
+      const vertices = new Float32Array(airCount*6);
+      const features = [];
+      let built = 0;
+      function build() {
+        const until = performance.now() + 4;
+        while (built < airCount+groundCount && performance.now() < until) {
+          if (built < airCount) {
+            const marker = air[Math.floor(built*air.length/airCount)];
+            const height = globeAirHeight(marker);
+            if (height !== null) writeGlobeAirVertex(vertices,built,marker,height);
+          } else {
+            const j = built-airCount;
+            const m = ground[Math.floor(j*ground.length/groundCount)];
+            const properties = {dose:m.doseRate,color:getGradientColor(m.doseRate)};
+            if (Number.isFinite(m.popupAltitude?.seaLevel)) {
+              properties.altitude = m.popupAltitude.seaLevel;
+              properties.altitudeReference = 'sea';
+            } else if (Number.isFinite(m.altitude)) {
+              properties.altitude = m.altitude;
+              properties.altitudeReference = 'recorded';
+            }
+            features.push({type:'Feature',geometry:{type:'Point',coordinates:[m.lon,m.lat]},properties:properties});
+          }
+          built++;
+        }
+        if (built < airCount+groundCount) { nextFrame(build); return; }
+        source.setData({type:'FeatureCollection',features:features});
+        session.airLayer.setVertices(vertices);
+        session.revision = revision;
+        session.legend = legend;
+        session.building = false;
+        const count = airCount+groundCount, total = airTotal+groundTotal;
+        status.textContent = words.surface + ' · ' + count.toLocaleString() +
+          (total > count ? ' / ' + total.toLocaleString() + ' (' + words.limited + ')' : '') +
+          ' · ↑ ' + airCount.toLocaleString() + (unknown ? ' · ' + unknown + ' ' + words.unknown : '') +
+          ' · ' + words.terrain;
+      }
+      nextFrame(build);
+    }
+    nextFrame(scan);
   }
 
   // Feed the existing viewport loader when the globe camera settles.
@@ -7674,7 +7710,7 @@ function openMapLibreGlobe(getStyle, camera) {
         native.addLayer({id:'pelora-radiation-points', type:'circle', source:'pelora-radiation',
           paint:{'circle-color':['get','color'], 'circle-radius':['interpolate',['linear'],['zoom'],0,2,8,3,15,6],
             'circle-stroke-color':'#333333', 'circle-stroke-width':0.5}});
-        session.airLayer = createGlobeAirLayer(native);
+        session.airLayer = createGlobeAirLayer(native, fail);
         native.addLayer(session.airLayer);
         native.on('moveend', syncViewport);
         map.on('moveend', syncFromLeaflet);
@@ -7706,24 +7742,43 @@ function openMapLibreGlobe(getStyle, camera) {
 }
 
 
+// Elevation is a physical sea-level height in metres, not a screen offset.
+// Explicit low-altitude drone readings are retained. Unknown datum is never
+// promoted to MSL. Flight records with MSL but no DEM clearance can still
+// be depth-tested against the rendered terrain.
+function globeAirHeight(marker) {
+  const altitude = marker.popupAltitude;
+  const msl = altitude?.seaLevel, above = altitude?.aboveGround;
+  if (!Number.isFinite(msl)) return null;
+  const flight = marker.trackType === 'plane' || marker.speed >= 70;
+  if (Number.isFinite(above)) return above > (flight || altitude.groundEstimated === false ? 0 : 10) ? msl : null;
+  return flight ? msl : null;
+}
+
+function globeMarkerRGB(value) {
+  if (value[0] === '#') {
+    const raw = value.slice(1);
+    const hex = raw.length === 3 ? raw.split('').map(c => c+c).join('') : raw;
+    const n = parseInt(hex,16);
+    if (Number.isFinite(n)) return [(n>>16&255)/255,(n>>8&255)/255,(n&255)/255];
+  }
+  const match = value.match(/\d+(?:\.\d+)?/g);
+  return match && match.length >= 3 ? match.slice(0,3).map(v=>Number(v)/255) : [1,1,1];
+}
+
+function writeGlobeAirVertex(vertices,index,marker,height) {
+  const c = window.maplibregl.MercatorCoordinate.fromLngLat([marker.lon,Math.max(-85.0511,Math.min(85.0511,marker.lat))]);
+  vertices.set([c.x,c.y,height,...globeMarkerRGB(getGradientColor(marker.doseRate))],index*6);
+}
+
 /* MapLibre 5.6 custom 3D layer: actual MSL metres, GPU depth testing,
  * one buffer per view and no external 3D library. */
-function createGlobeAirLayer(native) {
+function createGlobeAirLayer(native, onError) {
   let points = new Float32Array(0);
   let version = 0;
   let uploaded = -1;
   let buffer, vao;
   const programs = new Map();
-  function rgb(value) {
-    if (value[0] === '#') {
-      const raw = value.slice(1);
-      const hex = raw.length === 3 ? raw.split('').map(c => c+c).join('') : raw;
-      const n = parseInt(hex, 16);
-      if (Number.isFinite(n)) return [(n>>16&255)/255,(n>>8&255)/255,(n&255)/255];
-    }
-    const match = value.match(/\\d+(?:\\.\\d+)?/g);
-    return match && match.length >= 3 ? match.slice(0,3).map(v => Number(v)/255) : [1,1,1];
-  }
   function shader(gl, type, source) {
     const s = gl.createShader(type);
     gl.shaderSource(s, source); gl.compileShader(s);
@@ -7752,19 +7807,16 @@ function createGlobeAirLayer(native) {
   }
   return {
     id:'pelora-airborne', type:'custom', renderingMode:'3d',
-    setPoints: function(items) {
-      points = new Float32Array(items.length*6);
-      items.forEach(function(item,i) {
-        const c = window.maplibregl.MercatorCoordinate.fromLngLat([item.lon, Math.max(-85.0511,Math.min(85.0511,item.lat))]);
-        points.set([c.x,c.y,item.height,...rgb(item.color)], i*6);
-      });
+    setVertices: function(vertices) {
+      points = vertices;
       version++;
       native.triggerRepaint();
     },
-    onAdd: function(map,gl) { buffer=gl.createBuffer(); vao=gl.createVertexArray(); },
+    onAdd: function(map,gl) { buffer=gl.createBuffer(); vao=gl.createVertexArray(); uploaded=-1; },
     render: function(gl,options) {
       if (!points.length) return;
-      const p = program(gl,options);
+      let p;
+      try { p = program(gl,options); } catch (error) { queueMicrotask(function() { onError(error); }); return; }
       const d = options.defaultProjectionData;
       gl.useProgram(p);
       gl.uniformMatrix4fv(gl.getUniformLocation(p,'u_projection_matrix'),false,new Float32Array(d.mainMatrix));
