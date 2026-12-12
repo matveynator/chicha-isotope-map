@@ -284,10 +284,18 @@ body, html {
         .globe-toggle-button:hover, .globe-toggle-button:focus-visible {
           background: var(--control-bg-hover); outline: 2px solid var(--map-ui-accent);
         }
+        .globe-toggle-button { display: grid; place-content: center; justify-items: center; gap: 0; }
+        .globe-toggle-button span { font-size: 9px; line-height: 1; }
         @media (max-width: 767px) {
-          .leaflet-top.leaflet-left > .globe-toggle-control {
-            top: var(--map-mobile-left-stack-top, 90px);
+          .leaflet-top.leaflet-left > .globe-toggle-control { display: none; }
+          .mobile-dock-panel .globe-toggle-control.is-in-mobile-dock {
+            display: grid; grid-column: 4; grid-row: 1; place-items: center;
           }
+          .mobile-dock-panel .globe-toggle-button {
+            width: 34px; height: 34px; box-shadow: none;
+          }
+          .mobile-dock-panel .globe-toggle-button svg { width: 19px; height: 19px; }
+          .mobile-dock-panel .globe-toggle-button span { font-size: 8px; }
         }
         .pelora-globe-dialog {
           position: fixed; inset: 0; margin: 0; padding: 0; border: 0;
@@ -4008,7 +4016,7 @@ body, html {
           }
 
           :root[data-track-view='true'] #mobileControlDock {
-            grid-template-columns: repeat(3, minmax(0, 1fr));
+            grid-template-columns: repeat(4, minmax(0, 1fr));
           }
 
           :root[data-track-view='true'] .mobile-dock-logo-link,
@@ -5155,6 +5163,7 @@ body, html {
     <img class="mobile-dock-icon" data-theme-icon="download" src="/static/new-icons/day/download-day.png" alt="" aria-hidden="true">
     <span>{{translate "download_track_cim"}}</span>
   </button>
+  <button id="mobileTrackGlobeButton" class="mobile-track-dock-button" type="button" aria-label="3D" aria-haspopup="dialog"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4.5" ry="9"/><path d="M3 12h18"/></svg><span>3D</span></button>
   <div class="mobile-dock-panel" aria-live="polite"></div>
 </div>
 
@@ -7517,7 +7526,7 @@ function initializeGlobeControl(getStyle) {
     const container = L.DomUtil.create('div', 'leaflet-bar globe-toggle-control');
     const button = L.DomUtil.create('button', 'globe-toggle-button', container);
     button.type = 'button';
-    button.textContent = '3D';
+    button.innerHTML = '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4.5" ry="9"/><path d="M3 12h18M5 6.5c4 2.5 10 2.5 14 0M5 17.5c4-2.5 10-2.5 14 0"/></svg><span aria-hidden="true">3D</span>';
     button.setAttribute('aria-label', '3D');
     button.setAttribute('aria-haspopup', 'dialog');
     L.DomEvent.disableClickPropagation(container);
@@ -7526,6 +7535,8 @@ function initializeGlobeControl(getStyle) {
     return container;
   };
   control.addTo(map);
+  const trackButton = document.getElementById('mobileTrackGlobeButton');
+  if (trackButton) trackButton.addEventListener('click', function() { openMapLibreGlobe(getStyle, trackButton); });
 }
 
 let activeGlobeSession = null;
@@ -7546,11 +7557,11 @@ function openMapLibreGlobe(getStyle, opener) {
   status.setAttribute('role', 'status');
   const russian = currentAppLocale().toLowerCase().startsWith('ru');
   const words = russian ? {
-    loading: 'Загрузка 3D…', surface: 'Проекция на поверхность · без высот',
-    error: '3D недоступно. Вернитесь в 2D.', limited: 'выборка'
+    loading: 'Загрузка 3D…', surface: 'Рельеф · воздушные измерения',
+    error: '3D недоступно. Вернитесь в 2D.', limited: 'выборка', unknown: 'без подтверждённой высоты', terrain: 'Рельеф доступен по покрытию DEM'
   } : {
-    loading: 'Loading 3D…', surface: 'Surface projection · no elevation',
-    error: '3D unavailable. Return to 2D.', limited: 'sample'
+    loading: 'Loading 3D…', surface: 'Terrain · elevated measurements',
+    error: '3D unavailable. Return to 2D.', limited: 'sample', unknown: 'no verified altitude', terrain: 'Terrain where DEM coverage exists'
   };
   status.textContent = words.loading;
   dialog.append(surface, close, status);
@@ -7610,6 +7621,8 @@ function openMapLibreGlobe(getStyle, opener) {
     const maxPoints = 25000;
     const count = Math.min(visible.length, maxPoints);
     const features = [];
+    const air = [];
+    let unknown = 0;
     for (let i = 0; i < count; i++) {
       const m = visible[Math.floor(i * visible.length / count)];
       const properties = { dose: m.doseRate, color: getGradientColor(m.doseRate) };
@@ -7620,13 +7633,27 @@ function openMapLibreGlobe(getStyle, opener) {
         properties.altitude = m.altitude;
         properties.altitudeReference = 'recorded';
       }
-      features.push({type:'Feature', geometry:{type:'Point', coordinates:[m.lon,m.lat]}, properties:properties});
+      const altitude = m.popupAltitude;
+      const above = altitude?.aboveGround;
+      const msl = altitude?.seaLevel;
+      const flight = m.trackType === 'plane';
+      // Use only a normalized sea-level height and a confirmed above-ground
+      // measurement. A mixed track's ground segments stay on the terrain.
+      if (Number.isFinite(msl) && Number.isFinite(above) && above > 10 && !altitude.seaLevelEstimated) {
+        air.push({lon:m.lon, lat:m.lat, height:msl, color:properties.color});
+      } else {
+        if (flight) unknown++;
+        features.push({type:'Feature', geometry:{type:'Point', coordinates:[m.lon,m.lat]}, properties:properties});
+      }
     }
     source.setData({type:'FeatureCollection', features:features});
+    session.airLayer.setPoints(air);
     session.revision = globeMarkerRevision;
     session.legend = currentLegendScheme;
     status.textContent = words.surface + ' · ' + count.toLocaleString() +
-      (visible.length > count ? ' / ' + visible.length.toLocaleString() + ' (' + words.limited + ')' : '');
+      (visible.length > count ? ' / ' + visible.length.toLocaleString() + ' (' + words.limited + ')' : '') +
+      ' · ↑ ' + air.length.toLocaleString() + (unknown ? ' · ' + unknown + ' ' + words.unknown : '') +
+      ' · ' + words.terrain;
   }
 
   // Feed the existing viewport loader when the globe camera settles.
@@ -7666,10 +7693,17 @@ function openMapLibreGlobe(getStyle, opener) {
       try {
         if (typeof native.setProjection !== 'function') throw new Error('Globe requires MapLibre GL JS 5+');
         native.setProjection({type:'globe'});
+        native.addSource('pelora-dem', {
+          type:'raster-dem', encoding:'terrarium', tileSize:128, maxzoom:13,
+          tiles:[window.location.origin + '/api/terrain/{z}/{x}/{y}.png']
+        });
+        native.setTerrain({source:'pelora-dem', exaggeration:1});
         native.addSource('pelora-radiation', {type:'geojson', data:{type:'FeatureCollection',features:[]}});
         native.addLayer({id:'pelora-radiation-points', type:'circle', source:'pelora-radiation',
           paint:{'circle-color':['get','color'], 'circle-radius':['interpolate',['linear'],['zoom'],0,2,8,3,15,6],
             'circle-stroke-color':'#333333', 'circle-stroke-width':0.5}});
+        session.airLayer = createGlobeAirLayer(native);
+        native.addLayer(session.airLayer);
         native.addControl(new window.maplibregl.NavigationControl({visualizePitch:true}), 'top-right');
         native.on('moveend', syncViewport);
         native.on('click', 'pelora-radiation-points', function(event) {
@@ -7693,6 +7727,93 @@ function openMapLibreGlobe(getStyle, opener) {
       } catch (error) { fail(error); }
     });
   }).catch(fail);
+}
+
+
+/* MapLibre 5.6 custom 3D layer: actual MSL metres, GPU depth testing,
+ * one buffer per view and no external 3D library. */
+function createGlobeAirLayer(native) {
+  let points = new Float32Array(0);
+  let version = 0;
+  let uploaded = -1;
+  let buffer, vao;
+  const programs = new Map();
+  function rgb(value) {
+    if (value[0] === '#') {
+      const raw = value.slice(1);
+      const hex = raw.length === 3 ? raw.split('').map(c => c+c).join('') : raw;
+      const n = parseInt(hex, 16);
+      if (Number.isFinite(n)) return [(n>>16&255)/255,(n>>8&255)/255,(n&255)/255];
+    }
+    const match = value.match(/\\d+(?:\\.\\d+)?/g);
+    return match && match.length >= 3 ? match.slice(0,3).map(v => Number(v)/255) : [1,1,1];
+  }
+  function shader(gl, type, source) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, source); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      const error = gl.getShaderInfoLog(s); gl.deleteShader(s); throw new Error(error);
+    }
+    return s;
+  }
+  function program(gl, options) {
+    const data = options.shaderData;
+    if (programs.has(data.variantName)) return programs.get(data.variantName);
+    const vs = shader(gl, gl.VERTEX_SHADER, '#version 300 es\nprecision highp float;\n' +
+      data.vertexShaderPrelude + '\n' + data.define + '\n' +
+      'layout(location=0) in vec3 a_position; layout(location=1) in vec3 a_color; out vec3 v_color; uniform float u_size;\n' +
+      'void main(){gl_Position=projectTileFor3D(a_position.xy,a_position.z);gl_PointSize=u_size;v_color=a_color;}');
+    const fs = shader(gl, gl.FRAGMENT_SHADER, '#version 300 es\nprecision mediump float;\n' +
+      'in vec3 v_color; out vec4 fragColor; void main(){float d=length(gl_PointCoord-vec2(0.5)); if(d>0.5)discard; fragColor=vec4(d>0.37?vec3(0.15):v_color,1.0);}');
+    const p = gl.createProgram();
+    gl.attachShader(p, vs); gl.attachShader(p, fs); gl.linkProgram(p);
+    gl.deleteShader(vs); gl.deleteShader(fs);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      const error = gl.getProgramInfoLog(p); gl.deleteProgram(p); throw new Error(error);
+    }
+    programs.set(data.variantName,p);
+    return p;
+  }
+  return {
+    id:'pelora-airborne', type:'custom', renderingMode:'3d',
+    setPoints: function(items) {
+      points = new Float32Array(items.length*6);
+      items.forEach(function(item,i) {
+        const c = window.maplibregl.MercatorCoordinate.fromLngLat([item.lon, Math.max(-85.0511,Math.min(85.0511,item.lat))]);
+        points.set([c.x,c.y,item.height,...rgb(item.color)], i*6);
+      });
+      version++;
+      native.triggerRepaint();
+    },
+    onAdd: function(map,gl) { buffer=gl.createBuffer(); vao=gl.createVertexArray(); },
+    render: function(gl,options) {
+      if (!points.length) return;
+      const p = program(gl,options);
+      const d = options.defaultProjectionData;
+      gl.useProgram(p);
+      gl.uniformMatrix4fv(gl.getUniformLocation(p,'u_projection_matrix'),false,d.mainMatrix);
+      gl.uniformMatrix4fv(gl.getUniformLocation(p,'u_projection_fallback_matrix'),false,d.fallbackMatrix);
+      gl.uniform4fv(gl.getUniformLocation(p,'u_projection_tile_mercator_coords'),d.tileMercatorCoords);
+      gl.uniform4fv(gl.getUniformLocation(p,'u_projection_clipping_plane'),d.clippingPlane);
+      gl.uniform1f(gl.getUniformLocation(p,'u_projection_transition'),d.projectionTransition);
+      gl.uniform1f(gl.getUniformLocation(p,'u_size'), Math.min(16,7*(window.devicePixelRatio||1)));
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+      if (uploaded !== version) {
+        gl.bufferData(gl.ARRAY_BUFFER,points,gl.DYNAMIC_DRAW);
+        uploaded=version;
+      }
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,3,gl.FLOAT,false,24,0);
+      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1,3,gl.FLOAT,false,24,12);
+      gl.drawArrays(gl.POINTS,0,points.length/6);
+      gl.bindVertexArray(null);
+      gl.bindBuffer(gl.ARRAY_BUFFER,null);
+    },
+    onRemove: function(map,gl) {
+      programs.forEach(p=>gl.deleteProgram(p)); programs.clear();
+      gl.deleteVertexArray(vao); gl.deleteBuffer(buffer);
+    }
+  };
 }
 
 function browserSupportsOSMVectorMap() {
@@ -9120,7 +9241,7 @@ function initializeMobileControlDock() {
     if (panelName === 'layers') {
       const speedFilterNode = document.querySelector('.speed-filter-control');
       const layerNode = Array.from(document.querySelectorAll('.leaflet-control-layers:not(.speed-filter-control):not(.date-slider-box):not(.track-playback-control)')).slice(0, 1)[0] || null;
-      return [speedFilterNode, layerNode].filter(function(controlNode) { return Boolean(controlNode); });
+      return [speedFilterNode, layerNode, document.querySelector('.globe-toggle-control')].filter(function(controlNode) { return Boolean(controlNode); });
     }
     if (panelName === 'time') {
       const dateSliderNode = document.querySelector('.date-slider-box');
