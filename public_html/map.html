@@ -10232,6 +10232,7 @@ function createDateRangeSlider(){
       speeds: speedTags.join(','),
       playback: '1',
     });
+    if (speedTags.includes('plane')) params.set('spatial', '1');
     return new Promise(function(resolve, reject) {
       const stream = openFilteredMarkerStream(params);
       let currentTrack = null;

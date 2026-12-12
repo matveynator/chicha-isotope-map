@@ -66,8 +66,8 @@ function createPeloraCesiumScene(container, options) {
   // Cesium's default ion credit belongs to the default imagery provider, which
   // is disabled. Attribution is supplied by the actual imagery provider.
   scene.globe.depthTestAgainstTerrain = true;
-  const pointCollections = new Map();
-  const groundCollections = new Map();
+  const latestBatches = new Map();
+  const batchesByLayer = new Map();
   const layerVisibility = new Map();
   const primitiveByMarker = new Map();
   const pending = new Map();
@@ -137,6 +137,22 @@ function createPeloraCesiumScene(container, options) {
     return CesiumAPI.Cartesian3.fromDegrees(measurement.lon, measurement.lat, measurement.ellipsoidHeight);
   }
 
+  function batchFor(layerName, latitude, longitude, absolute) {
+    const key = [layerName, Math.floor(latitude * 2), Math.floor(longitude * 2), absolute].join(':');
+    let batch = latestBatches.get(key);
+    // Appending can rebuild a Cesium collection's GPU buffer. Close each
+    // batch at a fixed size so future updates only affect the current batch.
+    if (!batch || batch.collection.length >= 512) {
+      const collection = scene.primitives.add(absolute ? new CesiumAPI.PointPrimitiveCollection() : new CesiumAPI.BillboardCollection({scene}));
+      collection.show = layerVisibility.get(layerName) !== false;
+      batch = {key, collection, layerName, absolute};
+      latestBatches.set(key, batch);
+      if (!batchesByLayer.has(layerName)) batchesByLayer.set(layerName, new Set());
+      batchesByLayer.get(layerName).add(batch);
+    }
+    return batch;
+  }
+
   function drawMarker(marker) {
     const measurement = marker.sourceMarker;
     if (!measurement) return;
@@ -144,45 +160,32 @@ function createPeloraCesiumScene(container, options) {
     const color = CesiumAPI.Color.fromCssColorString(options.color(measurement.doseRate)) || CesiumAPI.Color.WHITE;
     const position = absolutePosition(measurement);
     if (position) {
-      // Partition streamed points geographically so Cesium can cull whole
-      // batches, and rebuilding a growing buffer stays local to one batch.
       const region = CesiumAPI.Cartographic.fromCartesian(position);
       if (!region) return;
-      const bucket = layerName + ':' + Math.floor(CesiumAPI.Math.toDegrees(region.latitude) * 2) +
-        ':' + Math.floor(CesiumAPI.Math.toDegrees(region.longitude) * 2);
-      let collection = pointCollections.get(bucket);
-      if (!collection) {
-        collection = scene.primitives.add(new CesiumAPI.PointPrimitiveCollection());
-        collection.show = layerVisibility.get(layerName) !== false;
-        pointCollections.set(bucket, collection);
-      }
-      primitiveByMarker.set(marker, {collection, bucket, primitive: collection.add({
+      const batch = batchFor(layerName, CesiumAPI.Math.toDegrees(region.latitude), CesiumAPI.Math.toDegrees(region.longitude), true);
+      const primitive = batch.collection.add({
         position, color, pixelSize: marker.options.radius * 2,
         outlineColor: CesiumAPI.Color.DARKSLATEGRAY, outlineWidth: 1, id: marker
-      })});
+      });
+      primitiveByMarker.set(marker, {batch, primitive});
       return;
     }
     if (!Number.isFinite(measurement.lat) || !Number.isFinite(measurement.lon)) return;
-    let demPoints = groundCollections.get(layerName);
-    if (!demPoints) {
-      demPoints = scene.primitives.add(new CesiumAPI.BillboardCollection({scene}));
-      demPoints.show = layerVisibility.get(layerName) !== false;
-      groundCollections.set(layerName, demPoints);
-    }
+    const batch = batchFor(layerName, measurement.lat, measurement.lon, false);
     const clearance = measurement.popupAltitude?.aboveGround;
     const relative = measurement.trackType === 'plane' && !measurement.popupAltitude?.groundEstimated &&
       Number.isFinite(clearance) && clearance > 0;
     const covered = relative && coveredByTerrain(CesiumAPI.Cartographic.fromDegrees(measurement.lon, measurement.lat));
     const altitudeUnknown = measurement.trackType === 'plane' && (!Number.isFinite(clearance) || relative && !covered);
     if (relative && !covered) awaitingTerrain.add(marker);
-    const primitive = demPoints.add({
+    const primitive = batch.collection.add({
       position: CesiumAPI.Cartesian3.fromDegrees(measurement.lon, measurement.lat, covered ? clearance : 0),
       heightReference: covered ? CesiumAPI.HeightReference.RELATIVE_TO_TERRAIN : CesiumAPI.HeightReference.CLAMP_TO_TERRAIN,
       image: markerTexture,
       color: altitudeUnknown ? color.withAlpha(0.5) : color,
       width: marker.options.radius * 2, height: marker.options.radius * 2, id: marker
     });
-    primitiveByMarker.set(marker, {collection: demPoints, primitive, altitudeUnknown});
+    primitiveByMarker.set(marker, {batch, primitive, altitudeUnknown});
   }
 
   function flush() {
@@ -210,11 +213,13 @@ function createPeloraCesiumScene(container, options) {
     awaitingTerrain.delete(marker);
     const current = primitiveByMarker.get(marker);
     if (!current) return;
-    current.collection.remove(current.primitive);
+    const {batch} = current;
+    batch.collection.remove(current.primitive);
     primitiveByMarker.delete(marker);
-    if (current.bucket && current.collection.length === 0) {
-      scene.primitives.remove(current.collection);
-      pointCollections.delete(current.bucket);
+    if (batch.collection.length === 0) {
+      scene.primitives.remove(batch.collection);
+      batchesByLayer.get(batch.layerName).delete(batch);
+      if (latestBatches.get(batch.key) === batch) latestBatches.delete(batch.key);
     }
     scene.requestRender();
   }
@@ -225,7 +230,7 @@ function createPeloraCesiumScene(container, options) {
     const {primitive} = current;
     const color = CesiumAPI.Color.fromCssColorString(options.color(marker.sourceMarker.doseRate)) || CesiumAPI.Color.WHITE;
     primitive.color = current.altitudeUnknown ? color.withAlpha(0.5) : color;
-    if (current.bucket) primitive.pixelSize = marker.options.radius * 2;
+    if (current.batch.absolute) primitive.pixelSize = marker.options.radius * 2;
     else primitive.width = primitive.height = marker.options.radius * 2;
     scene.requestRender();
   }
@@ -264,10 +269,9 @@ function createPeloraCesiumScene(container, options) {
     setLayerVisible: function(layerName, visible) {
       if (layerVisibility.get(layerName) === visible) return;
       layerVisibility.set(layerName, visible);
-      const ground = groundCollections.get(layerName);
-      if (ground) ground.show = visible;
-      for (const [bucket, collection] of pointCollections) {
-        if (bucket.startsWith(layerName + ':')) collection.show = visible;
+      const batches = batchesByLayer.get(layerName);
+      if (batches) {
+        for (const batch of batches) batch.collection.show = visible;
       }
       if (!popup.hidden) popup.hidden = true;
       scene.requestRender();
