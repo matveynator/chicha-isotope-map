@@ -267,7 +267,7 @@ body, html {
 
         /* The native 3D view is created only on request. */
         .globe-toggle-button, .pelora-globe-close {
-          border: 0; cursor: pointer; font: 600 13px/1.2 inherit;
+          border: 0; cursor: pointer; font-family: inherit; line-height: 1.2;
           background: var(--map-ui-surface-strong); color: var(--map-ui-text);
         }
         .globe-toggle-button { width: 34px; height: 34px; font-size: 13px; font-weight: 600; }
@@ -7595,8 +7595,13 @@ function openMapLibreGlobe(getStyle, opener) {
     for (let i = 0; i < count; i++) {
       const m = visible[Math.floor(i * visible.length / count)];
       const properties = { dose: m.doseRate, color: getGradientColor(m.doseRate) };
-      if (Number.isFinite(m.popupAltitude?.seaLevel)) properties.altitude = m.popupAltitude.seaLevel;
-      else if (Number.isFinite(m.altitude)) properties.altitude = m.altitude;
+      if (Number.isFinite(m.popupAltitude?.seaLevel)) {
+        properties.altitude = m.popupAltitude.seaLevel;
+        properties.altitudeReference = 'sea';
+      } else if (Number.isFinite(m.altitude)) {
+        properties.altitude = m.altitude;
+        properties.altitudeReference = 'recorded';
+      }
       features.push({type:'Feature', geometry:{type:'Point', coordinates:[m.lon,m.lat]}, properties:properties});
     }
     source.setData({type:'FeatureCollection', features:features});
@@ -7657,7 +7662,7 @@ function openMapLibreGlobe(getStyle, opener) {
           content.textContent = Number(p.dose).toLocaleString(undefined, {maximumFractionDigits:3}) + ' µSv/h';
           if (Number.isFinite(p.altitude)) {
             const height = document.createElement('div');
-            height.textContent = translate('marker_altitude_label') + ': ' + p.altitude.toLocaleString() + ' m';
+            height.textContent = translate(p.altitudeReference === 'sea' ? 'marker_altitude_label' : 'marker_altitude_recorded') + ': ' + p.altitude.toLocaleString() + ' m';
             content.appendChild(height);
           }
           if (session.popup) session.popup.remove();
@@ -8087,7 +8092,7 @@ function renderTrackViewMarker(marker, zoomLevel, index) {
   removeMarkerByKey(markerKey);
   rendered.markerKey = markerKey;
   circleMarkers[markerKey] = rendered;
-    if (activeGlobeSession) globeMarkerRevision++;
+  if (activeGlobeSession) globeMarkerRevision++;
   if (!isLive) {
     attachTrackMarkerHitTarget(rendered, marker, map);
   }
@@ -11747,7 +11752,7 @@ function updateLiveLayerOnly(state, options) {
             marker.markerKey = markerKey;
             marker.layerGroupName = entry.layerName;
             circleMarkers[markerKey] = marker;
-    if (activeGlobeSession) globeMarkerRevision++;
+            if (activeGlobeSession) globeMarkerRevision++;
             group.addLayer(marker);
           });
         }
