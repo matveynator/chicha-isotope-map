@@ -264,6 +264,31 @@ body, html {
           filter: contrast(0.80) brightness(0.8);
         }
 
+
+        /* The native 3D view is created only on request. */
+        .globe-toggle-button, .pelora-globe-close {
+          border: 0; cursor: pointer; font: 600 13px/1.2 inherit;
+          background: var(--map-ui-surface-strong); color: var(--map-ui-text);
+        }
+        .globe-toggle-button { width: 34px; height: 34px; font-size: 13px; font-weight: 600; }
+        .pelora-globe-dialog {
+          position: fixed; inset: 0; margin: 0; padding: 0; border: 0;
+          width: 100%; height: 100%; max-width: none; max-height: none;
+          background: #101b28; color: white; overflow: hidden;
+        }
+        .pelora-globe-surface { position: absolute; inset: 0; }
+        .pelora-globe-close {
+          position: absolute; top: max(12px, env(safe-area-inset-top)); left: max(12px, env(safe-area-inset-left));
+          width: 44px; height: 44px; border-radius: 10px; box-shadow: var(--map-ui-soft-shadow);
+          font-size: 14px; font-weight: 600;
+        }
+        .pelora-globe-status {
+          position: absolute; left: 12px; bottom: max(32px, env(safe-area-inset-bottom));
+          padding: 6px 10px; max-width: calc(100% - 24px); border-radius: 8px;
+          background: rgba(16,27,40,.88); color: #fff; font-size: 12px; pointer-events: none;
+        }
+        .pelora-globe-dialog .maplibregl-popup-content { color: #1d2b36; }
+
         /* The raster layer is only a compatibility fallback when WebGL is unavailable. */
         .osm-raster-fallback-layer {
           transition: filter 160ms ease;
@@ -6597,6 +6622,7 @@ function setStoredUserCenter(lat, lon) {
     <script>
 var map;
 var circleMarkers = {};
+let globeMarkerRevision = 0;
 // Marker layer groups let us toggle categories without refetching everything.
 var markerLayerGroups = null;
 // Layer state tracks which view each category was loaded for.
@@ -7462,6 +7488,190 @@ function renderDateSliderRange(minTs, maxTs) {
   });
 }
 
+
+/* Native MapLibre globe: keep Leaflet's map and marker streams intact.
+ * A pitched/globe Leaflet basemap would misalign its independent overlays.
+ * Only create the second WebGL context while the experimental view is open.
+ */
+function initializeGlobeControl(getStyle) {
+  const control = L.control({ position: 'topleft' });
+  control.onAdd = function() {
+    const container = L.DomUtil.create('div', 'leaflet-bar globe-toggle-control');
+    const button = L.DomUtil.create('button', 'globe-toggle-button', container);
+    button.type = 'button';
+    button.textContent = '3D';
+    button.setAttribute('aria-label', '3D');
+    button.setAttribute('aria-haspopup', 'dialog');
+    L.DomEvent.disableClickPropagation(container);
+    L.DomEvent.disableScrollPropagation(container);
+    button.addEventListener('click', function() { openMapLibreGlobe(getStyle, button); });
+    return container;
+  };
+  control.addTo(map);
+}
+
+let activeGlobeSession = null;
+function openMapLibreGlobe(getStyle, opener) {
+  if (activeGlobeSession) return;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'pelora-globe-dialog';
+  dialog.setAttribute('aria-label', '3D');
+  const surface = document.createElement('div');
+  surface.className = 'pelora-globe-surface';
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'pelora-globe-close';
+  close.textContent = '2D';
+  close.setAttribute('aria-label', '2D');
+  const status = document.createElement('div');
+  status.className = 'pelora-globe-status';
+  status.setAttribute('role', 'status');
+  const russian = currentAppLocale().toLowerCase().startsWith('ru');
+  const words = russian ? {
+    loading: 'Загрузка 3D…', surface: 'Проекция на поверхность · без высот',
+    error: '3D недоступно. Вернитесь в 2D.', limited: 'выборка'
+  } : {
+    loading: 'Loading 3D…', surface: 'Surface projection · no elevation',
+    error: '3D unavailable. Return to 2D.', limited: 'sample'
+  };
+  status.textContent = words.loading;
+  dialog.append(surface, close, status);
+  document.body.appendChild(dialog);
+
+  const session = { dialog: dialog, native: null, timer: null, ready: false,
+    revision: -1, legend: null, popup: null, failed: false };
+  activeGlobeSession = session;
+  function current() { return activeGlobeSession === session; }
+  function cleanup() {
+    if (!current()) return;
+    activeGlobeSession = null;
+    if (session.timer !== null) clearInterval(session.timer);
+    if (session.native) session.native.remove();
+    dialog.remove();
+    opener.focus();
+  }
+  function fail(error) {
+    if (!current() || session.failed) return;
+    session.failed = true;
+    session.ready = false;
+    console.warn('MapLibre globe:', error);
+    status.textContent = words.error;
+    if (session.timer !== null) {
+      clearInterval(session.timer);
+      session.timer = null;
+    }
+    if (session.native) {
+      session.native.remove();
+      session.native = null;
+    }
+  }
+  close.addEventListener('click', function() { dialog.close(); });
+  dialog.addEventListener('close', cleanup, { once: true });
+  try { dialog.showModal(); } catch (error) {
+    cleanup();
+    console.warn('MapLibre globe dialog:', error);
+    return;
+  }
+
+  // Reuse the filtered, already rendered markers; no duplicate radiation API.
+  // Bound the GPU source and sample evenly when the current view is very dense.
+  function refreshMarkers() {
+    if (!current() || !session.ready) return;
+    if (session.revision === globeMarkerRevision && session.legend === currentLegendScheme) return;
+    const source = session.native.getSource('pelora-radiation');
+    if (!source) return;
+    const visible = [];
+    for (const key in circleMarkers) {
+      const layer = circleMarkers[key];
+      const m = layer && layer.sourceMarker;
+      if (!m || !map.hasLayer(layer) || !Number.isFinite(m.lon) ||
+          !Number.isFinite(m.lat) || Math.abs(m.lat) > 90 ||
+          !Number.isFinite(m.doseRate)) continue;
+      visible.push(m);
+    }
+    const maxPoints = 25000;
+    const count = Math.min(visible.length, maxPoints);
+    const features = [];
+    for (let i = 0; i < count; i++) {
+      const m = visible[Math.floor(i * visible.length / count)];
+      const properties = { dose: m.doseRate, color: getGradientColor(m.doseRate) };
+      if (Number.isFinite(m.popupAltitude?.seaLevel)) properties.altitude = m.popupAltitude.seaLevel;
+      else if (Number.isFinite(m.altitude)) properties.altitude = m.altitude;
+      features.push({type:'Feature', geometry:{type:'Point', coordinates:[m.lon,m.lat]}, properties:properties});
+    }
+    source.setData({type:'FeatureCollection', features:features});
+    session.revision = globeMarkerRevision;
+    session.legend = currentLegendScheme;
+    status.textContent = words.surface + ' · ' + count.toLocaleString() +
+      (visible.length > count ? ' / ' + visible.length.toLocaleString() + ' (' + words.limited + ')' : '');
+  }
+
+  // Feed the existing viewport loader when the globe camera settles.
+  // Do not interrupt a running playback just to move the experimental camera.
+  function syncViewport() {
+    if (!current() || !session.ready || trackPlaybackActive || trackViewPlaybackActive) return;
+    const center = session.native.getCenter();
+    const lat = Math.max(-85, Math.min(85, center.lat));
+    const lon = ((center.lng + 180) % 360 + 360) % 360 - 180;
+    const zoom = Math.max(map.getMinZoom(), Math.min(map.getMaxZoom(), Math.round(session.native.getZoom() + 1)));
+    const old = map.getCenter();
+    const deltaLon = Math.abs(((old.lng - lon + 180) % 360 + 360) % 360 - 180);
+    if (Math.abs(old.lat - lat) > 0.00001 || deltaLon > 0.00001 || map.getZoom() !== zoom) {
+      map.setView([lat, lon], zoom, { animate: false });
+    }
+  }
+
+  loadOSMVectorAssets().then(function() {
+    if (!current()) return;
+    if (!browserSupportsOSMVectorMap()) throw new Error('WebGL unavailable');
+    const style = getStyle();
+    if (!style) throw new Error('No map style');
+    const center = map.getCenter();
+    const native = new window.maplibregl.Map({
+      container: surface, style: style, center: [center.lng, center.lat],
+      zoom: Math.max(0, map.getZoom() - 1), pitch: map.getZoom() > 5 ? 50 : 0,
+      maxPitch: 80, renderWorldCopies: false
+    });
+    session.native = native;
+    native.on('error', function(event) {
+      if (!current()) return;
+      if (!session.ready && !event.tile && !event.sourceId) fail(event.error || event);
+      else console.warn('MapLibre globe resource:', event.error || event);
+    });
+    native.on('style.load', function() {
+      if (!current() || session.failed || session.ready) return;
+      try {
+        if (typeof native.setProjection !== 'function') throw new Error('Globe requires MapLibre GL JS 5+');
+        native.setProjection({type:'globe'});
+        native.addSource('pelora-radiation', {type:'geojson', data:{type:'FeatureCollection',features:[]}});
+        native.addLayer({id:'pelora-radiation-points', type:'circle', source:'pelora-radiation',
+          paint:{'circle-color':['get','color'], 'circle-radius':['interpolate',['linear'],['zoom'],0,2,8,3,15,6],
+            'circle-stroke-color':'#333333', 'circle-stroke-width':0.5}});
+        native.addControl(new window.maplibregl.NavigationControl({visualizePitch:true}), 'top-right');
+        native.on('moveend', syncViewport);
+        native.on('click', 'pelora-radiation-points', function(event) {
+          const feature = event.features && event.features[0];
+          if (!feature) return;
+          const p = feature.properties;
+          const content = document.createElement('div');
+          content.textContent = Number(p.dose).toLocaleString(undefined, {maximumFractionDigits:3}) + ' µSv/h';
+          if (Number.isFinite(p.altitude)) {
+            const height = document.createElement('div');
+            height.textContent = translate('marker_altitude_label') + ': ' + p.altitude.toLocaleString() + ' m';
+            content.appendChild(height);
+          }
+          if (session.popup) session.popup.remove();
+          session.popup = new window.maplibregl.Popup().setLngLat(feature.geometry.coordinates).setDOMContent(content).addTo(native);
+        });
+        session.ready = true;
+        refreshMarkers();
+        session.timer = setInterval(refreshMarkers, 750);
+        native.resize();
+      } catch (error) { fail(error); }
+    });
+  }).catch(fail);
+}
+
 function browserSupportsOSMVectorMap() {
   try {
     return !!(
@@ -7877,6 +8087,7 @@ function renderTrackViewMarker(marker, zoomLevel, index) {
   removeMarkerByKey(markerKey);
   rendered.markerKey = markerKey;
   circleMarkers[markerKey] = rendered;
+    if (activeGlobeSession) globeMarkerRevision++;
   if (!isLive) {
     attachTrackMarkerHitTarget(rendered, marker, map);
   }
@@ -9527,6 +9738,16 @@ document.addEventListener('DOMContentLoaded', function () {
   refreshMapControlSelectedStates();
   initializeBaseLayerToggleButton();
   refreshBaseLayerToggleIcon();
+  initializeGlobeControl(function() {
+    const satellite = map.hasLayer(googleSatellite) ? {url: googleSat, attribution: '© Google'} :
+      (mapboxSatellite && map.hasLayer(mapboxSatellite) ? {url: mapboxSat, attribution: '© Mapbox'} : null);
+    if (satellite) return {version:8, sources:{satellite:{type:'raster', tiles:[satellite.url],
+      tileSize:256, maxzoom:19, attribution:satellite.attribution}},
+      layers:[{id:'satellite', type:'raster', source:'satellite'}]};
+    return osmLayer._selectedStyleURL() || {version:8, sources:{osm:{type:'raster',tiles:[osmRasterTileURL],
+      tileSize:256, maxzoom:18, attribution:osmAttributionHTML}},
+      layers:[{id:'osm',type:'raster',source:'osm'}]};
+  });
 
   // Add custom attribution links that open informative popups
   map.attributionControl.addAttribution(
@@ -10100,6 +10321,7 @@ function createDateRangeSlider(){
     circle.isRealtime = false;
     circle.markerKey = markerKey;
     circleMarkers[markerKey] = circle;
+    if (activeGlobeSession) globeMarkerRevision++;
     attachTrackMarkerHitTarget(circle, marker, map);
     showPlaybackCalendarForMarker(marker);
     playbackMarkersRendered = true;
@@ -11156,6 +11378,7 @@ function removeMarkerByKey(markerKey) {
   }
   if (layer) {
     delete circleMarkers[markerKey];
+    if (activeGlobeSession) globeMarkerRevision++;
   }
 }
 
@@ -11524,6 +11747,7 @@ function updateLiveLayerOnly(state, options) {
             marker.markerKey = markerKey;
             marker.layerGroupName = entry.layerName;
             circleMarkers[markerKey] = marker;
+    if (activeGlobeSession) globeMarkerRevision++;
             group.addLayer(marker);
           });
         }
@@ -11688,6 +11912,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
     marker.markerKey = markerKey;
     marker.layerGroupName = layerName;
     circleMarkers[markerKey] = marker;
+    if (activeGlobeSession) globeMarkerRevision++;
     group.addLayer(marker);
     if (m.speed >= 0) {
       attachTrackMarkerHitTarget(marker, m, group);
@@ -12021,6 +12246,7 @@ function updateMarkers(forceReload, retainTrackPreview){
   if (!retainTrackPreview) {
     for (const key in circleMarkers) removeMarkerByKey(key);
     circleMarkers = {};
+    if (activeGlobeSession) globeMarkerRevision++;
   }
   trackViewMarkers = [];
   trackViewMarkersReady = false;
