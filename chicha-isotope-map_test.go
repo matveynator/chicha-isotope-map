@@ -903,7 +903,7 @@ func TestAircraftWebSocketMapAndPlayback(t *testing.T) {
 	if err := store.SaveEnvironmentRecords(t.Context(), "plane-agl", []database.EnvironmentRecord{{Key: "slow-aircraft", Payload: true}}); err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(websocketEnvironmentHandler(store))
+	server := httptest.NewServer(websocketEnvironmentHandler(store, nil))
 	defer server.Close()
 	for _, playback := range []bool{false, true} {
 		endpoint := "ws" + strings.TrimPrefix(server.URL, "http") +
@@ -989,7 +989,7 @@ func TestMarkerAltitudeWebSocketFindsExactRawMeasurement(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(websocketEnvironmentHandler(store))
+	server := httptest.NewServer(websocketEnvironmentHandler(store, nil))
 	defer server.Close()
 	endpoint := "ws" + strings.TrimPrefix(server.URL, "http") +
 		"?marker_altitude=1&trackID=flight&date=1700000000&lat=45&lon=10&speed=90&countRate=42&doseRate="
@@ -1141,7 +1141,7 @@ func TestConcurrentInitialTrackStreamsReleaseDatabaseConnections(t *testing.T) {
 		go func() {
 			recorder := httptest.NewRecorder()
 			request := httptest.NewRequest(http.MethodGet, "/stream_markers?trackID=track&initialTrack=1&zoom=10&minLat=44&maxLat=46&minLon=9&maxLon=11&realtime=0", nil)
-			streamMarkersHandler(recorder, request.WithContext(boundary))
+			streamMarkersHandler(recorder, request.WithContext(boundary), nil)
 			responses <- recorder.Body.String()
 		}()
 	}

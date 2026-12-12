@@ -7556,10 +7556,36 @@ func geoIPHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// licenseHandler serves the embedded license documents so operators can ship a
-// single binary and still expose the legal texts offline. Keeping the handler
-// tiny follows "The bigger the interface, the weaker the abstraction" while
-// letting the UI lazily fetch the raw files on demand.
+// Serve the precompressed library from the executable. Browsers fetch it only
+// when aviation is enabled, and identity encoding remains available to clients.
+func cesiumLibraryHandler(writer http.ResponseWriter, request *http.Request) {
+	asset, err := content.Open("public_html/cesium/Cesium.js.gz")
+	if err != nil {
+		http.NotFound(writer, request)
+		return
+	}
+	defer asset.Close()
+	writer.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	writer.Header().Set("Vary", "Accept-Encoding")
+	writer.Header().Set("Cache-Control", "public, max-age=86400")
+	for _, encoding := range strings.Split(request.Header.Get("Accept-Encoding"), ",") {
+		if strings.TrimSpace(encoding) == "gzip" {
+			writer.Header().Set("Content-Encoding", "gzip")
+			_, _ = io.Copy(writer, asset)
+			return
+		}
+	}
+	plain, err := gzip.NewReader(asset)
+	if err != nil {
+		http.Error(writer, "cannot read CesiumJS", http.StatusInternalServerError)
+		return
+	}
+	defer plain.Close()
+	// The embedded distribution is smaller than this limit, including its license banner.
+	_, _ = io.CopyN(writer, plain, 8<<20)
+}
+
+// licenseHandler serves the embedded license documents even in offline mode.
 func licenseHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
@@ -7950,7 +7976,22 @@ type environmentMessage struct {
 	Error     string                      `json:"error,omitempty"`
 }
 
-func websocketEnvironmentHandler(store *database.Database) http.Handler {
+type markerGeoid func(environment.Location) *float64
+
+func attachEllipsoidHeight(marker *database.Marker, geoid markerGeoid) {
+	if geoid == nil || marker.PopupAltitude == nil || marker.PopupAltitude.SeaLevel == nil {
+		return
+	}
+	offset := geoid(environment.Location{Lat: marker.Lat, Lon: marker.Lon})
+	if offset != nil {
+		height := *marker.PopupAltitude.SeaLevel + *offset
+		if !math.IsNaN(height) && !math.IsInf(height, 0) {
+			marker.EllipsoidHeight = &height
+		}
+	}
+}
+
+func websocketEnvironmentHandler(store *database.Database, geoid markerGeoid) http.Handler {
 	return websocket.Server{
 		Handshake: func(config *websocket.Config, request *http.Request) error {
 			origin, err := websocket.Origin(config, request)
@@ -7971,7 +8012,7 @@ func websocketEnvironmentHandler(store *database.Database) http.Handler {
 				return
 			}
 			if query.Has("speeds") {
-				streamFilteredMarkersWebSocket(store, connection, request)
+				streamFilteredMarkersWebSocket(store, connection, request, geoid)
 				return
 			}
 			zoom := parseMarkerStreamZoom(query.Get("zoom"))
@@ -8061,7 +8102,7 @@ func markerAltitudeWebSocket(store *database.Database, connection *websocket.Con
 	_ = websocket.JSON.Send(connection, environmentMessage{Event: "altitude", Altitude: &altitude, TrackType: trackType})
 }
 
-func streamFilteredMarkersWebSocket(store *database.Database, connection *websocket.Conn, request *http.Request) {
+func streamFilteredMarkersWebSocket(store *database.Database, connection *websocket.Conn, request *http.Request, geoid markerGeoid) {
 	// A send failure terminates the SQL boundary and its streaming channels.
 	boundary, cancel := context.WithCancel(request.Context())
 	defer cancel()
@@ -8088,6 +8129,7 @@ func streamFilteredMarkersWebSocket(store *database.Database, connection *websoc
 		return
 	}
 
+	spatial := query.Get("spatial") == "1"
 	var markers <-chan database.Marker
 	var failures <-chan error
 	var summaries <-chan markerStreamSummary
@@ -8095,10 +8137,17 @@ func streamFilteredMarkersWebSocket(store *database.Database, connection *websoc
 		markers, failures = store.StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 			boundary, zoom, minLat, minLon, maxLat, maxLon, dateFrom, dateTo, ranges, store.Driver, aircraft)
 	} else {
+		layerZoom := zoom
+		detailedFlight := spatial && aircraft == database.AircraftInclude && zoom >= 15
+		if detailedFlight {
+			layerZoom = 0
+		}
 		markers, failures = store.StreamMarkerCards(
-			boundary, "", zoom, database.Bounds{MinLat: minLat, MinLon: minLon, MaxLat: maxLat, MaxLon: maxLon}, ranges, aircraft)
+			boundary, "", layerZoom, database.Bounds{MinLat: minLat, MinLon: minLon, MaxLat: maxLat, MaxLon: maxLon}, ranges, aircraft)
 		markers, summaries = summarizeMarkerStream(boundary, markers, parseMarkerStreamVisibleBounds(query))
-		markers = aggregateMarkers(boundary, markers, nil, zoom)
+		if !detailedFlight {
+			markers = aggregateMarkerCells(boundary, markers, nil, zoom, spatial && aircraft == database.AircraftInclude)
+		}
 	}
 	for markers != nil || failures != nil {
 		select {
@@ -8118,6 +8167,9 @@ func streamFilteredMarkersWebSocket(store *database.Database, connection *websoc
 				continue
 			}
 			_ = connection.SetWriteDeadline(time.Now().Add(45 * time.Second))
+			if spatial {
+				attachEllipsoidHeight(&marker, geoid)
+			}
 			if err := websocket.JSON.Send(connection, environmentMessage{Event: "marker", Marker: &marker}); err != nil {
 				return
 			}
@@ -8460,6 +8512,10 @@ func summarizeMarkerStream(ctx context.Context, in <-chan database.Marker, visib
 }
 
 func aggregateMarkers(ctx context.Context, base <-chan database.Marker, updates <-chan database.Marker, zoom int) <-chan database.Marker {
+	return aggregateMarkerCells(ctx, base, updates, zoom, false)
+}
+
+func aggregateMarkerCells(ctx context.Context, base <-chan database.Marker, updates <-chan database.Marker, zoom int, spatial bool) <-chan database.Marker {
 	out := make(chan database.Marker)
 	go func() {
 		defer close(out)
@@ -8470,6 +8526,9 @@ func aggregateMarkers(ctx context.Context, base <-chan database.Marker, updates 
 
 		emit := func(m database.Marker) {
 			key := fmt.Sprintf("%d:%d", int(m.Lat*scale), int(m.Lon*scale))
+			if spatial {
+				key += flightHeightCell(m, scale)
+			}
 			if prev, ok := cells[key]; !ok || markerDoseWinner(m, prev) {
 				m.AggregateKey = key
 				cells[key] = m
@@ -8508,6 +8567,22 @@ func aggregateMarkers(ctx context.Context, base <-chan database.Marker, updates 
 	return out
 }
 
+// Keep vertical details that are resolvable at the requested map scale.
+func flightHeightCell(marker database.Marker, scale float64) string {
+	if marker.PopupAltitude == nil {
+		return ":unknown"
+	}
+	altitude := marker.PopupAltitude
+	metresPerPixel := math.Max(1, 156543.03392804097*math.Cos(marker.Lat*math.Pi/180)/scale)
+	if altitude.SeaLevel != nil {
+		return fmt.Sprintf(":msl:%.0f", math.Floor(*altitude.SeaLevel/metresPerPixel))
+	}
+	if altitude.AboveGround != nil && !altitude.GroundEstimated {
+		return fmt.Sprintf(":agl:%.0f", math.Floor(*altitude.AboveGround/metresPerPixel))
+	}
+	return ":unknown"
+}
+
 func parseMarkerStreamZoom(raw string) int {
 	zoom, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
 	if err != nil || math.IsNaN(zoom) || math.IsInf(zoom, 0) {
@@ -8533,7 +8608,7 @@ func mapMarkerStreamZoom(zoom int) int {
 
 // streamMarkersHandler streams markers via Server-Sent Events.
 // Map views are aggregated for responsiveness while track views preserve order.
-func streamMarkersHandler(w http.ResponseWriter, r *http.Request) {
+func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGeoid) {
 	if airborneMatches(r.URL.Query()) {
 		zoom := parseMarkerStreamZoom(r.URL.Query().Get("zoom"))
 		markers, err := airborneMarkers(db, r, zoom, false)
@@ -8652,6 +8727,9 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request) {
 		streamZoom := mapStreamZoom
 		if trackID != "" {
 			streamZoom = trackStreamZoom
+			if q.Get("spatial") == "1" && zoom >= 15 {
+				streamZoom = 0
+			}
 		}
 		baseSrc, errCh = db.StreamMarkerCards(ctx, trackID, streamZoom,
 			database.Bounds{MinLat: minLat, MinLon: minLon, MaxLat: maxLat, MaxLon: maxLon}, sr, aircraft)
@@ -8697,6 +8775,9 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 	}
 	sendMarker := func(marker database.Marker) error {
+		if trackID != "" && q.Get("spatial") == "1" {
+			attachEllipsoidHeight(&marker, geoid)
+		}
 		if trackID != "" && marker.TrackID == trackID && marker.Speed >= 0 {
 			marker.TrackType = trackStatus.Transport(marker.Speed)
 		}
@@ -9974,6 +10055,7 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 		log.Fatalf("static fs: %v", err)
 	}
 
+	http.HandleFunc("/static/Cesium.js", cesiumLibraryHandler)
 	http.Handle("/static/", http.StripPrefix("/static/",
 		http.FileServer(http.FS(staticFS))))
 	if customLogoAsset != nil {
@@ -10007,6 +10089,20 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 	config.ExplicitOnly = !*environmentEnabled
 	config.Recover = func(track string) error { return recoverUpstream(db, track, safecastClient, atomFastClient) }
 	demDone, downloadDone := startLocalDEM(environmentStop, &config)
+	terrainDirectory, terrainError := dem.Directory(*desktopMode, config.DEMModel)
+	var terrainDone <-chan struct{}
+	if terrainError == nil {
+		var heightmap http.Handler
+		heightmap, terrainDone = dem.HeightmapHandler(environmentStop, terrainDirectory, config.DEMModel, func(point dem.Point) (float64, bool) {
+			if geoid != nil {
+				if offset := geoid(environment.Location{Lat: point.Lat, Lon: point.Lon}); offset != nil {
+					return *offset, true
+				}
+			}
+			return 0, false
+		})
+		http.Handle(dem.HeightmapPrefix, heightmap)
+	}
 	environmentDone := enrichment.Start(environmentStop, db, config)
 	var syncDone <-chan struct{}
 	if controlErr == nil {
@@ -10025,12 +10121,17 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 		<-weatherDone
 		<-demDone
 		<-downloadDone
+		if terrainDone != nil {
+			<-terrainDone
+		}
 	}()
 
-	http.Handle("/ws/environment", websocketEnvironmentHandler(db))
+	http.Handle("/ws/environment", websocketEnvironmentHandler(db, geoid))
 	http.HandleFunc("/get_markers", getMarkersHandler)
 	http.HandleFunc("/stream_playback", streamPlaybackHandler)
-	http.HandleFunc("/stream_markers", streamMarkersHandler)
+	http.HandleFunc("/stream_markers", func(writer http.ResponseWriter, request *http.Request) {
+		streamMarkersHandler(writer, request, geoid)
+	})
 	http.HandleFunc("/realtime_history", realtimeHistoryHandler)
 	http.HandleFunc("/trackid/", trackHandler)
 	http.HandleFunc("/qrpng", qrPngHandler)

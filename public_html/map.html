@@ -796,6 +796,14 @@ body, html {
         }
 
         /* Map container */
+        .cesium-map-surface { position: absolute; inset: 0; z-index: 450; background: #273842; }
+        .cesium-measurement-popup {
+            position: absolute; z-index: 1; bottom: 35px; left: 50%;
+            transform: translateX(-50%); background: var(--modal-bg, white);
+            color: var(--text-color, #222); border-radius: 12px; padding: 10px;
+            max-width: min(400px, 85vw); max-height: 60vh; overflow: auto;
+        }
+
         #map {
           height: 100vh; /* Map takes full viewport height */
           margin: 0;
@@ -5469,6 +5477,8 @@ function createDoseMarkerWithContrastOutline(lat, lon, doseRate, speed, zoomLeve
   const markerFillOpacity = getFillOpacity(speed);
   const markerColor = getGradientColor(doseRate);
 
+  if (spatialMapSession) return new SpatialMarker([lat, lon], markerRadius);
+
   // Keep outline on the same path as fill so sub-pixel zoom rendering
   // cannot hide the stroke on specific tile layers.
   const doseMarker = L.circleMarker([lat, lon], {
@@ -6421,6 +6431,8 @@ function shouldPreserveTrackViewAutoplayShareState() {
 
 // Helper keeps URL state in sync with the currently active base layer.
 function getActiveBaseLayerName() {
+  if (spatialMapSession) return spatialMapSession.layer;
+  if (spatialInitialLayer) return spatialInitialLayer;
   if (mapboxSatellite && map.hasLayer(mapboxSatellite)) {
     return 'Mapbox Satellite';
   }
@@ -7437,6 +7449,191 @@ function loadOSMVectorAssets() {
   return osmVectorAssets;
 }
 
+// The Leaflet control host supplies existing controls and viewport geometry.
+// Only the active renderer owns tiles, marker graphics and pointer gestures.
+let spatialMapSession = null;
+let spatialMapGeneration = 0;
+let spatialMapWanted = false;
+let spatialInitialLayer = null;
+let spatialAssets = null;
+let spatialImagery = null;
+
+const SpatialMarker = L.Layer.extend({
+  initialize: function(latLng, radius) {
+    this.position = L.latLng(latLng);
+    this.options = {radius: radius};
+  },
+  onAdd: function() { spatialMapSession?.view.add(this, true); },
+  onRemove: function() { spatialMapSession?.view.remove(this); },
+  getLatLng: function() { return this.position; },
+  setRadius: function(radius) {
+    this.options.radius = radius;
+    spatialMapSession?.view.restyle(this);
+  },
+  setIcon: function() { spatialMapSession?.view.restyle(this); },
+  setStyle: function() { spatialMapSession?.view.restyle(this); },
+  bindTooltip: function() { return this; },
+  bindPopup: function() { return this; }
+});
+
+function createMapRealtimeMarker(latLng, icon) {
+  if (spatialMapSession) return new SpatialMarker(latLng, icon.radius);
+  return L.marker(latLng, {
+    icon: L.divIcon({className: '', html: icon.html, iconSize: [icon.size, icon.size], iconAnchor: [icon.radius, icon.radius]})
+  });
+}
+
+function transferMarkerGraphics() {
+  const zoom = map.getZoom();
+  for (const markerKey in circleMarkers) {
+    const previous = circleMarkers[markerKey];
+    const measurement = previous.sourceMarker;
+    if (!measurement) continue;
+    const group = markerLayerGroups?.[previous.layerGroupName] || map;
+    let replacement;
+    if (previous.isRealtime) {
+      const icon = buildRealtimeIcon(measurement, zoom, Date.now() / 1000);
+      if (!icon) {
+        removeMarkerByKey(markerKey);
+        continue;
+      }
+      replacement = createMapRealtimeMarker(previous.getLatLng(), icon)
+        .bindTooltip(() => getTooltipContent(measurement), {direction:'top', className:'custom-tooltip', offset:[0,-8], interactive:true})
+        .bindPopup(() => getPopupContent(measurement), {className:'live-marker-popup'});
+    } else {
+      replacement = createDoseMarkerWithContrastOutline(measurement.lat, measurement.lon, measurement.doseRate, measurement.speed, zoom)
+        .bindTooltip(() => getTooltipContent(measurement), {direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true});
+      bindTrackMarkerPopup(replacement, measurement);
+    }
+    removeMarkerByKey(markerKey);
+    replacement.markerKey = markerKey;
+    replacement.layerGroupName = previous.layerGroupName;
+    replacement.sourceMarker = measurement;
+    replacement.markerLat = measurement.lat;
+    replacement.markerLon = measurement.lon;
+    replacement.date = previous.date;
+    replacement.doseRate = previous.doseRate;
+    replacement.isRealtime = previous.isRealtime;
+    circleMarkers[markerKey] = replacement;
+    group.addLayer(replacement);
+  }
+}
+
+function stopSpatialMap() {
+  const session = spatialMapSession;
+  if (!session) {
+    if (spatialInitialLayer) {
+      const layer = spatialInitialLayer;
+      spatialInitialLayer = null;
+      setBaseLayer(layer);
+    }
+    return;
+  }
+  if (session.layer) map.attributionControl.removeAttribution(spatialImagery[session.layer].attribution);
+  spatialMapSession = null;
+  updateMapAttributionPrefix();
+  session.view.destroy();
+  session.surface.remove();
+  map.setView = session.flatSetView;
+  session.handlers.forEach(handler => handler.enable());
+  syncMarkerLayerVisibility(loadSpeedFilterState());
+  transferMarkerGraphics();
+  setBaseLayer(session.layer);
+  refreshMapControlSelectedStates();
+  refreshBaseLayerToggleIcon();
+}
+
+function spatialMapFailed(error) {
+  console.error('Cesium map:', error);
+  stopSpatialMap();
+  const airplane = document.getElementById('sfPlane');
+  if (airplane?.checked) airplane.click();
+  else spatialMapWanted = false;
+}
+
+function syncSpatialMap(enabled) {
+  if (enabled === spatialMapWanted || !spatialImagery) return;
+  spatialMapWanted = enabled;
+  const generation = ++spatialMapGeneration;
+  if (!enabled) {
+    stopSpatialMap();
+    return;
+  }
+  if (!spatialAssets) {
+    window.CESIUM_BASE_URL = '/static/cesium/';
+    spatialAssets = Promise.all([
+      loadMapAsset('/static/Cesium.js?v=1.148.1', 'script'),
+      loadMapAsset('/static/cesium/Widgets/CesiumWidget/CesiumWidget.css', 'link'),
+      loadMapAsset('/static/cesium-map.js', 'script')
+    ]).catch(function(error) {
+      spatialAssets = null;
+      throw error;
+    });
+  }
+  spatialAssets.then(function() {
+    if (generation !== spatialMapGeneration) return;
+    const layer = spatialInitialLayer || getActiveBaseLayerName();
+    spatialInitialLayer = null;
+    [osmLayer, googleSatellite, mapboxSatellite].forEach(function(baseLayer) {
+      if (baseLayer && map.hasLayer(baseLayer)) map.removeLayer(baseLayer);
+    });
+    const surface = document.createElement('div');
+    surface.className = 'cesium-map-surface';
+    map.getContainer().appendChild(surface);
+    L.DomEvent.disableClickPropagation(surface);
+    L.DomEvent.disableScrollPropagation(surface);
+    const flatSetView = map.setView;
+    let view;
+    try {
+      view = createPeloraCesiumScene(surface, {
+        color: getGradientColor,
+        popup: getPopupContent,
+        altitudeUnavailable: translate('marker_altitude_unavailable'),
+        failed: spatialMapFailed,
+        moved: function(camera) {
+          const center = map.getCenter();
+          const point = L.latLng(camera.lat, camera.lon);
+          if (map.getZoom() !== camera.zoom || map.distance(center, point) > 156543 / Math.pow(2, camera.zoom)) {
+            flatSetView.call(map, point, camera.zoom, {animate: false});
+          }
+        }
+      });
+    } catch (error) {
+      surface.remove();
+      setBaseLayer(layer);
+      throw error;
+    }
+    const handlers = map._handlers.filter(handler => handler.enabled());
+    handlers.forEach(handler => handler.disable());
+    spatialMapSession = {surface, layer: null, view, flatSetView, handlers};
+    updateMapAttributionPrefix();
+    map.setView = function(center, zoom, options) {
+      const result = flatSetView.call(map, center, zoom, options);
+      if (spatialMapSession) view.setView(map.getCenter(), map.getZoom());
+      return result;
+    };
+    setBaseLayer(layer);
+    view.setView(map.getCenter(), map.getZoom());
+    transferMarkerGraphics();
+    syncMarkerLayerVisibility(loadSpeedFilterState());
+    if (doseMarkerCanvasRenderer && map.hasLayer(doseMarkerCanvasRenderer)) {
+      map.removeLayer(doseMarkerCanvasRenderer);
+      doseMarkerCanvasRenderer = null;
+    }
+  }).catch(function(error) {
+    if (generation === spatialMapGeneration) spatialMapFailed(error);
+  });
+}
+
+function updateMapAttributionPrefix() {
+  if (!map.attributionControl) return;
+  const projectCredit = '<a href="https://matveynator.github.io/chicha-isotope-map" target="_blank" rel="noopener noreferrer">chicha</a>';
+  const leafletCredit = '<a href="https://leafletjs.com" target="_blank" rel="noopener noreferrer">Leaflet</a>';
+  const cesiumCredit = '<a href="https://cesium.com/platform/cesiumjs/" target="_blank" rel="noopener noreferrer">Cesium</a>';
+  const prefix = projectCredit + ' | ' + leafletCredit + (spatialMapSession ? ' | ' + cesiumCredit : '');
+  map.attributionControl.setPrefix(prefix);
+}
+
 let dateSliderAssets;
 let latestDateSliderRange;
 function renderDateSliderRange(minTs, maxTs) {
@@ -7855,9 +8052,7 @@ function renderTrackViewMarker(marker, zoomLevel, index) {
     if (!icon) {
       return;
     }
-    rendered = L.marker([marker.lat, marker.lon], {
-      icon: L.divIcon({className:'', html: icon.html, iconSize:[icon.size, icon.size], iconAnchor:[icon.radius, icon.radius]})
-    })
+    rendered = createMapRealtimeMarker([marker.lat, marker.lon], icon)
     .addTo(map)
     .bindTooltip(() => getTooltipContent(marker), { direction:'top', className:'custom-tooltip', offset:[0,-8], interactive:true })
     .bindPopup(getPopupContent(marker), { className: 'live-marker-popup' });
@@ -9462,6 +9657,13 @@ document.addEventListener('DOMContentLoaded', function () {
     ? `https://api.mapbox.com/styles/v1/mapbox/satellite-v9/tiles/256/{z}/{x}/{y}@2x?access_token=${mapboxToken}`
     : '';
 
+  const initialTransport = parseSpeedFilterParam(urlParams.get('speed') || (urlParams.get('airborne') === '1' ? 'plane' : '')) || loadSpeedFilterState();
+  spatialImagery = {
+    'OpenStreetMap': {url: osmRasterTileURL, maximumLevel: 18, attribution: osmAttributionHTML},
+    'Google Satellite': {url: googleSat, maximumLevel: 20, attribution: '© Google'}
+  };
+  if (mapboxSat) spatialImagery['Mapbox Satellite'] = {url: mapboxSat, maximumLevel: 20, attribution: '© Mapbox'};
+
   const initialThemeName = normalizeThemePreference(urlParams.get('theme')) || getThemePreference();
   const osmVectorStyles = window.osmVectorStyles || {};
   osmLayer = new L.OSMBaseLayer({
@@ -9495,21 +9697,15 @@ document.addEventListener('DOMContentLoaded', function () {
     startLayer = mapboxSatellite;
   }
 
+  if (initialTransport.plane) spatialInitialLayer = startLayerName;
+
   map = L.map('map', {
     center: [defaultCfg.lat, defaultCfg.lon],
     zoom  : defaultCfg.zoom,
-    layers: [startLayer],           // only one base layer
+    layers: spatialInitialLayer ? [] : [startLayer],
   });
 
-  // Keep the attribution prefix short so Chicha appears before Leaflet and tiles.
-  if (map.attributionControl) {
-    // Pin the short attribution link to the canonical repository even if branding overrides the logo link.
-    var chichaHref = 'https://matveynator.github.io/chicha-isotope-map';
-    map.attributionControl.setPrefix(
-      '<a href=\"' + chichaHref + '\" target=\"_blank\" rel=\"noopener noreferrer\">chicha</a> | ' +
-      '<a href=\"https://leafletjs.com\" target=\"_blank\" rel=\"noopener noreferrer\">Leaflet</a>'
-    );
-  }
+  updateMapAttributionPrefix();
 
   // Layer control
   var baseLayers = {
@@ -9600,10 +9796,11 @@ document.addEventListener('DOMContentLoaded', function () {
   initializeDesktopAdminUI();
   createPlaybackCalendarControl();
   cancelDebouncedMarkerUpdate();
+  syncSpatialMap(loadSpeedFilterState().plane);
   updateMarkers(false);
 
   // Periodically refresh realtime styling so markers fade without map motion.
-  setInterval(adjustMarkerRadius, 60 * 1000);
+  if (window.safecastRealtimeEnabled) setInterval(adjustMarkerRadius, 60 * 1000);
 
   /**
    * Build a Leaflet control with three check-boxes that filter markers
@@ -9680,6 +9877,7 @@ document.addEventListener('DOMContentLoaded', function () {
             state.car   = div.querySelector('#sfCar').checked;
             state.ped   = div.querySelector('#sfPed').checked;
             saveSpeedFilterState(state);   // remember choice
+            syncSpatialMap(state.plane);
             if (shouldOnlyToggleLive(prevState, state)) {
               updateLiveLayerOnly(state);  // refresh only realtime markers
             } else {
@@ -10038,6 +10236,7 @@ function createDateRangeSlider(){
       speeds: speedTags.join(','),
       playback: '1',
     });
+    if (speedTags.includes('plane')) params.set('spatial', '1');
     return new Promise(function(resolve, reject) {
       const stream = openFilteredMarkerStream(params);
       let currentTrack = null;
@@ -11072,6 +11271,11 @@ function syncMarkerLayerVisibility(state) {
       return;
     }
     const enabled = markerLayerEnabled(name, state);
+    if (spatialMapSession) {
+      spatialMapSession.view.setLayerVisible(name, enabled);
+      if (enabled && !map.hasLayer(group)) group.addTo(map);
+      return;
+    }
     if (enabled && !map.hasLayer(group)) {
       group.addTo(map);
     }
@@ -11263,6 +11467,7 @@ function startMarkerLayerStream(layerName, params, viewKey, handlers) {
     return;
   }
   const enableMarkerStreamCache = !window.desktopWebViewMode;
+  if (layerName === 'plane') params.set('spatial', '1');
   const streamKey = `v6:${layerName}:${params.toString()}`;
   const streamQuery = parseMarkerStreamQueryParams(params, layerName);
   if (!state.pendingStreams) {
@@ -11508,9 +11713,7 @@ function updateLiveLayerOnly(state, options) {
               return;
             }
             const placedLatLng = markerRenderState.livePlacement.place(L.latLng(entry.marker.lat, entry.marker.lon), icon.radius);
-            const marker = L.marker([placedLatLng.lat, placedLatLng.lng], {
-              icon: L.divIcon({className:'', html: icon.html, iconSize:[icon.size, icon.size], iconAnchor:[icon.radius, icon.radius]})
-            })
+            const marker = createMapRealtimeMarker([placedLatLng.lat, placedLatLng.lng], icon)
             .bindTooltip(() => getTooltipContent(entry.marker), { direction:'top', className:'custom-tooltip', offset:[0,-8], interactive:true })
             .bindPopup(getPopupContent(entry.marker), { className: 'live-marker-popup' });
             marker.doseRate = entry.marker.doseRate;
@@ -11655,7 +11858,8 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
       return;
     }
     if (markerLayerNames.includes(layerName)) m.trackType = layerName;
-    const markerKey = markerRenderKey(m);
+    const key = markerRenderKey(m);
+    const markerKey = m.aggregateKey ? layerName + ':' + key : key;
     const existing = circleMarkers[markerKey];
     if (m.aggregateKey && existing && existing.layerGroupName === layerName &&
         existing.sourceMarker && !markerWinsCell(m, existing.sourceMarker)) return;
@@ -11667,9 +11871,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
         return;
       }
       const placedLatLng = markerRenderState.livePlacement.place(L.latLng(m.lat, m.lon), icon.radius);
-      marker = L.marker([placedLatLng.lat, placedLatLng.lng], {
-        icon: L.divIcon({className:'', html: icon.html, iconSize:[icon.size, icon.size], iconAnchor:[icon.radius, icon.radius]})
-      })
+      marker = createMapRealtimeMarker([placedLatLng.lat, placedLatLng.lng], icon)
       .bindTooltip(() => getTooltipContent(m), { direction:'top', className:'custom-tooltip', offset:[0,-8], interactive:true })
       .bindPopup(getPopupContent(m), { className: 'live-marker-popup' });
     } else {
@@ -11692,7 +11894,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
     if (m.speed >= 0) {
       attachTrackMarkerHitTarget(marker, m, group);
     }
-    if (m.speed >= 0 && markerRenderState.pruneOverlap) {
+    if (m.speed >= 0 && (!spatialMapWanted || layerName !== 'plane') && markerRenderState.pruneOverlap) {
       markerRenderState.pruneOverlap(markerKey, m.lat, m.lon, marker.options && marker.options.radius, m.doseRate);
     }
   }
@@ -11926,13 +12128,15 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
       if (prevEnabled === nextEnabled) {
         return;
       }
+      const layerState = markerLayerState[name];
       if (!nextEnabled) {
+        if (spatialMapSession && layerState.loaded) return;
         closeMarkerLayerStream(name);
         clearMarkerLayerGroup(name);
         return;
       }
+      if (spatialMapSession && layerState.loaded && layerState.viewKey === viewKey) return;
       closeMarkerLayerStream(name);
-      const layerState = markerLayerState[name];
       if (layerState && !layerState.loaded) {
         // Clear partial data so a fresh stream doesn't duplicate markers.
         clearMarkerLayerGroup(name);
@@ -12007,6 +12211,7 @@ function updateMarkers(forceReload, retainTrackPreview){
   };
   if (currentTrackID) {
     params.trackID = currentTrackID; // focus on a single track when set
+    if (loadSpeedFilterState().plane) params.spatial = 1;
     params.realtime = 0;
     if (!trackViewInitialFitDone) params.initialTrack = 1;
     if (!shouldLimitTrackViewToViewport() || trackViewInitialViewportFallbackPending) {
@@ -13119,7 +13324,7 @@ function adjustMarkerRadius() {
     let marker = circleMarkers[key];
     if (marker.isRealtime) {
       // Recompute icon style so stale sensors fade without user interaction.
-      const icon = buildRealtimeIcon(marker, zoomLevel, nowSec);
+      const icon = buildRealtimeIcon(marker.sourceMarker || marker, zoomLevel, nowSec);
       if (!icon) {
         removeMarkerByKey(key);
         continue;
@@ -13160,6 +13365,20 @@ function viewTrack(trackID, focusPoint) {
 
 function setBaseLayer(layerName) {
   const normalizedLayerName = normalizeBaseLayerName(layerName) || 'OpenStreetMap';
+  if (spatialInitialLayer) {
+    spatialInitialLayer = normalizedLayerName;
+    return;
+  }
+  if (spatialMapSession) {
+    const layer = spatialImagery[normalizedLayerName] ? normalizedLayerName : 'OpenStreetMap';
+    const previousLayer = spatialMapSession.layer;
+    if (previousLayer === layer) return;
+    if (previousLayer) map.attributionControl.removeAttribution(spatialImagery[previousLayer].attribution);
+    spatialMapSession.layer = layer;
+    map.attributionControl.addAttribution(spatialImagery[layer].attribution);
+    spatialMapSession.view.setImagery(spatialImagery[layer]);
+    return;
+  }
   if (mapboxSatellite && map.hasLayer(mapboxSatellite)) {
     map.removeLayer(mapboxSatellite);
   }
@@ -13813,7 +14032,7 @@ function markerIsInCurrentQrSelection(marker, bounds) {
     return false;
   }
   if (marker.layerGroupName && markerLayerGroups && markerLayerGroups[marker.layerGroupName]) {
-    if (!map.hasLayer(markerLayerGroups[marker.layerGroupName])) {
+    if (!markerLayerEnabled(marker.layerGroupName, loadSpeedFilterState())) {
       return false;
     }
   }
