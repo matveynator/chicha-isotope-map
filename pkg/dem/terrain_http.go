@@ -3,7 +3,7 @@ package dem
 import (
 	"bytes"
 	"container/list"
-	"context"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -30,15 +30,21 @@ type terrainPixel struct {
 	row, column float64
 }
 
-// TerrainHandler reads the existing DEM independently of track enrichment.
-// It never downloads or writes files. A single nonblocking gate owns all
-// raster and encoded tile caches; excess concurrent misses are rejected.
-func TerrainHandler(directory string, model Model) http.Handler {
-	gate := make(chan struct{}, 1)
-	var rasters []cachedTile
-	cache := list.New()
-	index := make(map[terrainTile]*list.Element)
-	size := 0
+type terrainRequest struct {
+	key terrainTile
+	cancel <-chan struct{}
+	reply chan<- terrainReply
+}
+type terrainReply struct {
+	data []byte
+	err error
+}
+
+// TerrainHandler uses an independent worker that owns both caches. No disk
+// writes, downloader requests, or enrichment service calls are made here.
+func TerrainHandler(stop <-chan struct{}, directory string, model Model) http.Handler {
+	requests := make(chan terrainRequest)
+	go serveTerrain(stop, requests, directory, model)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
@@ -50,55 +56,84 @@ func TerrainHandler(directory string, model Model) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
+		reply := make(chan terrainReply, 1)
+		wait := time.NewTimer(2*time.Second)
+		defer wait.Stop()
 		select {
-		case gate <- struct{}{}:
-			defer func() { <-gate }()
+		case requests <- terrainRequest{key, r.Context().Done(), reply}:
 		case <-r.Context().Done():
 			return
-		case <-time.After(2*time.Second):
+		case <-stop:
+			http.Error(w, "terrain unavailable", http.StatusServiceUnavailable)
+			return
+		case <-wait.C:
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "terrain busy", http.StatusServiceUnavailable)
 			return
 		}
-		now := time.Now()
-		var data []byte
-		if element := index[key]; element != nil {
-			entry := element.Value.(terrainCacheEntry)
-			if now.Before(entry.expires) {
-				data = entry.data
-				cache.MoveToFront(element)
-			} else {
-				size -= len(entry.data)
-				cache.Remove(element)
-				delete(index, key)
-			}
-		}
-		if data == nil {
-			var err error
-			data, err = renderTerrain(r.Context(), directory, model, key, &rasters)
-			if err != nil {
-				if r.Context().Err() == nil {
-					http.Error(w, "terrain unavailable", http.StatusServiceUnavailable)
-				}
+		select {
+		case result := <-reply:
+			if result.err != nil {
+				http.Error(w, "terrain unavailable", http.StatusServiceUnavailable)
 				return
 			}
-			for size+len(data) > terrainCacheBytes || cache.Len() >= 512 {
-				last := cache.Back()
-				if last == nil { break }
-				entry := last.Value.(terrainCacheEntry)
-				delete(index, entry.key)
-				size -= len(entry.data)
-				cache.Remove(last)
-			}
-			if len(data) <= terrainCacheBytes {
-				index[key] = cache.PushFront(terrainCacheEntry{key, data, now.Add(time.Minute)})
-				size += len(data)
-			}
+			w.Header().Set("Content-Type", "image/png")
+			w.Header().Set("Cache-Control", "no-store")
+			_, _ = w.Write(result.data)
+		case <-r.Context().Done():
+		case <-stop:
+			http.Error(w, "terrain unavailable", http.StatusServiceUnavailable)
 		}
-		w.Header().Set("Content-Type", "image/png")
-		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write(data)
 	})
+}
+
+func serveTerrain(stop <-chan struct{}, requests <-chan terrainRequest, directory string, model Model) {
+	var rasters []cachedTile
+	cache := list.New()
+	index := make(map[terrainTile]*list.Element)
+	size := 0
+	for {
+		select {
+		case <-stop:
+			return
+		case request := <-requests:
+			if cancelled(stop, request.cancel) { continue }
+			key, now := request.key, time.Now()
+			var data []byte
+			if element := index[key]; element != nil {
+				entry := element.Value.(terrainCacheEntry)
+				if now.Before(entry.expires) {
+					data = entry.data
+					cache.MoveToFront(element)
+				} else {
+					size -= len(entry.data)
+					cache.Remove(element)
+					delete(index, key)
+				}
+			}
+			if data == nil {
+				var err error
+				data, err = renderTerrain(stop, request.cancel, directory, model, key, &rasters)
+				if err != nil {
+					request.reply <- terrainReply{err:err}
+					continue
+				}
+				for size+len(data) > terrainCacheBytes || cache.Len() >= 512 {
+					last := cache.Back()
+					if last == nil { break }
+					entry := last.Value.(terrainCacheEntry)
+					delete(index, entry.key)
+					size -= len(entry.data)
+					cache.Remove(last)
+				}
+				if len(data) <= terrainCacheBytes {
+					index[key] = cache.PushFront(terrainCacheEntry{key, data, now.Add(time.Minute)})
+					size += len(data)
+				}
+			}
+			request.reply <- terrainReply{data:data}
+		}
+	}
 }
 
 func parseTerrainTile(path string) (terrainTile, bool) {
@@ -121,13 +156,13 @@ func terrarium(height float64) color.NRGBA {
 	return color.NRGBA{R: uint8(v >> 16), G: uint8(v >> 8), B: uint8(v), A: 255}
 }
 
-func renderTerrain(ctx context.Context, directory string, model Model, tile terrainTile, rasters *[]cachedTile) ([]byte, error) {
+func renderTerrain(stop, done <-chan struct{}, directory string, model Model, tile terrainTile, rasters *[]cachedTile) ([]byte, error) {
 	img := image.NewNRGBA(image.Rect(0, 0, terrainSize, terrainSize))
 	flat := terrarium(0)
 	groups := make(map[string][]terrainPixel)
 	n := math.Exp2(float64(tile.z))
 	for y := 0; y < terrainSize; y++ {
-		if err := ctx.Err(); err != nil { return nil, err }
+		if cancelled(stop, done) { return nil, errors.New("terrain request cancelled") }
 		for x := 0; x < terrainSize; x++ {
 			img.SetNRGBA(x, y, flat)
 			// Avoid scanning thousands of native DEM files for world-scale tiles.
@@ -145,7 +180,7 @@ func renderTerrain(ctx context.Context, directory string, model Model, tile terr
 	limit := 2
 	if model != SRTM90 { limit = 1 }
 	for name, pixels := range groups {
-		if err := ctx.Err(); err != nil { return nil, err }
+		if cancelled(stop, done) { return nil, errors.New("terrain request cancelled") }
 		samples, err := cachedSamples(directory, name, model, limit, rasters)
 		if err != nil { continue }
 		for _, pixel := range pixels {
