@@ -59,7 +59,9 @@ const browserCode = async function() {
       const h=globeAirHeight(marker);
       if (h!==height) throw Error('physical height discarded');
       writeGlobeAirVertex(vertices,0,marker,h);
+      const rendered = new Promise(resolve=>map.once('render',resolve));
       layer.setVertices(vertices);
+      await rendered;
       for(let i=0;i<80;i++) {
         await delay(50);
         if(failure) throw failure;
