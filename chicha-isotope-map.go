@@ -10031,7 +10031,7 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 	if terrainErr != nil {
 		log.Printf("terrain: %v", terrainErr)
 	} else {
-		http.Handle("/api/terrain/", dem.TerrainHandler(terrainDirectory, config.DEMModel))
+		http.Handle("/api/terrain/", dem.TerrainHandler(environmentStop, terrainDirectory, config.DEMModel))
 	}
 	http.Handle("/ws/environment", websocketEnvironmentHandler(db))
 	http.HandleFunc("/get_markers", getMarkersHandler)
