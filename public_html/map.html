@@ -264,6 +264,22 @@ body, html {
           filter: contrast(0.80) brightness(0.8);
         }
 
+
+        /* Keep the original Leaflet controls in place above the native 3D surface. */
+        .pelora-globe-surface {
+          position: absolute; inset: 0; z-index: 750;
+          opacity: 0; pointer-events: none; background: #101b28;
+        }
+        #map.pelora-globe-active > .pelora-globe-surface {
+          opacity: 1; pointer-events: auto;
+        }
+        #map.pelora-globe-active > .leaflet-map-pane { visibility: hidden; }
+        .pelora-globe-surface .maplibregl-popup-content { color: #1d2b36; }
+        .pelora-globe-status {
+          position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+          overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+        }
+
         /* The raster layer is only a compatibility fallback when WebGL is unavailable. */
         .osm-raster-fallback-layer {
           transition: filter 160ms ease;
@@ -6597,6 +6613,7 @@ function setStoredUserCenter(lat, lon) {
     <script>
 var map;
 var circleMarkers = {};
+let globeMarkerRevision = 0;
 // Marker layer groups let us toggle categories without refetching everything.
 var markerLayerGroups = null;
 // Layer state tracks which view each category was loaded for.
@@ -7462,6 +7479,427 @@ function renderDateSliderRange(minTs, maxTs) {
   });
 }
 
+
+/* Native MapLibre globe: keep Leaflet's map and marker streams intact.
+ * A pitched/globe Leaflet basemap would misalign its independent overlays.
+ * Only create the second WebGL context while the experimental view is open.
+ */
+let activeGlobeSession = null;
+let globeStyleFactory = null;
+let globeUnavailable = false;
+
+// Aviation is the only mode switch; no additional buttons or modal dialogs.
+function globeFilterKey(state) {
+  return [state.ped,state.car,state.plane,state.live].map(Boolean).join(':');
+}
+function globeLayerVisible(layer, state) {
+  return !layer.layerGroupName || markerLayerEnabled(layer.layerGroupName,state);
+}
+
+function syncAviationGlobe(state) {
+  if (!globeStyleFactory) return;
+  const enabled = !!state.plane;
+  if (!enabled) {
+    globeUnavailable = false;
+    if (activeGlobeSession) activeGlobeSession.cleanup();
+    return;
+  }
+  if (!activeGlobeSession && !globeUnavailable) openMapLibreGlobe(globeStyleFactory);
+  else if (activeGlobeSession) activeGlobeSession.filtersChanged(state);
+}
+
+function openMapLibreGlobe(getStyle, camera) {
+  if (activeGlobeSession) return;
+  const container = map.getContainer();
+  const surface = document.createElement('div');
+  surface.className = 'pelora-globe-surface';
+  const status = document.createElement('div');
+  status.className = 'pelora-globe-status';
+  status.setAttribute('role', 'status');
+  const russian = currentAppLocale().toLowerCase().startsWith('ru');
+  const words = russian ? {
+    loading: 'Загрузка 3D…', surface: 'Рельеф · воздушные измерения',
+    error: '3D недоступно. Используется обычная карта.', limited: 'выборка', unknown: 'без подтверждённой высоты', terrain: 'Рельеф доступен по покрытию DEM'
+  } : {
+    loading: 'Loading 3D…', surface: 'Terrain · elevated measurements',
+    error: '3D unavailable. Using the flat map.', limited: 'sample', unknown: 'no verified altitude', terrain: 'Terrain where DEM coverage exists'
+  };
+  status.textContent = words.loading;
+  container.append(surface, status);
+  // Do not pass MapLibre gestures to the hidden Leaflet map.
+  L.DomEvent.disableClickPropagation(surface);
+  L.DomEvent.disableScrollPropagation(surface);
+  ['pointerdown','pointerup','pointermove','touchmove','touchend','keydown','keyup','contextmenu'].forEach(function(type) {
+    surface.addEventListener(type, function(event) { event.stopPropagation(); });
+  });
+
+  const session = { native: null, timer: null, ready: false, syncing: false,
+    revision: -1, legend: null, popup: null, failed: false, frame: null, building: false, cleanup: cleanup, refreshStyle: refreshStyle, filtersChanged: filtersChanged };
+  activeGlobeSession = session;
+  let themeObserver = null;
+  let styleKey = '';
+  function current() { return activeGlobeSession === session; }
+  function cleanup() {
+    if (!current()) return;
+    activeGlobeSession = null;
+    container.classList.remove('pelora-globe-active');
+    map.off('moveend', syncFromLeaflet);
+    map.off('baselayerchange', refreshStyle);
+    if (themeObserver) themeObserver.disconnect();
+    if (session.timer !== null) clearInterval(session.timer);
+    if (session.frame !== null) cancelAnimationFrame(session.frame);
+    if (session.native) session.native.remove();
+    surface.remove();
+    status.remove();
+  }
+  function fail(error) {
+    if (!current() || session.failed) return;
+    session.failed = true;
+    globeUnavailable = true;
+    console.warn('MapLibre globe:', error);
+    cleanup();
+  }
+
+  let filters = loadSpeedFilterState();
+  let lastFilterKey = globeFilterKey(filters);
+  function filtersChanged(state) {
+    const key = globeFilterKey(state);
+    filters = Object.assign({},state);
+    if (key === lastFilterKey) return;
+    lastFilterKey = key;
+    if (session.frame !== null) { cancelAnimationFrame(session.frame); session.frame = null; }
+    session.building = false;
+    session.revision = -1;
+    // Cancel a stale snapshot; the next snapshot contains only the enabled groups.
+    // Do not reconstruct the 3D renderer when toggling pedestrians or cars.
+    refreshMarkers();
+  }
+
+  // Retain camera pitch and bearing when a user changes the base map or theme.
+  function refreshStyle() {
+    if (!current() || !session.native || session.failed) return;
+    const next = JSON.stringify(getStyle());
+    if (next === styleKey) return;
+    const previous = { center:session.native.getCenter(), zoom:session.native.getZoom(),
+      pitch:session.native.getPitch(), bearing:session.native.getBearing() };
+    cleanup();
+    openMapLibreGlobe(getStyle, previous);
+  }
+  function syncFromLeaflet() {
+    if (!current() || !session.ready || session.syncing) return;
+    const center = map.getCenter();
+    session.syncing = true;
+    try {
+      session.native.jumpTo({center:[center.lng,center.lat], zoom:Math.max(0,map.getZoom()-1)});
+    } finally { session.syncing = false; }
+  }
+
+  // Snapshot existing streamed markers in short frame-budgeted slices. Never
+  // run a second query or block the existing marker rendering queue.
+  function refreshMarkers() {
+    if (!current() || !session.ready || session.building) return;
+    if (session.revision === globeMarkerRevision && session.legend === currentLegendScheme) return;
+    const source = session.native.getSource('pelora-radiation');
+    if (!source) return;
+    const revision = globeMarkerRevision;
+    const legend = currentLegendScheme;
+    const keys = Object.keys(circleMarkers);
+    const air = [], ground = {ped:[],car:[],plane:[],live:[]};
+    const groundTotals = {ped:0,car:0,plane:0,live:0};
+    const filterState = filters;
+    const filterKey = lastFilterKey;
+    let airTotal = 0, groundTotal = 0, unknown = 0, index = 0, seed = 0x12345678;
+    const limit = 25000;
+    session.building = true;
+    // Bound each reservoir; reserve space for flight measurements even when
+    // the map is densely populated by ground tracks.
+    function sample(items, marker, count) {
+      if (items.length < limit) { items.push(marker); return; }
+      seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+      const slot = (seed >>> 0) % count;
+      if (slot < limit) items[slot] = marker;
+    }
+    function nextFrame(callback) {
+      session.frame = requestAnimationFrame(function() {
+        session.frame = null;
+        if (!current() || !session.ready) return;
+        if (legend !== currentLegendScheme || filterKey !== lastFilterKey) {
+          session.building = false; return;
+        }
+        callback();
+      });
+    }
+    function scan() {
+      const until = performance.now() + 4;
+      do {
+        const layer = circleMarkers[keys[index++]];
+        const m = layer && layer.sourceMarker;
+        if (m && map.hasLayer(layer) && globeLayerVisible(layer,filterState) && Number.isFinite(m.lon) &&
+            Number.isFinite(m.lat) && Math.abs(m.lat) <= 90 && Number.isFinite(m.doseRate)) {
+          if (globeAirHeight(m) !== null) sample(air,m,++airTotal);
+          else {
+            if (m.trackType === 'plane' && !Number.isFinite(m.popupAltitude?.seaLevel)) unknown++;
+            const type = layer.layerGroupName || m.trackType;
+            const category = Object.prototype.hasOwnProperty.call(ground,type) ? type : 'ped';
+            sample(ground[category],m,++groundTotals[category]);
+            groundTotal++;
+          }
+        }
+      } while (index < keys.length && performance.now() < until);
+      if (index < keys.length) { nextFrame(scan); return; }
+      const airCount = Math.min(air.length, limit - Math.min(groundTotal, 5000));
+      const groups = Object.values(ground).filter(items => items.length);
+      const groundBudget = limit-airCount;
+      const fair = Math.floor(groundBudget/Math.max(1,groups.length));
+      const reserved = groups.reduce((n,items)=>n+Math.min(items.length,fair),0);
+      const spare = groundBudget-reserved;
+      const excess = groups.reduce((n,items)=>n+Math.max(0,items.length-fair),0);
+      const counts = groups.map(items=>Math.min(items.length,fair+Math.floor(excess ? spare*Math.max(0,items.length-fair)/excess : 0)));
+      const groundCount = counts.reduce((n,count)=>n+count,0);
+      let groundIndex = 0, groupIndex = 0;
+      const vertices = new Float32Array(airCount*7);
+      const features = [];
+      let built = 0;
+      function build() {
+        const until = performance.now() + 4;
+        while (built < airCount+groundCount && performance.now() < until) {
+          if (built < airCount) {
+            const marker = air[Math.floor(built*air.length/airCount)];
+            const height = globeAirHeight(marker);
+            if (height !== null) writeGlobeAirVertex(vertices,built,marker,height);
+          } else {
+            while (groundIndex >= counts[groupIndex]) { groupIndex++; groundIndex=0; }
+            const items = groups[groupIndex];
+            const m = items[Math.floor(groundIndex++*items.length/counts[groupIndex])];
+            const properties = {dose:m.doseRate,color:getGradientColor(m.doseRate)};
+            if (Number.isFinite(m.popupAltitude?.seaLevel)) {
+              properties.altitude = m.popupAltitude.seaLevel;
+              properties.altitudeReference = 'sea';
+            } else if (Number.isFinite(m.altitude)) {
+              properties.altitude = m.altitude;
+              properties.altitudeReference = 'recorded';
+            }
+            features.push({type:'Feature',geometry:{type:'Point',coordinates:[m.lon,m.lat]},properties:properties});
+          }
+          built++;
+        }
+        if (built < airCount+groundCount) { nextFrame(build); return; }
+        source.setData({type:'FeatureCollection',features:features});
+        session.airLayer.setVertices(vertices);
+        session.revision = revision;
+        session.legend = legend;
+        session.building = false;
+        const count = airCount+groundCount, total = airTotal+groundTotal;
+        status.textContent = words.surface + ' · ' + count.toLocaleString() +
+          (total > count ? ' / ' + total.toLocaleString() + ' (' + words.limited + ')' : '') +
+          ' · ↑ ' + airCount.toLocaleString() + (unknown ? ' · ' + unknown + ' ' + words.unknown : '') +
+          ' · ' + words.terrain;
+      }
+      nextFrame(build);
+    }
+    nextFrame(scan);
+  }
+
+  // Feed the existing viewport loader when the globe camera settles.
+  // Do not interrupt a running playback just to move the experimental camera.
+  function syncViewport() {
+    if (!current() || !session.ready || session.syncing || trackPlaybackActive || trackViewPlaybackActive) return;
+    const center = session.native.getCenter();
+    const lat = Math.max(-85, Math.min(85, center.lat));
+    const lon = ((center.lng + 180) % 360 + 360) % 360 - 180;
+    const zoom = Math.max(map.getMinZoom(), Math.min(map.getMaxZoom(), Math.round(session.native.getZoom() + 1)));
+    const old = map.getCenter();
+    const deltaLon = Math.abs(((old.lng - lon + 180) % 360 + 360) % 360 - 180);
+    if (Math.abs(old.lat - lat) > 0.00001 || deltaLon > 0.00001 || map.getZoom() !== zoom) {
+      session.syncing = true;
+      try { map.setView([lat, lon], zoom, { animate: false }); }
+      finally { session.syncing = false; }
+    }
+  }
+
+  loadOSMVectorAssets().then(function() {
+    if (!current()) return;
+    if (!window.maplibregl || typeof window.maplibregl.Map !== 'function') throw new Error('MapLibre unavailable');
+    const style = getStyle();
+    if (!style) throw new Error('No map style');
+    styleKey = JSON.stringify(style);
+    const center = map.getCenter();
+    const native = new window.maplibregl.Map({
+      container: surface, style: style, center: camera ? camera.center : [center.lng, center.lat],
+      zoom: camera ? camera.zoom : Math.max(0, map.getZoom() - 1),
+      pitch: camera ? camera.pitch : 50, bearing: camera ? camera.bearing : 0,
+      maxPitch: 80, renderWorldCopies: false, attributionControl: false,
+      canvasContextAttributes: {contextType:'webgl2'}
+    });
+    session.native = native;
+    native.on('error', function(event) {
+      if (!current()) return;
+      if (!session.ready && !event.tile && !event.sourceId) fail(event.error || event);
+      else console.warn('MapLibre globe resource:', event.error || event);
+    });
+    native.on('style.load', function() {
+      if (!current() || session.failed || session.ready) return;
+      try {
+        if (typeof native.setProjection !== 'function') throw new Error('Globe requires MapLibre GL JS 5+');
+        native.setProjection({type:'globe'});
+        native.addSource('pelora-dem', {
+          type:'raster-dem', encoding:'terrarium', tileSize:128, maxzoom:13,
+          tiles:[window.location.origin + '/api/terrain/{z}/{x}/{y}.png']
+        });
+        native.setTerrain({source:'pelora-dem', exaggeration:1});
+        native.addSource('pelora-radiation', {type:'geojson', data:{type:'FeatureCollection',features:[]}});
+        native.addLayer({id:'pelora-radiation-points', type:'circle', source:'pelora-radiation',
+          paint:{'circle-color':['get','color'], 'circle-radius':['interpolate',['linear'],['zoom'],0,2,8,3,15,6],
+            'circle-stroke-color':'#333333', 'circle-stroke-width':0.5}});
+        session.airLayer = createGlobeAirLayer(native, fail);
+        native.addLayer(session.airLayer);
+        native.on('moveend', syncViewport);
+        map.on('moveend', syncFromLeaflet);
+        map.on('baselayerchange', refreshStyle);
+        themeObserver = new MutationObserver(refreshStyle);
+        themeObserver.observe(document.documentElement, {attributes:true, attributeFilter:['data-theme']});
+        native.on('click', 'pelora-radiation-points', function(event) {
+          const feature = event.features && event.features[0];
+          if (!feature) return;
+          const p = feature.properties;
+          const content = document.createElement('div');
+          content.textContent = Number(p.dose).toLocaleString(undefined, {maximumFractionDigits:3}) + ' µSv/h';
+          if (Number.isFinite(p.altitude)) {
+            const height = document.createElement('div');
+            height.textContent = translate(p.altitudeReference === 'sea' ? 'marker_altitude_label' : 'marker_altitude_recorded') + ': ' + p.altitude.toLocaleString() + ' m';
+            content.appendChild(height);
+          }
+          if (session.popup) session.popup.remove();
+          session.popup = new window.maplibregl.Popup().setLngLat(feature.geometry.coordinates).setDOMContent(content).addTo(native);
+        });
+        session.ready = true;
+        container.classList.add('pelora-globe-active');
+        refreshMarkers();
+        session.timer = setInterval(refreshMarkers, 750);
+        native.resize();
+      } catch (error) { fail(error); }
+    });
+  }).catch(fail);
+}
+
+
+// Elevation is a physical sea-level height in metres, not a screen offset.
+// Explicit low-altitude drone readings are retained. Unknown datum is never
+// promoted to MSL. Flight records with MSL but no DEM clearance can still
+// be depth-tested against the rendered terrain.
+function globeAirHeight(marker) {
+  const altitude = marker.popupAltitude;
+  const msl = altitude?.seaLevel, above = altitude?.aboveGround;
+  if (!Number.isFinite(msl)) return null;
+  const flight = marker.trackType === 'plane' || (!marker.trackType && marker.speed >= 70);
+  if (Number.isFinite(above)) {
+    // GPS/DEM noise of a few metres must not lift pedestrian/car tracks.
+    const threshold = flight ? 0 : 10;
+    // Strong measured clearance is physical, even if a mixed track was also returned by a ground filter.
+    return above > threshold && (flight || above > 10) ? msl : null;
+  }
+  return flight && !altitude.seaLevelEstimated ? msl : null;
+}
+
+function globeMarkerRGB(value) {
+  if (value[0] === '#') {
+    const raw = value.slice(1);
+    const hex = raw.length === 3 ? raw.split('').map(c => c+c).join('') : raw;
+    const n = parseInt(hex,16);
+    if (Number.isFinite(n)) return [(n>>16&255)/255,(n>>8&255)/255,(n&255)/255];
+  }
+  const match = value.match(/\d+(?:\.\d+)?/g);
+  return match && match.length >= 3 ? match.slice(0,3).map(v=>Number(v)/255) : [1,1,1];
+}
+
+function writeGlobeAirVertex(vertices,index,marker,height) {
+  const c = window.maplibregl.MercatorCoordinate.fromLngLat([marker.lon,Math.max(-85.0511,Math.min(85.0511,marker.lat))],height);
+  // The globe shader needs metres; the Mercator custom-layer matrix needs
+  // normalized conformal Z. Preserve both through the projection transition.
+  vertices.set([c.x,c.y,height,c.z,...globeMarkerRGB(getGradientColor(marker.doseRate))],index*7);
+}
+
+/* MapLibre 5.6 custom 3D layer: actual MSL metres, GPU depth testing,
+ * one buffer per view and no external 3D library. */
+function createGlobeAirLayer(native, onError) {
+  let points = new Float32Array(0);
+  let version = 0;
+  let uploaded = -1;
+  let buffer, vao;
+  const programs = new Map();
+  function shader(gl, type, source) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, source); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      const error = gl.getShaderInfoLog(s); gl.deleteShader(s); throw new Error(error);
+    }
+    return s;
+  }
+  function program(gl, options) {
+    const data = options.shaderData;
+    if (programs.has(data.variantName)) return programs.get(data.variantName);
+    const vs = shader(gl, gl.VERTEX_SHADER, '#version 300 es\nprecision highp float;\n' +
+      data.vertexShaderPrelude + '\n' + data.define + '\n' +
+      'layout(location=0) in vec4 a_position; layout(location=1) in vec3 a_color; out vec3 v_color; uniform float u_size;\n' +
+      'void main(){\n' +
+      '#ifdef GLOBE\n' +
+      'vec4 sphere=u_projection_matrix*vec4(projectToSphere(a_position.xy)*(1.0+a_position.z/GLOBE_RADIUS),1.0);\n' +
+      'vec4 flatPosition=u_projection_fallback_matrix*vec4(a_position.xy,a_position.w,1.0);\n' +
+      'gl_Position=mix(flatPosition,sphere,u_projection_transition);\n' +
+      '#else\n' +
+      'gl_Position=projectTileFor3D(a_position.xy,a_position.w);\n' +
+      '#endif\n' +
+      'gl_PointSize=u_size;v_color=a_color;}');
+    const fs = shader(gl, gl.FRAGMENT_SHADER, '#version 300 es\nprecision mediump float;\n' +
+      'in vec3 v_color; out vec4 fragColor; void main(){float d=length(gl_PointCoord-vec2(0.5)); if(d>0.5)discard; fragColor=vec4(d>0.37?vec3(0.15):v_color,1.0);}');
+    const p = gl.createProgram();
+    gl.attachShader(p, vs); gl.attachShader(p, fs); gl.linkProgram(p);
+    gl.deleteShader(vs); gl.deleteShader(fs);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      const error = gl.getProgramInfoLog(p); gl.deleteProgram(p); throw new Error(error);
+    }
+    programs.set(data.variantName,p);
+    return p;
+  }
+  return {
+    id:'pelora-airborne', type:'custom', renderingMode:'3d',
+    setVertices: function(vertices) {
+      points = vertices;
+      version++;
+      native.triggerRepaint();
+    },
+    onAdd: function(map,gl) { buffer=gl.createBuffer(); vao=gl.createVertexArray(); uploaded=-1; },
+    render: function(gl,options) {
+      if (!points.length) return;
+      let p;
+      try { p = program(gl,options); } catch (error) { queueMicrotask(function() { onError(error); }); return; }
+      const d = options.defaultProjectionData;
+      gl.useProgram(p);
+      gl.uniformMatrix4fv(gl.getUniformLocation(p,'u_projection_matrix'),false,new Float32Array(d.mainMatrix));
+      gl.uniformMatrix4fv(gl.getUniformLocation(p,'u_projection_fallback_matrix'),false,new Float32Array(d.fallbackMatrix));
+      gl.uniform4fv(gl.getUniformLocation(p,'u_projection_tile_mercator_coords'),d.tileMercatorCoords);
+      gl.uniform4fv(gl.getUniformLocation(p,'u_projection_clipping_plane'),d.clippingPlane);
+      gl.uniform1f(gl.getUniformLocation(p,'u_projection_transition'),d.projectionTransition);
+      gl.uniform1f(gl.getUniformLocation(p,'u_size'), Math.min(16,7*(window.devicePixelRatio||1)));
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+      if (uploaded !== version) {
+        gl.bufferData(gl.ARRAY_BUFFER,points,gl.DYNAMIC_DRAW);
+        uploaded=version;
+      }
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,4,gl.FLOAT,false,28,0);
+      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1,3,gl.FLOAT,false,28,16);
+      gl.drawArrays(gl.POINTS,0,points.length/7);
+      gl.bindVertexArray(null);
+      gl.bindBuffer(gl.ARRAY_BUFFER,null);
+    },
+    onRemove: function(map,gl) {
+      programs.forEach(p=>gl.deleteProgram(p)); programs.clear();
+      gl.deleteVertexArray(vao); gl.deleteBuffer(buffer);
+    }
+  };
+}
+
 function browserSupportsOSMVectorMap() {
   try {
     return !!(
@@ -7877,6 +8315,7 @@ function renderTrackViewMarker(marker, zoomLevel, index) {
   removeMarkerByKey(markerKey);
   rendered.markerKey = markerKey;
   circleMarkers[markerKey] = rendered;
+  if (activeGlobeSession) globeMarkerRevision++;
   if (!isLive) {
     attachTrackMarkerHitTarget(rendered, marker, map);
   }
@@ -9527,6 +9966,16 @@ document.addEventListener('DOMContentLoaded', function () {
   refreshMapControlSelectedStates();
   initializeBaseLayerToggleButton();
   refreshBaseLayerToggleIcon();
+  globeStyleFactory = function() {
+    const satellite = map.hasLayer(googleSatellite) ? {url: googleSat, attribution: '© Google'} :
+      (mapboxSatellite && map.hasLayer(mapboxSatellite) ? {url: mapboxSat, attribution: '© Mapbox'} : null);
+    if (satellite) return {version:8, sources:{satellite:{type:'raster', tiles:[satellite.url],
+      tileSize:256, maxzoom:19, attribution:satellite.attribution}},
+      layers:[{id:'satellite', type:'raster', source:'satellite'}]};
+    return osmLayer._selectedStyleURL() || {version:8, sources:{osm:{type:'raster',tiles:[osmRasterTileURL],
+      tileSize:256, maxzoom:18, attribution:osmAttributionHTML}},
+      layers:[{id:'osm',type:'raster',source:'osm'}]};
+  };
 
   // Add custom attribution links that open informative popups
   map.attributionControl.addAttribution(
@@ -9680,6 +10129,7 @@ document.addEventListener('DOMContentLoaded', function () {
             state.car   = div.querySelector('#sfCar').checked;
             state.ped   = div.querySelector('#sfPed').checked;
             saveSpeedFilterState(state);   // remember choice
+            syncAviationGlobe(state);
             if (shouldOnlyToggleLive(prevState, state)) {
               updateLiveLayerOnly(state);  // refresh only realtime markers
             } else {
@@ -9710,7 +10160,8 @@ document.addEventListener('DOMContentLoaded', function () {
 
 
   // Call it
-  createSpeedFilterControls();   
+  createSpeedFilterControls();
+  syncAviationGlobe(loadSpeedFilterState());
   createDateRangeSlider();
   watchDateSliderWidthToSpeedFilter();
 
@@ -10100,6 +10551,7 @@ function createDateRangeSlider(){
     circle.isRealtime = false;
     circle.markerKey = markerKey;
     circleMarkers[markerKey] = circle;
+    if (activeGlobeSession) globeMarkerRevision++;
     attachTrackMarkerHitTarget(circle, marker, map);
     showPlaybackCalendarForMarker(marker);
     playbackMarkersRendered = true;
@@ -11074,9 +11526,11 @@ function syncMarkerLayerVisibility(state) {
     const enabled = markerLayerEnabled(name, state);
     if (enabled && !map.hasLayer(group)) {
       group.addTo(map);
+      if (activeGlobeSession) globeMarkerRevision++;
     }
     if (!enabled && map.hasLayer(group)) {
       map.removeLayer(group);
+      if (activeGlobeSession) globeMarkerRevision++;
     }
   });
 }
@@ -11156,6 +11610,7 @@ function removeMarkerByKey(markerKey) {
   }
   if (layer) {
     delete circleMarkers[markerKey];
+    if (activeGlobeSession) globeMarkerRevision++;
   }
 }
 
@@ -11212,7 +11667,7 @@ function clearMarkerLayerGroups() {
 function createMarkerRenderState(zoomLevel) {
   return {
     livePlacement: createLivePlacementGrid(map, zoomLevel),
-    pruneOverlap: createMarkerOverlapPruner(map),
+    pruneOverlap: {ped:createMarkerOverlapPruner(map), car:createMarkerOverlapPruner(map)},
     zoom: zoomLevel,
   };
 }
@@ -11524,6 +11979,7 @@ function updateLiveLayerOnly(state, options) {
             marker.markerKey = markerKey;
             marker.layerGroupName = entry.layerName;
             circleMarkers[markerKey] = marker;
+            if (activeGlobeSession) globeMarkerRevision++;
             group.addLayer(marker);
           });
         }
@@ -11654,8 +12110,10 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
     if (!group) {
       return;
     }
-    if (markerLayerNames.includes(layerName)) m.trackType = layerName;
-    const markerKey = markerRenderKey(m);
+    // Preserve a measurement's actual transport when a mixed track belongs to multiple filters.
+    if (!m.trackType && markerLayerNames.includes(layerName)) m.trackType = layerName;
+    // Each enabled transport owns its cell; an aircraft must not replace a ground point.
+    const markerKey = layerName + ':' + markerRenderKey(m);
     const existing = circleMarkers[markerKey];
     if (m.aggregateKey && existing && existing.layerGroupName === layerName &&
         existing.sourceMarker && !markerWinsCell(m, existing.sourceMarker)) return;
@@ -11688,12 +12146,15 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
     marker.markerKey = markerKey;
     marker.layerGroupName = layerName;
     circleMarkers[markerKey] = marker;
+    if (activeGlobeSession) globeMarkerRevision++;
     group.addLayer(marker);
     if (m.speed >= 0) {
       attachTrackMarkerHitTarget(marker, m, group);
     }
-    if (m.speed >= 0 && markerRenderState.pruneOverlap) {
-      markerRenderState.pruneOverlap(markerKey, m.lat, m.lon, marker.options && marker.options.radius, m.doseRate);
+    // Aircraft can overlap in longitude/latitude while being kilometres apart vertically.
+    const prune = markerRenderState.pruneOverlap[layerName];
+    if (m.speed >= 0 && prune) {
+      prune(markerKey, m.lat, m.lon, marker.options && marker.options.radius, m.doseRate);
     }
   }
 
@@ -12021,6 +12482,7 @@ function updateMarkers(forceReload, retainTrackPreview){
   if (!retainTrackPreview) {
     for (const key in circleMarkers) removeMarkerByKey(key);
     circleMarkers = {};
+    if (activeGlobeSession) globeMarkerRevision++;
   }
   trackViewMarkers = [];
   trackViewMarkersReady = false;
@@ -13171,13 +13633,16 @@ function setBaseLayer(layerName) {
   }
   if (normalizedLayerName === 'Mapbox Satellite' && mapboxSatellite) {
     mapboxSatellite.addTo(map);
+    if (activeGlobeSession) activeGlobeSession.refreshStyle();
     return;
   }
   if (normalizedLayerName === 'Google Satellite') {
     googleSatellite.addTo(map);
+    if (activeGlobeSession) activeGlobeSession.refreshStyle();
     return;
   }
   osmLayer.addTo(map);
+  if (activeGlobeSession) activeGlobeSession.refreshStyle();
 }
 
 // markShortLinkFocusReady flips the readiness flag once the user keeps the

@@ -34,6 +34,8 @@ jobs:
         run: go test -count=1 -coverprofile=coverage.out ./...
       - name: Vet packages
         run: go vet ./...
+      - name: Verify MapLibre 3D pixels and independent filters
+        run: node scripts/test-globe.mjs
       - name: Upload coverage
         uses: coverallsapp/github-action@8d6379e14d29928660c4ba802d8e85393440b329 # v2
         with:
