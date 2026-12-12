@@ -3,6 +3,7 @@ package dem
 import (
 	"bytes"
 	"container/list"
+	"encoding/binary"
 	"errors"
 	"image"
 	"image/color"
@@ -18,6 +19,7 @@ const terrainSize = 128
 const terrainMinZoom = 7
 const terrainMaxZoom = 13
 const terrainCacheBytes = 8 << 20
+const terrainMaxRequests = 8
 
 type terrainTile struct{ z, x, y int }
 type terrainCacheEntry struct {
@@ -44,6 +46,7 @@ type terrainReply struct {
 // writes, downloader requests, or enrichment service calls are made here.
 func TerrainHandler(stop <-chan struct{}, directory string, model Model) http.Handler {
 	requests := make(chan terrainRequest)
+	pending := make(chan struct{}, terrainMaxRequests)
 	go serveTerrain(stop, requests, directory, model)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -54,6 +57,15 @@ func TerrainHandler(stop <-chan struct{}, directory string, model Model) http.Ha
 		key, valid := parseTerrainTile(r.URL.Path)
 		if !valid {
 			http.NotFound(w, r)
+			return
+		}
+		// Reject excess requests before allocating timers or waiting on the worker.
+		select {
+		case pending <- struct{}{}:
+			defer func() { <-pending }()
+		default:
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "terrain busy", http.StatusServiceUnavailable)
 			return
 		}
 		reply := make(chan terrainReply, 1)
@@ -152,8 +164,13 @@ func parseTerrainTile(path string) (terrainTile, bool) {
 }
 
 func terrarium(height float64) color.NRGBA {
-	v := int(math.Round(math.Max(0, math.Min(16777215, (height+32768)*256))))
-	return color.NRGBA{R: uint8(v >> 16), G: uint8(v >> 8), B: uint8(v), A: 255}
+	if math.IsNaN(height) {
+		height = 0
+	}
+	v := uint32(math.Round(math.Max(0, math.Min(16777215, (height+32768)*256))))
+	var encoded [4]byte
+	binary.BigEndian.PutUint32(encoded[:], v)
+	return color.NRGBA{R: encoded[1], G: encoded[2], B: encoded[3], A: 255}
 }
 
 func renderTerrain(stop, done <-chan struct{}, directory string, model Model, tile terrainTile, rasters *[]cachedTile) ([]byte, error) {
@@ -163,13 +180,13 @@ func renderTerrain(stop, done <-chan struct{}, directory string, model Model, ti
 	n := math.Exp2(float64(tile.z))
 	for y := 0; y < terrainSize; y++ {
 		if cancelled(stop, done) { return nil, errors.New("terrain request cancelled") }
+		v := (float64(tile.y)+(float64(y)+0.5)/terrainSize)/n
+		lat := math.Atan(math.Sinh(math.Pi*(1-2*v)))*180/math.Pi
 		for x := 0; x < terrainSize; x++ {
 			img.SetNRGBA(x, y, flat)
 			// Avoid scanning thousands of native DEM files for world-scale tiles.
 			if tile.z < terrainMinZoom { continue }
 			u := (float64(tile.x)+(float64(x)+0.5)/terrainSize)/n
-			v := (float64(tile.y)+(float64(y)+0.5)/terrainSize)/n
-			lat := math.Atan(math.Sinh(math.Pi*(1-2*v)))*180/math.Pi
 			name, row, column, ok := tilePosition(Point{Lat:lat, Lon:u*360-180}, model)
 			if ok {
 				groups[name] = append(groups[name], terrainPixel{x,y,row,column})
