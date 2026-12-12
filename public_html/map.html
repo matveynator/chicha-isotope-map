@@ -265,58 +265,20 @@ body, html {
         }
 
 
-        /* The native 3D view is created only on request. */
-        .globe-toggle-button, .pelora-globe-close {
-          border: 0; cursor: pointer; font-family: inherit; line-height: 1.2;
-          background: var(--map-ui-surface-strong); color: var(--map-ui-text);
+        /* Keep the original Leaflet controls in place above the native 3D surface. */
+        .pelora-globe-surface {
+          position: absolute; inset: 0; z-index: 750;
+          opacity: 0; pointer-events: none; background: #101b28;
         }
-        .leaflet-top.leaflet-left > .globe-toggle-control {
-          position: absolute; margin: 0;
-          top: var(--map-desktop-layer-stack-top);
-          left: calc(var(--map-ui-icon-size) + var(--map-left-stack-gap));
-          overflow: visible;
+        #map.pelora-globe-active > .pelora-globe-surface {
+          opacity: 1; pointer-events: auto;
         }
-        .globe-toggle-button {
-          width: var(--map-ui-icon-size); height: var(--map-ui-icon-size);
-          border: 1px solid var(--map-ui-border); border-radius: 50%;
-          box-shadow: var(--map-ui-shadow); font-size: 13px; font-weight: 600;
-        }
-        .globe-toggle-button:hover, .globe-toggle-button:focus-visible {
-          background: var(--control-bg-hover); outline: 2px solid var(--map-ui-accent);
-        }
-        .globe-toggle-button { display: grid; place-content: center; justify-items: center; gap: 0; }
-        .globe-toggle-button span { font-size: 9px; line-height: 1; }
-        @media (max-width: 767px) {
-          .leaflet-top.leaflet-left > .globe-toggle-control { display: none; }
-          :root[data-track-view='true'] .leaflet-top.leaflet-left > .globe-toggle-control {
-            display: block; top: var(--map-mobile-left-stack-top, 90px);
-          }
-          .mobile-dock-panel .globe-toggle-control.is-in-mobile-dock {
-            display: grid; grid-column: 4; grid-row: 1; place-items: center;
-          }
-          .mobile-dock-panel .globe-toggle-button {
-            width: 34px; height: 34px; box-shadow: none;
-          }
-          .mobile-dock-panel .globe-toggle-button svg { width: 19px; height: 19px; }
-          .mobile-dock-panel .globe-toggle-button span { font-size: 8px; }
-        }
-        .pelora-globe-dialog {
-          position: fixed; inset: 0; margin: 0; padding: 0; border: 0;
-          width: 100%; height: 100%; max-width: none; max-height: none;
-          background: #101b28; color: white; overflow: hidden;
-        }
-        .pelora-globe-surface { position: absolute; inset: 0; }
-        .pelora-globe-close {
-          position: absolute; top: max(12px, env(safe-area-inset-top)); left: max(12px, env(safe-area-inset-left));
-          width: 44px; height: 44px; border-radius: 10px; box-shadow: var(--map-ui-soft-shadow);
-          font-size: 14px; font-weight: 600;
-        }
+        #map.pelora-globe-active > .leaflet-map-pane { visibility: hidden; }
+        .pelora-globe-surface .maplibregl-popup-content { color: #1d2b36; }
         .pelora-globe-status {
-          position: absolute; left: 12px; bottom: max(32px, env(safe-area-inset-bottom));
-          padding: 6px 10px; max-width: calc(100% - 24px); border-radius: 8px;
-          background: rgba(16,27,40,.88); color: #fff; font-size: 12px; pointer-events: none;
+          position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+          overflow: hidden; clip-path: inset(50%); white-space: nowrap;
         }
-        .pelora-globe-dialog .maplibregl-popup-content { color: #1d2b36; }
 
         /* The raster layer is only a compatibility fallback when WebGL is unavailable. */
         .osm-raster-fallback-layer {
@@ -7522,84 +7484,90 @@ function renderDateSliderRange(minTs, maxTs) {
  * A pitched/globe Leaflet basemap would misalign its independent overlays.
  * Only create the second WebGL context while the experimental view is open.
  */
-function initializeGlobeControl(getStyle) {
-  const control = L.control({ position: 'topleft' });
-  control.onAdd = function() {
-    const container = L.DomUtil.create('div', 'leaflet-bar globe-toggle-control');
-    const button = L.DomUtil.create('button', 'globe-toggle-button', container);
-    button.type = 'button';
-    button.innerHTML = '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4.5" ry="9"/><path d="M3 12h18M5 6.5c4 2.5 10 2.5 14 0M5 17.5c4-2.5 10-2.5 14 0"/></svg><span aria-hidden="true">3D</span>';
-    button.setAttribute('aria-label', '3D');
-    button.setAttribute('aria-haspopup', 'dialog');
-    L.DomEvent.disableClickPropagation(container);
-    L.DomEvent.disableScrollPropagation(container);
-    button.addEventListener('click', function() { openMapLibreGlobe(getStyle, button); });
-    return container;
-  };
-  control.addTo(map);
+let activeGlobeSession = null;
+let globeStyleFactory = null;
+let globeUnavailable = false;
+
+// Aviation is the only mode switch; no additional buttons or modal dialogs.
+function syncAviationGlobe(state) {
+  if (!globeStyleFactory) return;
+  const enabled = !isTrackView && !!state.plane;
+  if (!enabled) {
+    globeUnavailable = false;
+    if (activeGlobeSession) activeGlobeSession.cleanup();
+    return;
+  }
+  if (!activeGlobeSession && !globeUnavailable) openMapLibreGlobe(globeStyleFactory);
 }
 
-let activeGlobeSession = null;
-function openMapLibreGlobe(getStyle, opener) {
+function openMapLibreGlobe(getStyle, camera) {
   if (activeGlobeSession) return;
-  const dialog = document.createElement('dialog');
-  dialog.className = 'pelora-globe-dialog';
-  dialog.setAttribute('aria-label', '3D');
+  const container = map.getContainer();
   const surface = document.createElement('div');
   surface.className = 'pelora-globe-surface';
-  const close = document.createElement('button');
-  close.type = 'button';
-  close.className = 'pelora-globe-close';
-  close.textContent = '2D';
-  close.setAttribute('aria-label', '2D');
   const status = document.createElement('div');
   status.className = 'pelora-globe-status';
   status.setAttribute('role', 'status');
   const russian = currentAppLocale().toLowerCase().startsWith('ru');
   const words = russian ? {
     loading: 'Загрузка 3D…', surface: 'Рельеф · воздушные измерения',
-    error: '3D недоступно. Вернитесь в 2D.', limited: 'выборка', unknown: 'без подтверждённой высоты', terrain: 'Рельеф доступен по покрытию DEM'
+    error: '3D недоступно. Используется обычная карта.', limited: 'выборка', unknown: 'без подтверждённой высоты', terrain: 'Рельеф доступен по покрытию DEM'
   } : {
     loading: 'Loading 3D…', surface: 'Terrain · elevated measurements',
-    error: '3D unavailable. Return to 2D.', limited: 'sample', unknown: 'no verified altitude', terrain: 'Terrain where DEM coverage exists'
+    error: '3D unavailable. Using the flat map.', limited: 'sample', unknown: 'no verified altitude', terrain: 'Terrain where DEM coverage exists'
   };
   status.textContent = words.loading;
-  dialog.append(surface, close, status);
-  document.body.appendChild(dialog);
+  container.append(surface, status);
+  // Do not pass MapLibre gestures to the hidden Leaflet map.
+  L.DomEvent.disableClickPropagation(surface);
+  L.DomEvent.disableScrollPropagation(surface);
+  ['pointerdown','pointerup','pointermove','touchmove','touchend','keydown','keyup','contextmenu'].forEach(function(type) {
+    surface.addEventListener(type, function(event) { event.stopPropagation(); });
+  });
 
-  const session = { dialog: dialog, native: null, timer: null, ready: false,
-    revision: -1, legend: null, popup: null, failed: false };
+  const session = { native: null, timer: null, ready: false, syncing: false,
+    revision: -1, legend: null, popup: null, failed: false, cleanup: cleanup };
   activeGlobeSession = session;
+  let themeObserver = null;
+  let styleKey = '';
   function current() { return activeGlobeSession === session; }
   function cleanup() {
     if (!current()) return;
     activeGlobeSession = null;
+    container.classList.remove('pelora-globe-active');
+    map.off('moveend', syncFromLeaflet);
+    map.off('baselayerchange', refreshStyle);
+    if (themeObserver) themeObserver.disconnect();
     if (session.timer !== null) clearInterval(session.timer);
     if (session.native) session.native.remove();
-    dialog.remove();
-    opener.focus();
+    surface.remove();
+    status.remove();
   }
   function fail(error) {
     if (!current() || session.failed) return;
     session.failed = true;
-    session.ready = false;
+    globeUnavailable = true;
     console.warn('MapLibre globe:', error);
-    status.textContent = words.error;
-    if (session.timer !== null) {
-      clearInterval(session.timer);
-      session.timer = null;
-    }
-    if (session.native) {
-      session.native.remove();
-      session.native = null;
-    }
-  }
-  close.addEventListener('click', function() { dialog.close(); });
-  dialog.addEventListener('close', cleanup, { once: true });
-  try { dialog.showModal(); } catch (error) {
     cleanup();
-    console.warn('MapLibre globe dialog:', error);
-    return;
+  }
+
+  // Retain camera pitch and bearing when a user changes the base map or theme.
+  function refreshStyle() {
+    if (!current() || !session.native || session.failed) return;
+    const next = JSON.stringify(getStyle());
+    if (next === styleKey) return;
+    const previous = { center:session.native.getCenter(), zoom:session.native.getZoom(),
+      pitch:session.native.getPitch(), bearing:session.native.getBearing() };
+    cleanup();
+    openMapLibreGlobe(getStyle, previous);
+  }
+  function syncFromLeaflet() {
+    if (!current() || !session.ready || session.syncing) return;
+    const center = map.getCenter();
+    session.syncing = true;
+    try {
+      session.native.jumpTo({center:[center.lng,center.lat], zoom:Math.max(0,map.getZoom()-1)});
+    } finally { session.syncing = false; }
   }
 
   // Reuse the filtered, already rendered markers; no duplicate radiation API.
@@ -7659,7 +7627,7 @@ function openMapLibreGlobe(getStyle, opener) {
   // Feed the existing viewport loader when the globe camera settles.
   // Do not interrupt a running playback just to move the experimental camera.
   function syncViewport() {
-    if (!current() || !session.ready || trackPlaybackActive || trackViewPlaybackActive) return;
+    if (!current() || !session.ready || session.syncing || trackPlaybackActive || trackViewPlaybackActive) return;
     const center = session.native.getCenter();
     const lat = Math.max(-85, Math.min(85, center.lat));
     const lon = ((center.lng + 180) % 360 + 360) % 360 - 180;
@@ -7667,7 +7635,9 @@ function openMapLibreGlobe(getStyle, opener) {
     const old = map.getCenter();
     const deltaLon = Math.abs(((old.lng - lon + 180) % 360 + 360) % 360 - 180);
     if (Math.abs(old.lat - lat) > 0.00001 || deltaLon > 0.00001 || map.getZoom() !== zoom) {
-      map.setView([lat, lon], zoom, { animate: false });
+      session.syncing = true;
+      try { map.setView([lat, lon], zoom, { animate: false }); }
+      finally { session.syncing = false; }
     }
   }
 
@@ -7676,11 +7646,13 @@ function openMapLibreGlobe(getStyle, opener) {
     if (!browserSupportsOSMVectorMap()) throw new Error('WebGL unavailable');
     const style = getStyle();
     if (!style) throw new Error('No map style');
+    styleKey = JSON.stringify(style);
     const center = map.getCenter();
     const native = new window.maplibregl.Map({
-      container: surface, style: style, center: [center.lng, center.lat],
-      zoom: Math.max(0, map.getZoom() - 1), pitch: map.getZoom() > 5 ? 50 : 0,
-      maxPitch: 80, renderWorldCopies: false
+      container: surface, style: style, center: camera ? camera.center : [center.lng, center.lat],
+      zoom: camera ? camera.zoom : Math.max(0, map.getZoom() - 1),
+      pitch: camera ? camera.pitch : 50, bearing: camera ? camera.bearing : 0,
+      maxPitch: 80, renderWorldCopies: false, attributionControl: false
     });
     session.native = native;
     native.on('error', function(event) {
@@ -7704,8 +7676,11 @@ function openMapLibreGlobe(getStyle, opener) {
             'circle-stroke-color':'#333333', 'circle-stroke-width':0.5}});
         session.airLayer = createGlobeAirLayer(native);
         native.addLayer(session.airLayer);
-        native.addControl(new window.maplibregl.NavigationControl({visualizePitch:true}), 'top-right');
         native.on('moveend', syncViewport);
+        map.on('moveend', syncFromLeaflet);
+        map.on('baselayerchange', refreshStyle);
+        themeObserver = new MutationObserver(refreshStyle);
+        themeObserver.observe(document.documentElement, {attributes:true, attributeFilter:['data-theme']});
         native.on('click', 'pelora-radiation-points', function(event) {
           const feature = event.features && event.features[0];
           if (!feature) return;
@@ -7721,6 +7696,7 @@ function openMapLibreGlobe(getStyle, opener) {
           session.popup = new window.maplibregl.Popup().setLngLat(feature.geometry.coordinates).setDOMContent(content).addTo(native);
         });
         session.ready = true;
+        container.classList.add('pelora-globe-active');
         refreshMarkers();
         session.timer = setInterval(refreshMarkers, 750);
         native.resize();
@@ -9241,7 +9217,7 @@ function initializeMobileControlDock() {
     if (panelName === 'layers') {
       const speedFilterNode = document.querySelector('.speed-filter-control');
       const layerNode = Array.from(document.querySelectorAll('.leaflet-control-layers:not(.speed-filter-control):not(.date-slider-box):not(.track-playback-control)')).slice(0, 1)[0] || null;
-      return [speedFilterNode, layerNode, document.querySelector('.globe-toggle-control')].filter(function(controlNode) { return Boolean(controlNode); });
+      return [speedFilterNode, layerNode].filter(function(controlNode) { return Boolean(controlNode); });
     }
     if (panelName === 'time') {
       const dateSliderNode = document.querySelector('.date-slider-box');
@@ -9882,7 +9858,7 @@ document.addEventListener('DOMContentLoaded', function () {
   refreshMapControlSelectedStates();
   initializeBaseLayerToggleButton();
   refreshBaseLayerToggleIcon();
-  initializeGlobeControl(function() {
+  globeStyleFactory = function() {
     const satellite = map.hasLayer(googleSatellite) ? {url: googleSat, attribution: '© Google'} :
       (mapboxSatellite && map.hasLayer(mapboxSatellite) ? {url: mapboxSat, attribution: '© Mapbox'} : null);
     if (satellite) return {version:8, sources:{satellite:{type:'raster', tiles:[satellite.url],
@@ -9891,7 +9867,7 @@ document.addEventListener('DOMContentLoaded', function () {
     return osmLayer._selectedStyleURL() || {version:8, sources:{osm:{type:'raster',tiles:[osmRasterTileURL],
       tileSize:256, maxzoom:18, attribution:osmAttributionHTML}},
       layers:[{id:'osm',type:'raster',source:'osm'}]};
-  });
+  };
 
   // Add custom attribution links that open informative popups
   map.attributionControl.addAttribution(
@@ -10045,6 +10021,7 @@ document.addEventListener('DOMContentLoaded', function () {
             state.car   = div.querySelector('#sfCar').checked;
             state.ped   = div.querySelector('#sfPed').checked;
             saveSpeedFilterState(state);   // remember choice
+            syncAviationGlobe(state);
             if (shouldOnlyToggleLive(prevState, state)) {
               updateLiveLayerOnly(state);  // refresh only realtime markers
             } else {
@@ -10075,7 +10052,8 @@ document.addEventListener('DOMContentLoaded', function () {
 
 
   // Call it
-  createSpeedFilterControls();   
+  createSpeedFilterControls();
+  syncAviationGlobe(loadSpeedFilterState());
   createDateRangeSlider();
   watchDateSliderWidthToSpeedFilter();
 
@@ -11428,6 +11406,7 @@ function markerLayerEnabled(name, state) {
 }
 
 function syncMarkerLayerVisibility(state) {
+  if (activeGlobeSession) globeMarkerRevision++;
   if (!markerLayerGroups || !map) {
     return;
   }
@@ -13541,13 +13520,16 @@ function setBaseLayer(layerName) {
   }
   if (normalizedLayerName === 'Mapbox Satellite' && mapboxSatellite) {
     mapboxSatellite.addTo(map);
+    if (activeGlobeSession) map.fire('baselayerchange');
     return;
   }
   if (normalizedLayerName === 'Google Satellite') {
     googleSatellite.addTo(map);
+    if (activeGlobeSession) map.fire('baselayerchange');
     return;
   }
   osmLayer.addTo(map);
+  if (activeGlobeSession) map.fire('baselayerchange');
 }
 
 // markShortLinkFocusReady flips the readiness flag once the user keeps the
