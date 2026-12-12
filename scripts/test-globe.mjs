@@ -17,7 +17,7 @@ const mode=section('function globeFilterKey(', 'function openMapLibreGlobe(');
 const layer=section('function globeAirHeight(', 'function browserSupportsOSMVectorMap(');
 
 function filterTests() {
-  let globeStyleFactory=()=>{},globeUnavailable=false,activeGlobeSession=null;
+  let globeStyleFactory=()=>{},globeUnavailable=false,globeErrorNotice=null,activeGlobeSession=null;
   let opened=0,closed=0,updates=0;
   function markerLayerEnabled(name,state){return !!state[name];}
   function openMapLibreGlobe(){
