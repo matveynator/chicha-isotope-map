@@ -2177,6 +2177,11 @@ body, html {
           line-height: 1.25;
         }
 
+        .track-marker-date-value,
+        .track-marker-speed-value {
+          font-weight: 700;
+        }
+
         .marker-detector-row {
           display: flex;
           flex-wrap: wrap;
@@ -10819,7 +10824,7 @@ function renderMarkerDetector(detectorName, trackID, clickable, labelKey) {
     const markerMonthYear = formatMarkerMonthYear(marker.date);
     const markerDateBlock = markerMonthYear
       ? `<span class="track-marker-row-icon" aria-hidden="true">${buildTrackBubbleIcon('calendar')}</span>
-          <div class="track-marker-row-text">${markerDateLabel()}: ${escapeHtml(markerMonthYear)}</div>`
+          <div class="track-marker-row-text">${markerDateLabel()}: <strong class="track-marker-date-value">${escapeHtml(markerMonthYear)}</strong></div>`
       : '';
     const qualitativeSpectrum = marker.radiation ? String(marker.radiation).trim() : '';
     const qualitativeBlock = qualitativeSpectrum
@@ -10850,7 +10855,7 @@ function renderMarkerDetector(detectorName, trackID, clickable, labelKey) {
             <div class="track-marker-motion">
               ${markerDateBlock}
               <span class="track-marker-row-icon" aria-hidden="true">${buildTrackBubbleIcon('speed')}</span>
-              <div class="track-marker-row-text">${translate('speed')}: ${escapeHtml(speedText)}</div>
+              <div class="track-marker-row-text">${translate('speed')}: <strong class="track-marker-speed-value">${escapeHtml(speedText)}</strong></div>
             </div>
             ${altitudeBlock}
           </div>
