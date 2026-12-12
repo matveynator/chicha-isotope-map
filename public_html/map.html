@@ -7526,7 +7526,7 @@ function openMapLibreGlobe(getStyle, camera) {
   });
 
   const session = { native: null, timer: null, ready: false, syncing: false,
-    revision: -1, legend: null, popup: null, failed: false, cleanup: cleanup };
+    revision: -1, legend: null, popup: null, failed: false, cleanup: cleanup, refreshStyle: refreshStyle };
   activeGlobeSession = session;
   let themeObserver = null;
   let styleKey = '';
@@ -13520,16 +13520,16 @@ function setBaseLayer(layerName) {
   }
   if (normalizedLayerName === 'Mapbox Satellite' && mapboxSatellite) {
     mapboxSatellite.addTo(map);
-    if (activeGlobeSession) map.fire('baselayerchange');
+    if (activeGlobeSession) activeGlobeSession.refreshStyle();
     return;
   }
   if (normalizedLayerName === 'Google Satellite') {
     googleSatellite.addTo(map);
-    if (activeGlobeSession) map.fire('baselayerchange');
+    if (activeGlobeSession) activeGlobeSession.refreshStyle();
     return;
   }
   osmLayer.addTo(map);
-  if (activeGlobeSession) map.fire('baselayerchange');
+  if (activeGlobeSession) activeGlobeSession.refreshStyle();
 }
 
 // markShortLinkFocusReady flips the readiness flag once the user keeps the
