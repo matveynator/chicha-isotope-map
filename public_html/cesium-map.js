@@ -57,14 +57,14 @@ function createPeloraCesiumScene(container, options) {
     }
     return false;
   }
+  // The application displays engine and imagery attribution in its map controls.
+  CesiumAPI.CreditDisplay.cesiumCredit = new CesiumAPI.Credit('');
   const widget = new CesiumAPI.CesiumWidget(container, {
     baseLayer: false, terrainProvider: terrain, skyBox: false, skyAtmosphere: false,
     scene3DOnly: true, requestRenderMode: true, maximumRenderTimeChange: Infinity,
     showRenderLoopErrors: false, msaaSamples: 1
   });
   const scene = widget.scene;
-  // Cesium's default ion credit belongs to the default imagery provider, which
-  // is disabled. Attribution is supplied by the actual imagery provider.
   scene.globe.depthTestAgainstTerrain = true;
   const latestBatches = new Map();
   const batchesByLayer = new Map();
@@ -94,8 +94,7 @@ function createPeloraCesiumScene(container, options) {
   function setImagery(layer) {
     if (imagery) scene.imageryLayers.remove(imagery);
     imagery = scene.imageryLayers.addImageryProvider(new CesiumAPI.UrlTemplateImageryProvider({
-      url: layer.url, maximumLevel: layer.maximumLevel,
-      credit: new CesiumAPI.Credit(layer.attribution)
+      url: layer.url, maximumLevel: layer.maximumLevel
     }));
     scene.requestRender();
   }

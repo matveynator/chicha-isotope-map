@@ -7529,7 +7529,9 @@ function stopSpatialMap() {
     }
     return;
   }
+  if (session.layer) map.attributionControl.removeAttribution(spatialImagery[session.layer].attribution);
   spatialMapSession = null;
+  updateMapAttributionPrefix();
   session.view.destroy();
   session.surface.remove();
   map.setView = session.flatSetView;
@@ -7603,13 +7605,14 @@ function syncSpatialMap(enabled) {
     }
     const handlers = map._handlers.filter(handler => handler.enabled());
     handlers.forEach(handler => handler.disable());
-    spatialMapSession = {surface, layer, view, flatSetView, handlers};
+    spatialMapSession = {surface, layer: null, view, flatSetView, handlers};
+    updateMapAttributionPrefix();
     map.setView = function(center, zoom, options) {
       const result = flatSetView.call(map, center, zoom, options);
       if (spatialMapSession) view.setView(map.getCenter(), map.getZoom());
       return result;
     };
-    view.setImagery(spatialImagery[layer]);
+    setBaseLayer(layer);
     view.setView(map.getCenter(), map.getZoom());
     transferMarkerGraphics();
     syncMarkerLayerVisibility(loadSpeedFilterState());
@@ -7620,6 +7623,15 @@ function syncSpatialMap(enabled) {
   }).catch(function(error) {
     if (generation === spatialMapGeneration) spatialMapFailed(error);
   });
+}
+
+function updateMapAttributionPrefix() {
+  if (!map.attributionControl) return;
+  const projectCredit = '<a href="https://matveynator.github.io/chicha-isotope-map" target="_blank" rel="noopener noreferrer">chicha</a>';
+  const leafletCredit = '<a href="https://leafletjs.com" target="_blank" rel="noopener noreferrer">Leaflet</a>';
+  const cesiumCredit = '<a href="https://cesium.com/platform/cesiumjs/" target="_blank" rel="noopener noreferrer">Cesium</a>';
+  const prefix = projectCredit + ' | ' + leafletCredit + (spatialMapSession ? ' | ' + cesiumCredit : '');
+  map.attributionControl.setPrefix(prefix);
 }
 
 let dateSliderAssets;
@@ -9693,15 +9705,7 @@ document.addEventListener('DOMContentLoaded', function () {
     layers: spatialInitialLayer ? [] : [startLayer],
   });
 
-  // Keep the attribution prefix short so Chicha appears before Leaflet and tiles.
-  if (map.attributionControl) {
-    // Pin the short attribution link to the canonical repository even if branding overrides the logo link.
-    var chichaHref = 'https://matveynator.github.io/chicha-isotope-map';
-    map.attributionControl.setPrefix(
-      '<a href=\"' + chichaHref + '\" target=\"_blank\" rel=\"noopener noreferrer\">chicha</a> | ' +
-      '<a href=\"https://leafletjs.com\" target=\"_blank\" rel=\"noopener noreferrer\">Leaflet</a>'
-    );
-  }
+  updateMapAttributionPrefix();
 
   // Layer control
   var baseLayers = {
@@ -13367,7 +13371,11 @@ function setBaseLayer(layerName) {
   }
   if (spatialMapSession) {
     const layer = spatialImagery[normalizedLayerName] ? normalizedLayerName : 'OpenStreetMap';
+    const previousLayer = spatialMapSession.layer;
+    if (previousLayer === layer) return;
+    if (previousLayer) map.attributionControl.removeAttribution(spatialImagery[previousLayer].attribution);
     spatialMapSession.layer = layer;
+    map.attributionControl.addAttribution(spatialImagery[layer].attribution);
     spatialMapSession.view.setImagery(spatialImagery[layer]);
     return;
   }

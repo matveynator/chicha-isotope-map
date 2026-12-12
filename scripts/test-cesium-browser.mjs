@@ -68,6 +68,8 @@ try {
   await open('speed=ped,car');
   await until('Object.keys(circleMarkers).length > 0','No ground measurements');
   assert.equal(await run('typeof Cesium'), 'undefined', '2D loaded Cesium');
+  const cesiumCredit = '.leaflet-control-attribution a[href*="cesium.com"]';
+  assert.equal(await run(`document.querySelector(${JSON.stringify(cesiumCredit)}) === null`),true);
   assert.equal(await run('performance.getEntriesByType("resource").some(r=>r.name.includes("/api/cesium-terrain/"))'),false);
   const combinations = [3,7,5,4,6,2,0,1];
   for (const mask of combinations) {
@@ -85,10 +87,19 @@ try {
       assert.equal(await run('map._handlers.filter(handler=>handler.enabled()).length'),0);
     }
   }
+  assert.equal(await run(`document.querySelector(${JSON.stringify(cesiumCredit)}) === null`),true);
   await open('speed=plane');
   await until(`window.testCesiumScene && !testCesiumScene.isDestroyed() &&
     Object.values(circleMarkers).some(m=>Number.isFinite(m.sourceMarker?.ellipsoidHeight))`,
     'Direct URL did not load a physical flight height');
+  assert(await run(`(() => {
+    const cesium = document.querySelector(${JSON.stringify(cesiumCredit)});
+    const leaflet = document.querySelector('.leaflet-control-attribution a[href*="leafletjs.com"]');
+    return cesium?.textContent === 'Cesium' && cesium.previousElementSibling === leaflet &&
+      getComputedStyle(cesium).font === getComputedStyle(leaflet).font &&
+      cesium.parentElement.textContent.includes('OpenStreetMap') &&
+      !document.querySelector('.cesium-widget-credits img');
+  })()`), '3D credits should use the existing attribution row');
   await until('window.testCesiumPoints && [...testCesiumPoints.values()].some(point=>Cesium.Cartographic.fromCartesian(point.position).height>1100)',
     'The renderer did not use the aircraft altitude');
   await until('performance.getEntriesByType("resource").some(r=>r.name.includes("/api/cesium-terrain/"))',
