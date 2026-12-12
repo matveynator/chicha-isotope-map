@@ -71,6 +71,7 @@ body, html {
         /* Color and typography variables adapt to system theme */
         :root {
           --overlay-bg: rgba(255, 255, 255, 0.78);
+          --track-marker-bubble-bg: #ffffff;
           --progress-bg: #ffffff;
           --progress-color: #333333;
           --progress-bar-bg: #f4f4f4;
@@ -1853,7 +1854,6 @@ body, html {
           margin: 2px 0;
         }
 
-        .leaflet-tooltip.track-marker-tooltip,
         .leaflet-popup.track-marker-popup .leaflet-popup-content-wrapper {
           background: transparent;
           border: 0;
@@ -1862,14 +1862,36 @@ body, html {
         }
 
         .leaflet-tooltip.track-marker-tooltip {
+          background: var(--track-marker-bubble-bg);
+          border: 0;
+          box-shadow: none;
           min-inline-size: 0;
           max-width: none;
+          padding: 0;
         }
 
         .leaflet-popup.track-marker-popup .leaflet-popup-content {
           max-width: none;
           margin: 0;
           width: auto !important;
+        }
+
+        .leaflet-popup.live-marker-popup .leaflet-popup-content-wrapper {
+          background: transparent;
+          border: 0;
+          box-shadow: none;
+          padding: 0;
+        }
+
+        .leaflet-popup.live-marker-popup .leaflet-popup-content {
+          min-inline-size: var(--tooltip-min);
+          max-width: var(--tooltip-max);
+          margin: 0;
+          width: auto !important;
+        }
+
+        .leaflet-popup.live-marker-popup .leaflet-popup-tip {
+          background: var(--modal-bg);
         }
 
         .leaflet-popup.track-marker-popup .leaflet-popup-tip {
@@ -1879,7 +1901,6 @@ body, html {
         }
 
         :root[data-theme='dark'] .leaflet-popup.track-marker-popup .leaflet-popup-tip {
-          background: rgba(11, 18, 22, 0.78);
           border-color: rgba(255, 255, 255, 0.18);
         }
 
@@ -1919,12 +1940,19 @@ body, html {
           background: rgba(28, 39, 45, 0.9);
         }
 
+        :root[data-theme='dark'] {
+          --track-marker-bubble-bg: #0b1216;
+        }
+
         .track-marker-bubble {
+          --track-marker-dose-number-size: 22.2px;
+          --track-marker-status-font-size: 17.25px;
+          --track-marker-hazard-dose-number-size: 11px;
+          --track-marker-reading-block-gap: 7.33px;
           --marker-level-color: #2fa344;
           --track-marker-text: #263142;
           --track-marker-muted: rgba(38, 49, 66, 0.76);
           --track-marker-soft-line: rgba(38, 49, 66, 0.14);
-          --track-marker-bubble-bg: rgba(255, 255, 255, 0.88);
           --track-marker-bubble-border: rgba(255, 255, 255, 0.72);
           --track-marker-close-bg: rgba(255, 255, 255, 0.76);
           --track-marker-close-bg-hover: rgba(255, 255, 255, 0.96);
@@ -1958,7 +1986,6 @@ body, html {
           --track-marker-text: rgba(255, 255, 255, 0.92);
           --track-marker-muted: rgba(255, 255, 255, 0.72);
           --track-marker-soft-line: rgba(255, 255, 255, 0.16);
-          --track-marker-bubble-bg: rgba(11, 18, 22, 0.78);
           --track-marker-bubble-border: rgba(255, 255, 255, 0.18);
           --track-marker-close-bg: rgba(11, 18, 22, 0.62);
           --track-marker-close-bg-hover: rgba(28, 39, 45, 0.9);
@@ -1974,9 +2001,9 @@ body, html {
         }
 
         .track-marker-label {
-          margin: 0 0 1px;
+          margin: 0;
           font-size: 7px;
-          line-height: 1.2;
+          line-height: 1;
           color: var(--track-marker-muted);
         }
 
@@ -1992,27 +2019,43 @@ body, html {
         .track-marker-secondary {
           margin-top: 0;
           white-space: nowrap;
-          font-size: 12px;
+          font-size: 11px;
           font-weight: 400;
           line-height: 1.04;
           color: var(--track-marker-text);
         }
 
         .track-marker-dose-number {
-          font-size: 1.15em;
+          font-size: var(--track-marker-dose-number-size);
           font-weight: 700;
+        }
+
+        .track-marker-secondary .track-marker-dose-number {
+          font-size: var(--track-marker-hazard-dose-number-size);
         }
 
         .track-marker-dose-unit {
           font-weight: 400;
         }
 
+        .track-marker-primary .track-marker-dose-unit {
+          font-size: var(--track-marker-hazard-dose-number-size);
+        }
+
         .track-marker-hazard-label {
-          margin-top: 5px;
+          margin-top: var(--track-marker-reading-block-gap);
+        }
+
+        .leaflet-popup.track-marker-popup .track-marker-label {
+          margin: 0;
+        }
+
+        .leaflet-popup.track-marker-popup .track-marker-hazard-label {
+          margin-top: var(--track-marker-reading-block-gap);
         }
 
         .track-marker-limit {
-          margin-top: 3px;
+          margin-top: 0;
           font-size: 7px;
           line-height: 1.3;
           color: var(--track-marker-muted);
@@ -2025,11 +2068,11 @@ body, html {
           gap: 3px;
           margin-top: 6px;
           padding: 4px 5px;
-          border: 1px solid color-mix(in srgb, var(--marker-level-color) 34%, transparent);
+          border: 1px solid color-mix(in srgb, var(--marker-level-color) 50%, transparent);
           border-radius: 999px;
-          background: color-mix(in srgb, var(--marker-level-color) 13%, transparent);
+          background: color-mix(in srgb, var(--marker-level-color) 20%, transparent);
           color: var(--marker-level-color);
-          font-size: 9px;
+          font-size: var(--track-marker-status-font-size);
           font-weight: 700;
           line-height: 1;
           text-decoration: none;
@@ -2041,7 +2084,7 @@ body, html {
           height: 4px;
           border-radius: 50%;
           background: var(--marker-level-color);
-          box-shadow: 0 0 5px color-mix(in srgb, var(--marker-level-color) 52%, transparent);
+          box-shadow: 0 0 5px color-mix(in srgb, var(--marker-level-color) 60%, transparent);
         }
 
         .track-marker-symbol {
@@ -2051,13 +2094,13 @@ body, html {
           align-items: center;
           justify-content: center;
           align-self: center;
-          width: min(100%, 60px);
-          height: 60px;
+          width: min(100%, 75px);
+          height: 75px;
           margin-top: 10px;
           color: var(--marker-level-color);
-          font-size: 54px;
+          font-size: 67.5px;
           line-height: 1;
-          text-shadow: 0 0 6px color-mix(in srgb, var(--marker-level-color) 18%, transparent);
+          text-shadow: 0 0 6px color-mix(in srgb, var(--marker-level-color) 28%, transparent);
         }
 
         .track-marker-symbol svg {
@@ -2134,6 +2177,11 @@ body, html {
           line-height: 1.25;
         }
 
+        .track-marker-date-value,
+        .track-marker-speed-value {
+          font-weight: 700;
+        }
+
         .marker-detector-row {
           display: flex;
           flex-wrap: wrap;
@@ -2143,8 +2191,13 @@ body, html {
         }
 
         .track-marker-footer .marker-detector-row {
+          flex-wrap: nowrap;
           color: var(--track-marker-text);
           font-size: 9px;
+        }
+
+        .track-marker-footer .marker-detector-identity {
+          flex: 1 1 0;
         }
 
         .marker-detector-identity {
@@ -2199,6 +2252,20 @@ body, html {
           line-height: 1.15;
           text-decoration: none;
           overflow-wrap: anywhere;
+        }
+
+        .track-marker-footer .marker-detector-row a.marker-detector-store {
+          flex: 0 1 auto;
+          min-inline-size: 0;
+          white-space: nowrap;
+          overflow: hidden;
+        }
+
+        .track-marker-footer .marker-detector-row a.marker-detector-store bdi {
+          min-inline-size: 0;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
         }
 
         .marker-detector-row a:focus-visible {
@@ -2326,6 +2393,10 @@ body, html {
 
         @media (max-width: 480px) {
           .track-marker-bubble {
+            --track-marker-dose-number-size: 19.2px;
+            --track-marker-status-font-size: 14.95px;
+            --track-marker-hazard-dose-number-size: 10px;
+            --track-marker-reading-block-gap: 6.67px;
             grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
             gap: 3px;
             padding: 6px 6px 6px 8px;
@@ -2337,14 +2408,14 @@ body, html {
           }
 
           .track-marker-secondary {
-            font-size: 11px;
+            font-size: 10px;
           }
 
           .track-marker-symbol {
-            width: min(100%, 48px);
-            height: 48px;
+            width: min(100%, 60px);
+            height: 60px;
             margin-top: 10px;
-            font-size: 43px;
+            font-size: 53.75px;
           }
 
           .track-marker-footer {
@@ -7789,7 +7860,7 @@ function renderTrackViewMarker(marker, zoomLevel, index) {
     })
     .addTo(map)
     .bindTooltip(() => getTooltipContent(marker), { direction:'top', className:'custom-tooltip', offset:[0,-8], interactive:true })
-    .bindPopup(getPopupContent(marker));
+    .bindPopup(getPopupContent(marker), { className: 'live-marker-popup' });
   } else {
     rendered = createDoseMarkerWithContrastOutline(marker.lat, marker.lon, marker.doseRate, marker.speed, zoomLevel)
     .addTo(map)
@@ -10753,7 +10824,7 @@ function renderMarkerDetector(detectorName, trackID, clickable, labelKey) {
     const markerMonthYear = formatMarkerMonthYear(marker.date);
     const markerDateBlock = markerMonthYear
       ? `<span class="track-marker-row-icon" aria-hidden="true">${buildTrackBubbleIcon('calendar')}</span>
-          <div class="track-marker-row-text">${markerDateLabel()}: ${escapeHtml(markerMonthYear)}</div>`
+          <div class="track-marker-row-text">${markerDateLabel()}: <strong class="track-marker-date-value">${escapeHtml(markerMonthYear)}</strong></div>`
       : '';
     const qualitativeSpectrum = marker.radiation ? String(marker.radiation).trim() : '';
     const qualitativeBlock = qualitativeSpectrum
@@ -10784,7 +10855,7 @@ function renderMarkerDetector(detectorName, trackID, clickable, labelKey) {
             <div class="track-marker-motion">
               ${markerDateBlock}
               <span class="track-marker-row-icon" aria-hidden="true">${buildTrackBubbleIcon('speed')}</span>
-              <div class="track-marker-row-text">${translate('speed')}: ${escapeHtml(speedText)}</div>
+              <div class="track-marker-row-text">${translate('speed')}: <strong class="track-marker-speed-value">${escapeHtml(speedText)}</strong></div>
             </div>
             ${altitudeBlock}
           </div>
@@ -11441,7 +11512,7 @@ function updateLiveLayerOnly(state, options) {
               icon: L.divIcon({className:'', html: icon.html, iconSize:[icon.size, icon.size], iconAnchor:[icon.radius, icon.radius]})
             })
             .bindTooltip(() => getTooltipContent(entry.marker), { direction:'top', className:'custom-tooltip', offset:[0,-8], interactive:true })
-            .bindPopup(getPopupContent(entry.marker));
+            .bindPopup(getPopupContent(entry.marker), { className: 'live-marker-popup' });
             marker.doseRate = entry.marker.doseRate;
             marker.date = entry.marker.date;
             marker.isRealtime = true;
@@ -11600,7 +11671,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
         icon: L.divIcon({className:'', html: icon.html, iconSize:[icon.size, icon.size], iconAnchor:[icon.radius, icon.radius]})
       })
       .bindTooltip(() => getTooltipContent(m), { direction:'top', className:'custom-tooltip', offset:[0,-8], interactive:true })
-      .bindPopup(getPopupContent(m));
+      .bindPopup(getPopupContent(m), { className: 'live-marker-popup' });
     } else {
       marker = createDoseMarkerWithContrastOutline(m.lat, m.lon, m.doseRate, m.speed, zoom)
       .bindTooltip(() => getTooltipContent(m), { direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true });
