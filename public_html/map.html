@@ -7491,7 +7491,7 @@ let globeUnavailable = false;
 // Aviation is the only mode switch; no additional buttons or modal dialogs.
 function syncAviationGlobe(state) {
   if (!globeStyleFactory) return;
-  const enabled = !isTrackView && !!state.plane;
+  const enabled = !!state.plane;
   if (!enabled) {
     globeUnavailable = false;
     if (activeGlobeSession) activeGlobeSession.cleanup();
