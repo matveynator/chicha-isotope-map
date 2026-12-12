@@ -10027,6 +10027,12 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 		<-downloadDone
 	}()
 
+	terrainDirectory, terrainErr := dem.Directory(*desktopMode, config.DEMModel)
+	if terrainErr != nil {
+		log.Printf("terrain: %v", terrainErr)
+	} else {
+		http.Handle("/api/terrain/", dem.TerrainHandler(terrainDirectory, config.DEMModel))
+	}
 	http.Handle("/ws/environment", websocketEnvironmentHandler(db))
 	http.HandleFunc("/get_markers", getMarkersHandler)
 	http.HandleFunc("/stream_playback", streamPlaybackHandler)
