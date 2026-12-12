@@ -270,7 +270,25 @@ body, html {
           border: 0; cursor: pointer; font-family: inherit; line-height: 1.2;
           background: var(--map-ui-surface-strong); color: var(--map-ui-text);
         }
-        .globe-toggle-button { width: 34px; height: 34px; font-size: 13px; font-weight: 600; }
+        .leaflet-top.leaflet-left > .globe-toggle-control {
+          position: absolute; margin: 0;
+          top: var(--map-desktop-layer-stack-top);
+          left: calc(var(--map-ui-icon-size) + var(--map-left-stack-gap));
+          overflow: visible;
+        }
+        .globe-toggle-button {
+          width: var(--map-ui-icon-size); height: var(--map-ui-icon-size);
+          border: 1px solid var(--map-ui-border); border-radius: 50%;
+          box-shadow: var(--map-ui-shadow); font-size: 13px; font-weight: 600;
+        }
+        .globe-toggle-button:hover, .globe-toggle-button:focus-visible {
+          background: var(--control-bg-hover); outline: 2px solid var(--map-ui-accent);
+        }
+        @media (max-width: 767px) {
+          .leaflet-top.leaflet-left > .globe-toggle-control {
+            top: var(--map-mobile-left-stack-top, 90px);
+          }
+        }
         .pelora-globe-dialog {
           position: fixed; inset: 0; margin: 0; padding: 0; border: 0;
           width: 100%; height: 100%; max-width: none; max-height: none;
