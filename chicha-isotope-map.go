@@ -7581,7 +7581,8 @@ func cesiumLibraryHandler(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 	defer plain.Close()
-	_, _ = io.Copy(writer, plain)
+	// The embedded distribution is smaller than this limit, including its license banner.
+	_, _ = io.CopyN(writer, plain, 8<<20)
 }
 
 // licenseHandler serves the embedded license documents even in offline mode.
