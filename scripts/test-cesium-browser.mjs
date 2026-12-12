@@ -1,0 +1,132 @@
+import {spawn} from 'node:child_process';
+import {mkdtemp,readFile,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import assert from 'node:assert/strict';
+const delay = ms => new Promise(resolve => setTimeout(resolve,ms));
+const dir = await mkdtemp(join(tmpdir(),'pelora-cesium-cdp-'));
+const chrome = spawn(process.env.CHROME_BIN || 'google-chrome',
+  ['--headless','--no-sandbox','--disable-dev-shm-usage','--enable-unsafe-swiftshader','--use-angle=swiftshader','--remote-debugging-port=0','--window-size=960,720','--user-data-dir='+dir,'about:blank'],{stdio:'ignore'});
+let socket;
+try {
+  let port;
+  for(let i=0;i<120&&!port;i++){
+    try {port=(await readFile(join(dir,'DevToolsActivePort'),'utf8')).split('\n')[0]} catch {await delay(100)}
+  }
+  assert(port,'Chrome CDP not available');
+  const pages=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json();
+  socket=new WebSocket(pages.find(page=>page.type==='page').webSocketDebuggerUrl);
+  await new Promise((resolve,reject)=>{socket.onopen=resolve;socket.onerror=reject;});
+  let sequence=0;
+  const waiting=new Map(), errors=[], failed=[];
+  socket.onmessage=function(event){
+    const reply=JSON.parse(event.data), resolve=waiting.get(reply.id);
+    if(resolve){waiting.delete(reply.id);resolve(reply.result||reply.error);}
+    if(reply.method==='Runtime.exceptionThrown') errors.push(reply.params.exceptionDetails.exception?.description);
+    if(reply.method==='Runtime.consoleAPICalled' && reply.params.type==='error') errors.push(reply.params.args.map(a=>a.description||a.value).join(' '));
+    if(reply.method==='Network.responseReceived' && reply.params.response.status>=400 && reply.params.response.url.includes('127.0.0.1'))failed.push(reply.params.response.url+': '+reply.params.response.status);
+  };
+  const call=(method,params={})=>new Promise(resolve=>{const id=++sequence;waiting.set(id,resolve);socket.send(JSON.stringify({id,method,params}));});
+  const run=async expression=>{
+    const response=await call('Runtime.evaluate',{expression,returnByValue:true});
+    return response.result?.value;
+  }
+  async function until(expression,message,timeout=14000){
+    const ends=Date.now()+timeout;
+    do {const result=await run(expression);if(result)return result;await delay(40);} while(Date.now()<ends);
+    throw new Error(message+'; '+JSON.stringify({errors,failed}));
+  }
+  await call('Runtime.enable');
+  await call('Network.enable');
+  await call('Page.enable');
+  await call('Network.setBlockedURLs',{urls:['https://*']});
+  await call('Page.addScriptToEvaluateOnNewDocument',{source:`
+    document.addEventListener('load', function(event) {
+      if (!event.target.src?.includes('/static/Cesium.js')) return;
+      const render = Cesium.Scene.prototype.render;
+      Cesium.Scene.prototype.render = function(time) {
+        window.testCesiumScene = this;
+        return render.call(this, time);
+      };
+      const add = Cesium.PointPrimitiveCollection.prototype.add;
+      Cesium.PointPrimitiveCollection.prototype.add = function(options) {
+        const point = add.call(this, options);
+        window.testCesiumPoints ||= new Map();
+        window.testCesiumPoints.set(options.id.sourceMarker.id, point);
+        return point;
+      };
+    }, true);
+  `});
+  const origin=process.argv[2];
+  assert(origin, 'Expected application URL');
+  const bounds='&minLat=49.39&maxLat=49.44&minLon=14.39&maxLon=14.45&zoom=13';
+  async function open(query) {
+    const previousOrigin = await run('performance.timeOrigin');
+    await call('Page.navigate',{url:origin+'/?'+query+bounds});
+    await until(`performance.timeOrigin !== ${previousOrigin} && document.querySelector("#sfPlane") !== null`,'Map controls missing');
+  }
+  await open('speed=ped,car');
+  await until('Object.keys(circleMarkers).length > 0','No ground measurements');
+  assert.equal(await run('typeof Cesium'), 'undefined', '2D loaded Cesium');
+  assert.equal(await run('performance.getEntriesByType("resource").some(r=>r.name.includes("/api/cesium-terrain/"))'),false);
+  const combinations = [3,7,5,4,6,2,0,1];
+  for (const mask of combinations) {
+    await run(`[["#sfPed",1],["#sfCar",2],["#sfPlane",4]].forEach(([selector,bit])=>{
+      const checkbox=document.querySelector(selector);
+      if(checkbox.checked!==Boolean(${mask}&bit)) checkbox.click();
+    })`);
+    await until(`Boolean(spatialMapSession)===Boolean(${mask}&4) &&
+      Boolean(document.querySelector(".cesium-widget canvas"))===Boolean(${mask}&4)`,'Wrong scene for filter mask '+mask);
+    if (mask & 4) {
+      await until('window.testCesiumScene && !testCesiumScene.isDestroyed()','Cesium failed to render');
+      if(mask===7) await run('window.firstScene=spatialMapSession');
+      assert(await run('spatialMapSession===firstScene'),'Ground filter recreated Cesium');
+      assert.equal(await run('document.querySelectorAll(".leaflet-tile-pane img,.leaflet-overlay-pane canvas").length'),0);
+      assert.equal(await run('map._handlers.filter(handler=>handler.enabled()).length'),0);
+    }
+  }
+  await open('speed=plane');
+  await until(`window.testCesiumScene && !testCesiumScene.isDestroyed() &&
+    Object.values(circleMarkers).some(m=>Number.isFinite(m.sourceMarker?.ellipsoidHeight))`,
+    'Direct URL did not load a physical flight height');
+  await until('window.testCesiumPoints && [...testCesiumPoints.values()].some(point=>Cesium.Cartographic.fromCartesian(point.position).height>1100)',
+    'The renderer did not use the aircraft altitude');
+  await until('performance.getEntriesByType("resource").some(r=>r.name.includes("/api/cesium-terrain/"))',
+    'The browser did not request local terrain');
+  await until('testCesiumScene.globe.getHeight(Cesium.Cartographic.fromDegrees(14.41,49.41))>400',
+    'The scene did not load the DEM surface');
+  for (const height of [400000,35786000]) {
+    const picked = await call('Runtime.evaluate', {expression:`(async function() {
+      const scene = testCesiumScene;
+      const marker = new SpatialMarker([49.41,14.41], 10);
+      const position = Cesium.Cartesian3.fromDegrees(14.41,49.41,${height});
+      marker.sourceMarker = {id:-1,earthFixed:[position.x,position.y,position.z],doseRate:10,date:1700030000};
+      testCesiumPoints.delete(-1);
+      marker.addTo(map);
+      try {
+        scene.camera.lookAt(position,new Cesium.HeadingPitchRange(0,-Math.PI/2,Math.max(500000,${height}*0.25)));
+        for (let frame=0; frame<10 && !testCesiumPoints.has(-1); frame++) {
+          await new Promise(requestAnimationFrame);
+        }
+        scene.requestRender();
+        await new Promise(resolve => scene.postRender.addEventListener(function rendered() {
+          scene.postRender.removeEventListener(rendered);
+          resolve();
+        }));
+        const point = testCesiumPoints.get(-1);
+        if (!point) return false;
+        const windowPoint = Cesium.SceneTransforms.worldToWindowCoordinates(scene, point.position);
+        return scene.pick(windowPoint)?.id === marker &&
+          Math.abs(Cesium.Cartographic.fromCartesian(point.position).height-${height})<1;
+      } finally { map.removeLayer(marker); }
+    })()`, awaitPromise:true,returnByValue:true});
+    assert(picked.result?.value, 'Failed to render and pick ECEF position at '+height+' m');
+  }
+  assert(!errors.length && !failed.length, JSON.stringify({errors,failed}));
+  console.log('Cesium full page: all filter combinations, 3D terrain, airborne and orbital-height primitives passed');
+} finally {
+  if(socket)socket.close();
+  chrome.kill();
+  await delay(400);
+  await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:200});
+}
