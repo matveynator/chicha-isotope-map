@@ -280,6 +280,15 @@ body, html {
           overflow: hidden; clip-path: inset(50%); white-space: nowrap;
         }
 
+        .pelora-globe-status.pelora-globe-error {
+          z-index: 999; width: auto; height: auto; clip-path: none;
+          left: 50%; top: 12px; transform: translateX(-50%);
+          max-width: 80%; padding: 6px 12px; border-radius: 8px;
+          white-space: normal; color: var(--map-ui-text);
+          background: var(--map-ui-surface-strong); box-shadow: var(--map-ui-shadow);
+          font-size: 12px; pointer-events: none;
+        }
+
         /* The raster layer is only a compatibility fallback when WebGL is unavailable. */
         .osm-raster-fallback-layer {
           transition: filter 160ms ease;
@@ -7441,15 +7450,31 @@ function loadMapAsset(path, kind) {
   });
 }
 
+let nativeMapLibreAssets;
+function loadNativeMapLibreAssets() {
+  if (!nativeMapLibreAssets) {
+    nativeMapLibreAssets = Promise.all([
+      loadMapAsset('/static/maplibre-gl.css', 'link'),
+      window.maplibregl && typeof window.maplibregl.Map === 'function'
+        ? Promise.resolve() : loadMapAsset('/static/maplibre-gl.js', 'script')
+    ]).catch(function(error) {
+      nativeMapLibreAssets = null;
+      throw error;
+    });
+  }
+  return nativeMapLibreAssets;
+}
+
 let osmVectorAssets;
 function loadOSMVectorAssets() {
   if (!osmVectorAssets) {
-    osmVectorAssets = Promise.all([
-      loadMapAsset('/static/maplibre-gl.css', 'link'),
-      loadMapAsset('/static/maplibre-gl.js', 'script').then(function() {
-        return loadMapAsset('/static/leaflet-maplibre-gl.js', 'script');
-      })
-    ]);
+    osmVectorAssets = loadNativeMapLibreAssets().then(function() {
+      if (typeof L.maplibreGL === 'function') return;
+      return loadMapAsset('/static/leaflet-maplibre-gl.js', 'script');
+    }).catch(function(error) {
+      osmVectorAssets = null;
+      throw error;
+    });
   }
   return osmVectorAssets;
 }
@@ -7487,6 +7512,7 @@ function renderDateSliderRange(minTs, maxTs) {
 let activeGlobeSession = null;
 let globeStyleFactory = null;
 let globeUnavailable = false;
+let globeErrorNotice = null;
 
 // Aviation is the only mode switch; no additional buttons or modal dialogs.
 function globeFilterKey(state) {
@@ -7501,6 +7527,7 @@ function syncAviationGlobe(state) {
   const enabled = !!state.plane;
   if (!enabled) {
     globeUnavailable = false;
+    if (globeErrorNotice) { globeErrorNotice.remove(); globeErrorNotice = null; }
     if (activeGlobeSession) activeGlobeSession.cleanup();
     return;
   }
@@ -7508,7 +7535,7 @@ function syncAviationGlobe(state) {
   else if (activeGlobeSession) activeGlobeSession.filtersChanged(state);
 }
 
-function openMapLibreGlobe(getStyle, camera) {
+function openMapLibreGlobe(getStyle, camera, rasterFallback) {
   if (activeGlobeSession) return;
   const container = map.getContainer();
   const surface = document.createElement('div');
@@ -7538,6 +7565,7 @@ function openMapLibreGlobe(getStyle, camera) {
   activeGlobeSession = session;
   let themeObserver = null;
   let styleKey = '';
+  let startupTimer = null;
   function current() { return activeGlobeSession === session; }
   function cleanup() {
     if (!current()) return;
@@ -7546,6 +7574,7 @@ function openMapLibreGlobe(getStyle, camera) {
     map.off('moveend', syncFromLeaflet);
     map.off('baselayerchange', refreshStyle);
     if (themeObserver) themeObserver.disconnect();
+    if (startupTimer !== null) clearTimeout(startupTimer);
     if (session.timer !== null) clearInterval(session.timer);
     if (session.frame !== null) cancelAnimationFrame(session.frame);
     if (session.native) session.native.remove();
@@ -7555,9 +7584,28 @@ function openMapLibreGlobe(getStyle, camera) {
   function fail(error) {
     if (!current() || session.failed) return;
     session.failed = true;
-    globeUnavailable = true;
     console.warn('MapLibre globe:', error);
+    const retryCamera = session.native ? {
+      center:session.native.getCenter(), zoom:session.native.getZoom(),
+      pitch:session.native.getPitch(), bearing:session.native.getBearing()
+    } : camera;
+    const retryWithRaster = !session.ready && !rasterFallback && session.native &&
+      typeof getStyle() === 'string';
     cleanup();
+    if (retryWithRaster) {
+      // A remote vector style may be unavailable even when native WebGL works.
+      // Keep 3D enabled and use the same OSM raster fallback as the 2D map.
+      openMapLibreGlobe(getStyle,retryCamera,true);
+      return;
+    }
+    globeUnavailable = true;
+    const notice = document.createElement('div');
+    notice.className = 'pelora-globe-status pelora-globe-error';
+    notice.setAttribute('role','alert');
+    notice.textContent = words.error;
+    notice.title = String(error && (error.message || error));
+    container.appendChild(notice);
+    globeErrorNotice = notice;
   }
 
   let filters = loadSpeedFilterState();
@@ -7717,12 +7765,15 @@ function openMapLibreGlobe(getStyle, camera) {
     }
   }
 
-  loadOSMVectorAssets().then(function() {
+  loadNativeMapLibreAssets().then(function() {
     if (!current()) return;
     if (!window.maplibregl || typeof window.maplibregl.Map !== 'function') throw new Error('MapLibre unavailable');
-    const style = getStyle();
-    if (!style) throw new Error('No map style');
-    styleKey = JSON.stringify(style);
+    const selectedStyle = getStyle();
+    if (!selectedStyle) throw new Error('No map style');
+    styleKey = JSON.stringify(selectedStyle);
+    const style = rasterFallback ? {version:8,sources:{osm:{type:'raster',
+      tiles:[osmRasterTileURL],tileSize:256,maxzoom:18,attribution:osmAttributionHTML}},
+      layers:[{id:'osm',type:'raster',source:'osm'}]} : selectedStyle;
     const center = map.getCenter();
     const native = new window.maplibregl.Map({
       container: surface, style: style, center: camera ? camera.center : [center.lng, center.lat],
@@ -7732,12 +7783,15 @@ function openMapLibreGlobe(getStyle, camera) {
       canvasContextAttributes: {contextType:'webgl2'}
     });
     session.native = native;
+    startupTimer = setTimeout(function() {
+      if (!session.ready) fail(new Error('MapLibre style initialization timed out'));
+    },15000);
     native.on('error', function(event) {
       if (!current()) return;
       if (!session.ready && !event.tile && !event.sourceId) fail(event.error || event);
       else console.warn('MapLibre globe resource:', event.error || event);
     });
-    native.on('style.load', function() {
+    function initializeNativeGlobe() {
       if (!current() || session.failed || session.ready) return;
       try {
         if (typeof native.setProjection !== 'function') throw new Error('Globe requires MapLibre GL JS 5+');
@@ -7773,12 +7827,16 @@ function openMapLibreGlobe(getStyle, camera) {
           session.popup = new window.maplibregl.Popup().setLngLat(feature.geometry.coordinates).setDOMContent(content).addTo(native);
         });
         session.ready = true;
+        clearTimeout(startupTimer);
+        startupTimer = null;
         container.classList.add('pelora-globe-active');
         refreshMarkers();
         session.timer = setInterval(refreshMarkers, 750);
         native.resize();
       } catch (error) { fail(error); }
-    });
+    }
+    native.on('style.load', initializeNativeGlobe);
+    native.on('load', initializeNativeGlobe);
   }).catch(fail);
 }
 
@@ -7904,8 +7962,8 @@ function browserSupportsOSMVectorMap() {
   try {
     return !!(
       window.maplibregl &&
-      typeof window.maplibregl.supported === 'function' &&
-      window.maplibregl.supported() &&
+      typeof window.maplibregl.Map === 'function' &&
+      (typeof window.maplibregl.supported !== 'function' || window.maplibregl.supported()) &&
       typeof L.maplibreGL === 'function'
     );
   } catch (supportError) {
