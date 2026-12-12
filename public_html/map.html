@@ -288,6 +288,9 @@ body, html {
         .globe-toggle-button span { font-size: 9px; line-height: 1; }
         @media (max-width: 767px) {
           .leaflet-top.leaflet-left > .globe-toggle-control { display: none; }
+          :root[data-track-view='true'] .leaflet-top.leaflet-left > .globe-toggle-control {
+            display: block; top: var(--map-mobile-left-stack-top, 90px);
+          }
           .mobile-dock-panel .globe-toggle-control.is-in-mobile-dock {
             display: grid; grid-column: 4; grid-row: 1; place-items: center;
           }
@@ -4016,7 +4019,7 @@ body, html {
           }
 
           :root[data-track-view='true'] #mobileControlDock {
-            grid-template-columns: repeat(4, minmax(0, 1fr));
+            grid-template-columns: repeat(3, minmax(0, 1fr));
           }
 
           :root[data-track-view='true'] .mobile-dock-logo-link,
@@ -5163,7 +5166,6 @@ body, html {
     <img class="mobile-dock-icon" data-theme-icon="download" src="/static/new-icons/day/download-day.png" alt="" aria-hidden="true">
     <span>{{translate "download_track_cim"}}</span>
   </button>
-  <button id="mobileTrackGlobeButton" class="mobile-track-dock-button" type="button" aria-label="3D" aria-haspopup="dialog"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4.5" ry="9"/><path d="M3 12h18"/></svg><span>3D</span></button>
   <div class="mobile-dock-panel" aria-live="polite"></div>
 </div>
 
@@ -7535,8 +7537,6 @@ function initializeGlobeControl(getStyle) {
     return container;
   };
   control.addTo(map);
-  const trackButton = document.getElementById('mobileTrackGlobeButton');
-  if (trackButton) trackButton.addEventListener('click', function() { openMapLibreGlobe(getStyle, trackButton); });
 }
 
 let activeGlobeSession = null;
@@ -7639,10 +7639,10 @@ function openMapLibreGlobe(getStyle, opener) {
       const flight = m.trackType === 'plane';
       // Use only a normalized sea-level height and a confirmed above-ground
       // measurement. A mixed track's ground segments stay on the terrain.
-      if (Number.isFinite(msl) && Number.isFinite(above) && above > 10 && !altitude.seaLevelEstimated) {
-        air.push({lon:m.lon, lat:m.lat, height:msl, color:properties.color});
+      if (Number.isFinite(msl) && Number.isFinite(above) && above > 10) {
+        air.push({lon:m.lon, lat:m.lat, height:msl, color:properties.color, estimated:!!altitude.seaLevelEstimated, above:above, dose:m.doseRate});
       } else {
-        if (flight) unknown++;
+        if (flight && !Number.isFinite(above)) unknown++;
         features.push({type:'Feature', geometry:{type:'Point', coordinates:[m.lon,m.lat]}, properties:properties});
       }
     }
@@ -7791,8 +7791,8 @@ function createGlobeAirLayer(native) {
       const p = program(gl,options);
       const d = options.defaultProjectionData;
       gl.useProgram(p);
-      gl.uniformMatrix4fv(gl.getUniformLocation(p,'u_projection_matrix'),false,d.mainMatrix);
-      gl.uniformMatrix4fv(gl.getUniformLocation(p,'u_projection_fallback_matrix'),false,d.fallbackMatrix);
+      gl.uniformMatrix4fv(gl.getUniformLocation(p,'u_projection_matrix'),false,new Float32Array(d.mainMatrix));
+      gl.uniformMatrix4fv(gl.getUniformLocation(p,'u_projection_fallback_matrix'),false,new Float32Array(d.fallbackMatrix));
       gl.uniform4fv(gl.getUniformLocation(p,'u_projection_tile_mercator_coords'),d.tileMercatorCoords);
       gl.uniform4fv(gl.getUniformLocation(p,'u_projection_clipping_plane'),d.clippingPlane);
       gl.uniform1f(gl.getUniformLocation(p,'u_projection_transition'),d.projectionTransition);
