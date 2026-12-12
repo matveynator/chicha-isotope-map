@@ -12,6 +12,11 @@ const end = html.indexOf('function browserSupportsOSMVectorMap',start);
 assert(start >= 0 && end > start);
 const moduleSource = html.slice(start,end);
 const maplibre = fs.readFileSync('public_html/maplibre-gl.js');
+const leaflet = fs.readFileSync('public_html/leaflet.js');
+const leafletCSS = fs.readFileSync('public_html/leaflet.css');
+const maplibreCSS = fs.readFileSync('public_html/maplibre-gl.css');
+const assetSource = html.slice(html.indexOf('function loadMapAsset('),html.indexOf('let dateSliderAssets;'));
+const globeCSS = html.slice(html.indexOf('.pelora-globe-surface {'),html.indexOf('/* The raster layer is only a compatibility fallback'));
 const browserCode = async function() {
   const report = async (data) => fetch('/result',{method:'POST',body:JSON.stringify(data)});
   const delay = (ms) => new Promise(resolve=>setTimeout(resolve,ms));
@@ -84,12 +89,54 @@ const browserCode = async function() {
     const globeDisplacement=Math.hypot(far.x-near.x,far.y-near.y);
     if(globeDisplacement<1) throw Error('globe height did not visibly change projection');
     map.remove();
-    await report({ok:true,mercatorPixels:displacement,globePixels:globeDisplacement});
+
+    // Exercise the real activation path on a Leaflet map with an HTTP origin,
+    // a broken remote vector style, and the actual production globe CSS.
+    window.map=L.map('map',{center:[48.591,11.838],zoom:8,zoomControl:false,attributionControl:false});
+    window.circleMarkers={};
+    window.globeMarkerRevision=0;
+    window.currentLegendScheme='test';
+    window.trackPlaybackActive=false;
+    window.trackViewPlaybackActive=false;
+    window.currentAppLocale=()=> 'en';
+    window.markerLayerEnabled=(name,state)=>!!state[name];
+    window.translate=key=>key;
+    window.osmRasterTileURL=location.origin+'/terrain/{z}/{x}/{y}.png';
+    window.osmAttributionHTML='Test terrain';
+    const state={plane:false,ped:true,car:true};
+    window.loadSpeedFilterState=()=>({...state});
+    globeStyleFactory=()=>location.origin+'/broken-style.json';
+    const filter=document.createElement('input');
+    filter.id='sfPlane';filter.type='checkbox';
+    filter.addEventListener('change',()=>{state.plane=filter.checked;syncAviationGlobe(state);});
+    document.body.appendChild(filter);
+    filter.click();
+    for(let i=0;i<200 && !activeGlobeSession?.ready && !globeUnavailable;i++) await delay(50);
+    if(!activeGlobeSession?.ready) throw Error('Aviation activation failed: '+(globeErrorNotice?.title||'timeout'));
+    const session=activeGlobeSession;
+    const surface=document.querySelector('.pelora-globe-surface');
+    if(!surface || getComputedStyle(surface).opacity!=='1' || session.native.getPitch()<40 ||
+       !session.native.getTerrain() || !window.map.getContainer().classList.contains('pelora-globe-active')) {
+      throw Error('3D surface was not visible after aviation activation');
+    }
+    state.car=false;syncAviationGlobe(state);
+    state.ped=false;syncAviationGlobe(state);
+    if(activeGlobeSession!==session) throw Error('Ground filters recreated 3D');
+    filter.click();
+    if(activeGlobeSession || document.querySelector('.pelora-globe-surface') ||
+       window.map.getContainer().classList.contains('pelora-globe-active')) throw Error('2D was not restored');
+    // Simulate the shared URL's already-enabled aviation state before activation.
+    state.plane=true;syncAviationGlobe(state);
+    for(let i=0;i<200 && !activeGlobeSession?.ready && !globeUnavailable;i++) await delay(50);
+    if(!activeGlobeSession?.ready) throw Error('Saved aviation state did not activate 3D');
+    state.plane=false;syncAviationGlobe(state);
+    window.map.remove();
+    await report({ok:true,mercatorPixels:displacement,globePixels:globeDisplacement,activation:true});
   } catch(error) {
     await report({ok:false,error:String(error && (error.stack || error.message) || error)});
   }
 };
-const page='<!doctype html><meta charset="utf-8"><style>html,body,#map{margin:0;width:100%;height:100%;overflow:hidden}</style><div id="map"></div><script src="/maplibre.js"></script><script>'+moduleSource+'\n('+browserCode.toString()+')();</script>';
+const page='<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/leaflet.css"><style>html,body,#map{margin:0;width:100%;height:100%;overflow:hidden}'+globeCSS+'</style><div id="map"></div><script src="/leaflet.js"></script><script src="/maplibre.js"></script><script>'+assetSource+'\n'+moduleSource+'\n('+browserCode.toString()+')();</script>';
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),'pelora-globe-'));
 let dem=null, finish;
 const result=new Promise(resolve=>{finish=resolve;});
@@ -102,7 +149,10 @@ const server=http.createServer((req,res)=>{
       if(req.url==='/result') finish(JSON.parse(data.toString()));
     }); return;
   }
-  if(req.url==='/maplibre.js'){res.setHeader('Content-Type','text/javascript');res.end(maplibre);return;}
+  if(req.url==='/maplibre.js'||req.url==='/static/maplibre-gl.js'){res.setHeader('Content-Type','text/javascript');res.end(maplibre);return;}
+  if(req.url==='/leaflet.js'){res.setHeader('Content-Type','text/javascript');res.end(leaflet);return;}
+  if(req.url==='/leaflet.css'){res.setHeader('Content-Type','text/css');res.end(leafletCSS);return;}
+  if(req.url==='/static/maplibre-gl.css'){res.setHeader('Content-Type','text/css');res.end(maplibreCSS);return;}
   if(req.url.startsWith('/terrain/')&&dem){res.setHeader('Content-Type','image/png');res.end(dem);return;}
   if(req.url==='/'){res.setHeader('Content-Type','text/html');res.end(page);return;}
   res.writeHead(404).end();
@@ -121,7 +171,8 @@ const server=http.createServer((req,res)=>{
     timer=setTimeout(()=>finish({ok:false,error:'WebGL test timed out'}),45000);
     const output=await result;
     assert(output.ok,output.error);
-    console.log('PASS: rendered altitude displacement (local / globe):',output.mercatorPixels.toFixed(2),output.globePixels.toFixed(2),'pixels');
+    assert(output.activation,'Missing aviation activation check');
+    console.log('PASS: rendered altitude displacement (local / globe):',output.mercatorPixels.toFixed(2),output.globePixels.toFixed(2),'pixels; aviation checkbox, raster fallback, independent filters and saved state');
   } catch(error) {
     console.error(error);process.exitCode=1;
   } finally {
