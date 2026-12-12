@@ -1,0 +1,24 @@
+name: MapLibre 3D regression
+
+on:
+  pull_request:
+    paths:
+      - 'public_html/map.html'
+      - 'public_html/maplibre-gl.js'
+      - 'scripts/test-maplibre-globe*.cjs'
+      - '.github/workflows/maplibre-globe.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  globe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Altitude, filters and marker buffer regression
+        run: node scripts/test-maplibre-globe.cjs
+      - name: Real WebGL altitude rendering
+        run: node scripts/test-maplibre-globe-browser.cjs
