@@ -7560,9 +7560,11 @@ function openMapLibreGlobe(getStyle, camera) {
     cleanup();
   }
 
-  let lastFilterKey = globeFilterKey(loadSpeedFilterState());
+  let filters = loadSpeedFilterState();
+  let lastFilterKey = globeFilterKey(filters);
   function filtersChanged(state) {
     const key = globeFilterKey(state);
+    filters = Object.assign({},state);
     if (key === lastFilterKey) return;
     lastFilterKey = key;
     if (session.frame !== null) { cancelAnimationFrame(session.frame); session.frame = null; }
@@ -7602,9 +7604,10 @@ function openMapLibreGlobe(getStyle, camera) {
     const revision = globeMarkerRevision;
     const legend = currentLegendScheme;
     const keys = Object.keys(circleMarkers);
-    const air = [], ground = [];
-    const filterState = loadSpeedFilterState();
-    const filterKey = globeFilterKey(filterState);
+    const air = [], ground = {ped:[],car:[],plane:[],live:[]};
+    const groundTotals = {ped:0,car:0,plane:0,live:0};
+    const filterState = filters;
+    const filterKey = lastFilterKey;
     let airTotal = 0, groundTotal = 0, unknown = 0, index = 0, seed = 0x12345678;
     const limit = 25000;
     session.building = true;
@@ -7620,8 +7623,7 @@ function openMapLibreGlobe(getStyle, camera) {
       session.frame = requestAnimationFrame(function() {
         session.frame = null;
         if (!current() || !session.ready) return;
-        const state = loadSpeedFilterState();
-        if (legend !== currentLegendScheme || filterKey !== globeFilterKey(state)) {
+        if (legend !== currentLegendScheme || filterKey !== lastFilterKey) {
           session.building = false; return;
         }
         callback();
@@ -7637,13 +7639,24 @@ function openMapLibreGlobe(getStyle, camera) {
           if (globeAirHeight(m) !== null) sample(air,m,++airTotal);
           else {
             if (m.trackType === 'plane' && !Number.isFinite(m.popupAltitude?.seaLevel)) unknown++;
-            sample(ground,m,++groundTotal);
+            const type = layer.layerGroupName || m.trackType;
+            const category = Object.prototype.hasOwnProperty.call(ground,type) ? type : 'ped';
+            sample(ground[category],m,++groundTotals[category]);
+            groundTotal++;
           }
         }
       } while (index < keys.length && performance.now() < until);
       if (index < keys.length) { nextFrame(scan); return; }
-      const airCount = Math.min(air.length, limit - Math.min(ground.length, 5000));
-      const groundCount = Math.min(ground.length, limit-airCount);
+      const airCount = Math.min(air.length, limit - Math.min(groundTotal, 5000));
+      const groups = Object.values(ground).filter(items => items.length);
+      const groundBudget = limit-airCount;
+      const fair = Math.floor(groundBudget/Math.max(1,groups.length));
+      const reserved = groups.reduce((n,items)=>n+Math.min(items.length,fair),0);
+      const spare = groundBudget-reserved;
+      const excess = groups.reduce((n,items)=>n+Math.max(0,items.length-fair),0);
+      const counts = groups.map(items=>Math.min(items.length,fair+Math.floor(excess ? spare*Math.max(0,items.length-fair)/excess : 0)));
+      const groundCount = counts.reduce((n,count)=>n+count,0);
+      let groundIndex = 0, groupIndex = 0;
       const vertices = new Float32Array(airCount*7);
       const features = [];
       let built = 0;
@@ -7655,8 +7668,9 @@ function openMapLibreGlobe(getStyle, camera) {
             const height = globeAirHeight(marker);
             if (height !== null) writeGlobeAirVertex(vertices,built,marker,height);
           } else {
-            const j = built-airCount;
-            const m = ground[Math.floor(j*ground.length/groundCount)];
+            while (groundIndex >= counts[groupIndex]) { groupIndex++; groundIndex=0; }
+            const items = groups[groupIndex];
+            const m = items[Math.floor(groundIndex++*items.length/counts[groupIndex])];
             const properties = {dose:m.doseRate,color:getGradientColor(m.doseRate)};
             if (Number.isFinite(m.popupAltitude?.seaLevel)) {
               properties.altitude = m.popupAltitude.seaLevel;
