@@ -7644,7 +7644,7 @@ function openMapLibreGlobe(getStyle, camera) {
       if (index < keys.length) { nextFrame(scan); return; }
       const airCount = Math.min(air.length, limit - Math.min(ground.length, 5000));
       const groundCount = Math.min(ground.length, limit-airCount);
-      const vertices = new Float32Array(airCount*6);
+      const vertices = new Float32Array(airCount*7);
       const features = [];
       let built = 0;
       function build() {
@@ -7780,7 +7780,7 @@ function globeAirHeight(marker) {
   const flight = marker.trackType === 'plane' || (!marker.trackType && marker.speed >= 70);
   if (Number.isFinite(above)) {
     // GPS/DEM noise of a few metres must not lift pedestrian/car tracks.
-    const threshold = flight && altitude.groundEstimated === false ? 0 : 10;
+    const threshold = flight ? 0 : 10;
     // Strong measured clearance is physical, even if a mixed track was also returned by a ground filter.
     return above > threshold && (flight || above > 10) ? msl : null;
   }
@@ -7799,8 +7799,10 @@ function globeMarkerRGB(value) {
 }
 
 function writeGlobeAirVertex(vertices,index,marker,height) {
-  const c = window.maplibregl.MercatorCoordinate.fromLngLat([marker.lon,Math.max(-85.0511,Math.min(85.0511,marker.lat))]);
-  vertices.set([c.x,c.y,height,...globeMarkerRGB(getGradientColor(marker.doseRate))],index*6);
+  const c = window.maplibregl.MercatorCoordinate.fromLngLat([marker.lon,Math.max(-85.0511,Math.min(85.0511,marker.lat))],height);
+  // The globe shader needs metres; the Mercator custom-layer matrix needs
+  // normalized conformal Z. Preserve both through the projection transition.
+  vertices.set([c.x,c.y,height,c.z,...globeMarkerRGB(getGradientColor(marker.doseRate))],index*7);
 }
 
 /* MapLibre 5.6 custom 3D layer: actual MSL metres, GPU depth testing,
@@ -7824,8 +7826,16 @@ function createGlobeAirLayer(native, onError) {
     if (programs.has(data.variantName)) return programs.get(data.variantName);
     const vs = shader(gl, gl.VERTEX_SHADER, '#version 300 es\nprecision highp float;\n' +
       data.vertexShaderPrelude + '\n' + data.define + '\n' +
-      'layout(location=0) in vec3 a_position; layout(location=1) in vec3 a_color; out vec3 v_color; uniform float u_size;\n' +
-      'void main(){gl_Position=projectTileFor3D(a_position.xy,a_position.z);gl_PointSize=u_size;v_color=a_color;}');
+      'layout(location=0) in vec4 a_position; layout(location=1) in vec3 a_color; out vec3 v_color; uniform float u_size;\n' +
+      'void main(){\n' +
+      '#ifdef GLOBE\n' +
+      'vec4 sphere=u_projection_matrix*vec4(projectToSphere(a_position.xy)*(1.0+a_position.z/GLOBE_RADIUS),1.0);\n' +
+      'vec4 flatPosition=u_projection_fallback_matrix*vec4(a_position.xy,a_position.w,1.0);\n' +
+      'gl_Position=mix(flatPosition,sphere,u_projection_transition);\n' +
+      '#else\n' +
+      'gl_Position=projectTileFor3D(a_position.xy,a_position.w);\n' +
+      '#endif\n' +
+      'gl_PointSize=u_size;v_color=a_color;}');
     const fs = shader(gl, gl.FRAGMENT_SHADER, '#version 300 es\nprecision mediump float;\n' +
       'in vec3 v_color; out vec4 fragColor; void main(){float d=length(gl_PointCoord-vec2(0.5)); if(d>0.5)discard; fragColor=vec4(d>0.37?vec3(0.15):v_color,1.0);}');
     const p = gl.createProgram();
@@ -7863,9 +7873,9 @@ function createGlobeAirLayer(native, onError) {
         gl.bufferData(gl.ARRAY_BUFFER,points,gl.DYNAMIC_DRAW);
         uploaded=version;
       }
-      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,3,gl.FLOAT,false,24,0);
-      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1,3,gl.FLOAT,false,24,12);
-      gl.drawArrays(gl.POINTS,0,points.length/6);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,4,gl.FLOAT,false,28,0);
+      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1,3,gl.FLOAT,false,28,16);
+      gl.drawArrays(gl.POINTS,0,points.length/7);
       gl.bindVertexArray(null);
       gl.bindBuffer(gl.ARRAY_BUFFER,null);
     },
