@@ -74,7 +74,7 @@ async function browserTest() {
     const gl=native.getCanvas().getContext('webgl2');
     check(gl,'WebGL2 missing');
     async function pixelHeight(height) {
-      const v=new Float32Array(6);
+      const v=new Float32Array(7);
       writeGlobeAirVertex(v,0,{lon:0,lat:0,doseRate:0.1},height);
       check(v[2]===height,'Height lost before GPU upload');
       const frame=event('render');
@@ -101,7 +101,7 @@ async function browserTest() {
     check(droneHigh>droneLow+2,'Drone altitude did not change rendered pixel position');
     check(globeAirHeight({trackType:'plane',popupAltitude:{seaLevel:105,aboveGround:5,groundEstimated:false}})===105,'Explicit low drone altitude lost');
     check(globeAirHeight({trackType:'plane',popupAltitude:{recorded:1000}})===null,'Unknown datum invented');
-    const vertices=new Float32Array(25000*6);
+    const vertices=new Float32Array(25000*7);
     const marker={lon:0,lat:0,doseRate:0.1};
     const before=performance.now();
     for(let i=0;i<25000;i++)writeGlobeAirVertex(vertices,i,marker,11000);
