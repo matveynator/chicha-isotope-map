@@ -1794,6 +1794,7 @@ function parseMarkerStreamQueryParams(params, layerName) {
     trackID: params.get('trackID') || '',
     speeds: params.get('speeds') || '',
     spatial: params.get('spatial') || '',
+    resolution: params.get('resolution') || '',
     dateFrom: params.get('dateFrom') || '',
     dateTo: params.get('dateTo') || '',
     visibleMinLat: params.get('visibleMinLat') || '',
@@ -1823,8 +1824,10 @@ function recordMarkerCachePresence(present) {
 }
 
 function markerCacheScope(query) {
-  return JSON.stringify([query.layerName, query.zoom, query.trackID, query.speeds, query.dateFrom, query.dateTo,
-    query.realtime, query.liveOnly, query.spatial]);
+  const scope = [query.layerName, query.zoom, query.trackID, query.speeds, query.dateFrom, query.dateTo,
+    query.realtime, query.liveOnly, query.spatial];
+  if (query.resolution) scope.push(query.resolution);
+  return JSON.stringify(scope);
 }
 
 function unwrapMarkerBounds(bounds) {
@@ -2222,6 +2225,7 @@ function finishInitialMeasurements() {
   }
 }
 let spatialAssets = null;
+let pendingSpatialSurface = null;
 let spatialImagery = null;
 
 const SpatialMarker = L.Layer.extend({
@@ -2283,6 +2287,7 @@ function transferMarkerGraphics() {
     replacement.doseRate = previous.doseRate;
     replacement.isRealtime = previous.isRealtime;
     replacement.measurementZoom = previous.measurementZoom;
+    replacement.rawMeasurement = previous.rawMeasurement;
     circleMarkers[markerKey] = replacement;
     group.addLayer(replacement);
   }
@@ -2291,6 +2296,8 @@ function transferMarkerGraphics() {
 function stopSpatialMap() {
   const session = spatialMapSession;
   if (!session) {
+    pendingSpatialSurface?.remove();
+    pendingSpatialSurface = null;
     if (spatialInitialLayer) {
       const layer = spatialInitialLayer;
       spatialInitialLayer = null;
@@ -2321,8 +2328,8 @@ function useSpatialViewport(camera) {
   if (camera) {
     session.viewport = {
       bounds: camera.bounds,
-      zoom: isTrackView ? camera.detail?.zoom ?? camera.measurementZoom : camera.measurementZoom,
-      detail: isTrackView ? undefined : camera.detail
+      zoom: isTrackView ? Math.max(camera.measurementZoom, ...camera.details.filter(region => !region.raw).map(region => region.zoom)) : camera.measurementZoom,
+      details: isTrackView ? [] : camera.details
     };
     const center = map.getCenter();
     const point = L.latLng(camera.lat, camera.lon);
@@ -2351,6 +2358,14 @@ function syncSpatialMap(enabled) {
     stopSpatialMap();
     return;
   }
+  const surface = document.createElement('div');
+  surface.className = 'cesium-map-surface';
+  surface.setAttribute('aria-busy', 'true');
+  surface.setAttribute('aria-label', '3D');
+  map.getContainer().appendChild(surface);
+  L.DomEvent.disableClickPropagation(surface);
+  L.DomEvent.disableScrollPropagation(surface);
+  pendingSpatialSurface = surface;
   if (!spatialAssets) {
     window.CESIUM_BASE_URL = window.peloraAssetBase + 'cesium/';
     spatialAssets = Promise.all([
@@ -2364,17 +2379,11 @@ function syncSpatialMap(enabled) {
   }
   spatialAssets.then(function() {
     if (generation !== spatialMapGeneration) return;
-    const directSpatialLoad = Boolean(spatialInitialLayer);
     const layer = spatialInitialLayer || getActiveBaseLayerName();
     spatialInitialLayer = null;
     [osmLayer, googleSatellite, mapboxSatellite].forEach(function(baseLayer) {
       if (baseLayer && map.hasLayer(baseLayer)) map.removeLayer(baseLayer);
     });
-    const surface = document.createElement('div');
-    surface.className = 'cesium-map-surface';
-    map.getContainer().appendChild(surface);
-    L.DomEvent.disableClickPropagation(surface);
-    L.DomEvent.disableScrollPropagation(surface);
     const flatSetView = map.setView;
     let view;
     try {
@@ -2383,6 +2392,11 @@ function syncSpatialMap(enabled) {
         popup: getPopupContent,
         altitudeUnavailable: translate('marker_altitude_unavailable'),
         failed: spatialMapFailed,
+        ready: function() {
+          if (generation !== spatialMapGeneration) return;
+          surface.removeAttribute('aria-busy');
+          markMapStartup('cesium-first-frame');
+        },
         measurementsLoading: function() { return initialMeasurementsPending; },
         markerFrame: function() { markMapStartup('cesium-marker-frame'); },
         moved: useSpatialViewport
@@ -2394,6 +2408,7 @@ function syncSpatialMap(enabled) {
     }
     const handlers = map._handlers.filter(handler => handler.enabled());
     handlers.forEach(handler => handler.disable());
+    pendingSpatialSurface = null;
     spatialMapSession = {surface, layer: null, view, flatSetView, handlers, viewport: null};
     markMapStartup('cesium-initialized');
     updateMapAttributionPrefix();
@@ -2402,6 +2417,7 @@ function syncSpatialMap(enabled) {
       if (spatialMapSession) view.setView(map.getCenter(), map.getZoom());
       return result;
     };
+    pendingInitialBaseLayer = null;
     setBaseLayer(layer);
     if (pendingSharedCamera) {
       view.restoreCamera(pendingSharedCamera);
@@ -2410,16 +2426,14 @@ function syncSpatialMap(enabled) {
       view.setView(map.getCenter(), map.getZoom());
     }
     useSpatialViewport(view.cameraView());
-    if (directSpatialLoad && initialMeasurementsPending) {
-      cancelDebouncedMarkerUpdate();
-      updateMarkers(false);
-    }
     transferMarkerGraphics();
     syncMarkerLayerVisibility(loadSpeedFilterState());
     if (doseMarkerCanvasRenderer && map.hasLayer(doseMarkerCanvasRenderer)) {
       map.removeLayer(doseMarkerCanvasRenderer);
       doseMarkerCanvasRenderer = null;
     }
+    cancelDebouncedMarkerUpdate();
+    updateMarkers(false);
   }).catch(function(error) {
     if (generation === spatialMapGeneration) spatialMapFailed(error);
   });
@@ -5935,8 +5949,8 @@ function markerRegionKey(bounds, zoom) {
 function buildMarkerViewKey(viewport = visibleMeasurementViewport()) {
   if (!viewport) return '';
   const outerKey = markerRegionKey(viewport.bounds, viewport.zoom);
-  const detail = viewport.detail;
-  return [spatialMapSession ? '3d' : '2d', outerKey, detail ? markerRegionKey(detail.bounds, detail.zoom) : ''].join('|');
+  const details = (viewport.details || []).map(region => markerRegionKey(region.bounds, region.zoom) + (region.raw ? ':raw' : ''));
+  return [spatialMapSession ? '3d' : '2d', outerKey, ...details].join('|');
 }
 
 function measurementRequestKey(viewport = visibleMeasurementViewport()) {
@@ -5977,25 +5991,28 @@ function measurementRequestBounds(bounds) {
 }
 
 function mapMeasurementRegions(viewport, coverageBounds) {
-  const overview = {zoom: viewport.zoom, bounds: coverageBounds};
-  if (!viewport.detail) return [overview];
-  // Split on the outer scale's cell boundaries so a coarse cell cannot hide
-  // a detailed reading in the foreground, including at the antimeridian.
-  const detailBounds = snapMarkerCoverage(viewport.detail.bounds, viewport.zoom);
-  const foreground = markerCoverageIntersections(coverageBounds, detailBounds);
-  const background = subtractMarkerCoverage([coverageBounds], detailBounds);
-  return foreground.map(bounds => ({zoom: viewport.detail.zoom, bounds}))
-    .concat(background.map(bounds => ({zoom: viewport.zoom, bounds})));
+  const regions = [];
+  let remaining = [coverageBounds];
+  // Align the nested depth bands with coarse cells before cutting out their
+  // interiors. Regions at different levels only share the cell edges.
+  for (const detail of viewport.details || []) {
+    const detailBounds = snapMarkerCoverage(detail.bounds, viewport.zoom);
+    for (const bounds of remaining.flatMap(part => markerCoverageIntersections(part, detailBounds))) {
+      regions.push({zoom: detail.zoom, raw: detail.raw, bounds});
+    }
+    remaining = subtractMarkerCoverage(remaining, detailBounds);
+  }
+  return regions.concat(remaining.map(bounds => ({zoom: viewport.zoom, bounds})));
 }
 
 function missingMeasurementRegions(regions, previousRegions) {
   return regions.flatMap(function(region) {
     let remaining = [region.bounds];
     for (const previous of previousRegions) {
-      if (previous.zoom === region.zoom) remaining = subtractMarkerCoverage(remaining, previous.bounds);
+      if (previous.zoom === region.zoom && Boolean(previous.raw) === Boolean(region.raw)) remaining = subtractMarkerCoverage(remaining, previous.bounds);
     }
     if (remaining.length > 4) return [region];
-    return remaining.map(bounds => ({zoom: region.zoom, bounds}));
+    return remaining.map(bounds => ({...region, bounds}));
   });
 }
 
@@ -6692,7 +6709,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
     return loadToken === markerLoadToken;
   }
 
-  function enqueueMarker(marker, layerName, provisional, replacesCache, requestZoom) {
+  function enqueueMarker(marker, layerName, provisional, replacesCache, requestRegion) {
     if (!isActiveLoad()) {
       return;
     }
@@ -6700,10 +6717,10 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
     // A burst of EventSource callbacks can otherwise delay the render queue's first frame.
     if (!firstVisibleMarkerRendered && boundsContainPoint(viewportBounds, marker.lat, marker.lon)) {
       firstVisibleMarkerRendered = true;
-      renderQueuedMarker(marker, layerName, provisional, replacesCache, requestZoom);
+      renderQueuedMarker(marker, layerName, provisional, replacesCache, requestRegion);
       return;
     }
-    enqueueMarkerRender({marker, layerName, provisional, replacesCache, requestZoom});
+    enqueueMarkerRender({marker, layerName, provisional, replacesCache, requestRegion});
   }
 
   function enqueueMarkerRender(entry) {
@@ -6729,7 +6746,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
       renderQueue[renderQueueIndex] = null;
       renderQueueIndex += 1;
       if (entry.reconcile) entry.reconcile();
-      else renderQueuedMarker(entry.marker, entry.layerName, entry.provisional, entry.replacesCache, entry.requestZoom);
+      else renderQueuedMarker(entry.marker, entry.layerName, entry.provisional, entry.replacesCache, entry.requestRegion);
       pendingRenderItems -= 1;
     }
     if (renderQueueIndex < renderQueue.length) {
@@ -6747,13 +6764,13 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
     return marker.aggregateKey ? layerName + ':' + requestZoom + ':' + key : key;
   }
 
-  function renderQueuedMarker(m, layerName, provisional, replacesCache, requestZoom) {
+  function renderQueuedMarker(m, layerName, provisional, replacesCache, requestRegion) {
     const group = markerLayerGroups[layerName];
     if (!group) {
       return;
     }
     if (markerLayerNames.includes(layerName)) m.trackType = layerName;
-    const markerKey = layerMarkerKey(m, layerName, requestZoom);
+    const markerKey = layerMarkerKey(m, layerName, requestRegion.zoom);
     const existing = circleMarkers[markerKey];
     if (existing?.layerGroupName === layerName && existing.sourceMarker && !(existing.provisionalCache && replacesCache)) {
       if (m.aggregateKey ? !markerWinsCell(m, existing.sourceMarker) : existing.sourceMarker.id === m.id) return;
@@ -6770,7 +6787,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
       .bindTooltip(() => getTooltipContent(m), { direction:'top', className:'custom-tooltip', offset:[0,-8], interactive:true })
       .bindPopup(getPopupContent(m), { className: 'live-marker-popup' });
     } else {
-      marker = createDoseMarkerWithContrastOutline(m.lat, m.lon, m.doseRate, m.speed, zoom)
+      marker = createDoseMarkerWithContrastOutline(m.lat, m.lon, m.doseRate, m.speed, spatialMapSession ? map.getZoom() : zoom)
       .bindTooltip(() => getTooltipContent(m), { direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true });
       bindTrackMarkerPopup(marker, m);
     }
@@ -6782,7 +6799,8 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
     marker.markerLat = m.lat;
     marker.markerLon = m.lon;
     marker.provisionalCache = provisional;
-    marker.measurementZoom = requestZoom;
+    marker.measurementZoom = requestRegion.zoom;
+    marker.rawMeasurement = Boolean(requestRegion.raw);
     removeMarkerByKey(markerKey);
     marker.markerKey = markerKey;
     marker.layerGroupName = layerName;
@@ -6922,6 +6940,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
       zoom: region.zoom, ...measurementRequestBounds(region.bounds),
       speeds: layerName, realtime: '0',
     });
+    if (spatialMapSession) params.set('resolution', region.raw ? 'raw' : 'aggregate');
     if (savedRange) {
       params.set('dateFrom', Math.floor(savedRange[0]));
       params.set('dateTo', Math.floor(savedRange[1]));
@@ -6934,8 +6953,8 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
     return params;
   }
 
-  function visibleMeasurementZoom(latitude, longitude) {
-    return regions.find(region => boundsContainPoint(region.bounds, latitude, longitude))?.zoom;
+  function visibleMeasurementRegion(latitude, longitude) {
+    return regions.find(region => boundsContainPoint(region.bounds, latitude, longitude));
   }
 
   function removeOutdatedBaseMarkers() {
@@ -6946,7 +6965,9 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
         removeMarkerByKey(markerKey);
         return;
       }
-      if (!spatialMapSession || visibleMeasurementZoom(marker.markerLat, marker.markerLon) === marker.measurementZoom) return;
+      if (!spatialMapSession) return;
+      const visibleRegion = visibleMeasurementRegion(marker.markerLat, marker.markerLon);
+      if (visibleRegion && visibleRegion.zoom === marker.measurementZoom && Boolean(visibleRegion.raw) === marker.rawMeasurement) return;
       if (!retiringLayers.has(marker.layerGroupName)) retiringLayers.set(marker.layerGroupName, []);
       retiringLayers.get(marker.layerGroupName).push(marker);
     });
@@ -6985,14 +7006,17 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
     function retireLayerForRegion() {
       if (previousScaleRetired) return;
       previousScaleRetired = true;
-      retireLayer(layerName, canUseIncrementalReload ? region.bounds : undefined);
+      retireLayer(layerName, spatialMapSession || canUseIncrementalReload ? region.bounds : undefined);
     }
     startMarkerLayerStream(layerName, params, viewKey, {
       onMarker: function(m, provisional, replacesCache) {
         if (!isActiveLoad()) {
           return;
         }
-        if (spatialMapSession && visibleMeasurementZoom(m.lat, m.lon) !== region.zoom) return;
+        if (spatialMapSession) {
+          const visibleRegion = visibleMeasurementRegion(m.lat, m.lon);
+          if (!visibleRegion || visibleRegion.zoom !== region.zoom || Boolean(visibleRegion.raw) !== Boolean(region.raw)) return;
+        }
         const isLive = m.speed < 0;
         const markerInsideViewport = boundsContainPoint(viewportBounds, m.lat, m.lon);
         if (!isLive && markerInsideViewport && isValidDateSliderTimestamp(m.date)) {
@@ -7003,12 +7027,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
         if (!isLive && savedRange && (m.date < savedRange[0] || m.date > savedRange[1])) {
           return;
         }
-        if (retiringLayers.has(layerName)) {
-          // A region can contain several thousand measurements. Reconcile
-          // its previous scale on the first arrival rather than once per row.
-          retireLayerForRegion();
-        }
-        enqueueMarker(m, layerName, provisional, replacesCache, region.zoom);
+        enqueueMarker(m, layerName, provisional, replacesCache, region);
       },
       onRegionUpdated: function(updatedBounds, provisional, superseded) {
         if (!isActiveLoad() || !provisional.size) return;
@@ -7024,7 +7043,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
         if (!isActiveLoad()) {
           return;
         }
-        retireLayerForRegion();
+        if (retiringLayers.has(layerName)) enqueueMarkerRender({reconcile: retireLayerForRegion});
         mergeVisibleSummary(summary, allowSliderSummary);
         visibleNetworkUsed ||= !peripheral && queriedServer;
         pendingStreams -= 1;
@@ -7036,7 +7055,6 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
         if (!isActiveLoad()) {
           return;
         }
-        retireLayerForRegion();
         if (peripheral) prefetchFailed = true;
         if (trackSummaries) {
           baseStreamFailed = true;
@@ -8333,9 +8351,8 @@ function setBaseLayer(layerName) {
     pendingInitialBaseLayer = normalizedLayerName;
     return;
   }
-  if (initialMeasurementsPending) {
+  if (initialMeasurementsPending && !spatialMapSession) {
     pendingInitialBaseLayer = normalizedLayerName;
-    if (spatialMapSession) spatialMapSession.layer = normalizedLayerName;
     return;
   }
   if (spatialMapSession) {
@@ -9620,6 +9637,14 @@ function bindDesktopExternalLinkRouting() {
 }
 
 function initializeUIElements() {
+  map.getContainer().addEventListener('click', function(event) {
+    if (!spatialMapWanted) return;
+    const zoomControl = event.target.closest('.leaflet-control-zoom-in, .leaflet-control-zoom-out');
+    if (!zoomControl) return;
+    event.preventDefault();
+    event.stopPropagation();
+    spatialMapSession?.view.zoomBy(zoomControl.classList.contains('leaflet-control-zoom-in') ? 1 : -1);
+  }, true);
   bindDesktopExternalLinkRouting();
   bindQrModalControls();
   document.getElementById('mapViewModeButton')?.addEventListener('click', function() {

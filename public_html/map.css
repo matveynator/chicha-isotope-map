@@ -741,6 +741,10 @@ body, html {
 
         /* Map container */
         .cesium-map-surface { position: absolute; inset: 0; z-index: 450; background: #273842; }
+        .cesium-map-surface[aria-busy="true"]::after {
+            content: '3D…'; position: absolute; inset: 0; display: grid;
+            place-items: center; color: white; pointer-events: none;
+        }
         .cesium-measurement-popup {
             position: absolute; z-index: 1; bottom: 35px; left: 50%;
             transform: translateX(-50%); background: var(--modal-bg, white);

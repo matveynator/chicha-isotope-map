@@ -9,7 +9,7 @@ const browserCandidates = [process.env.CHROME_BIN, 'google-chrome', 'chromium', 
 const browser = browserCandidates[0];
 let chromeStderr = '';
 const chrome = spawn(browser,
-  ['--headless','--no-sandbox','--disable-dev-shm-usage','--enable-unsafe-swiftshader','--use-angle=swiftshader','--disable-backgrounding-occluded-windows','--disable-renderer-backgrounding','--disable-background-timer-throttling','--enable-precise-memory-info','--remote-debugging-port=0','--window-size=960,720','--user-data-dir='+dir,'about:blank'],{stdio:['ignore','ignore','pipe']});
+  ['--headless','--no-sandbox','--disable-dev-shm-usage','--disable-background-networking','--enable-unsafe-swiftshader','--use-angle=swiftshader','--disable-backgrounding-occluded-windows','--disable-renderer-backgrounding','--disable-background-timer-throttling','--enable-precise-memory-info','--remote-debugging-port=0','--window-size=960,720','--user-data-dir='+dir,'about:blank'],{stdio:['ignore','ignore','pipe']});
 chrome.stderr?.on('data', chunk => { chromeStderr = (chromeStderr + chunk).slice(-8000); });
 chrome.on('error', error => { chromeStderr = (chromeStderr + '\n' + error.message).slice(-8000); });
 let socket;
@@ -217,9 +217,14 @@ try {
   await run(`document.querySelector('#sfPlane').click()`);
   await until(`Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackType === 'plane')`, '2D did not load aircraft');
   assert.equal(await run('typeof Cesium'), 'undefined', 'Aircraft filter enabled 3D');
+  const flatZoomBeforeSwitch = await run('map.getZoom()');
   await run('window.pending2DRedraw = doseMarkerCanvasRenderer._redraw.bind(doseMarkerCanvasRenderer)');
   await run(`document.querySelector('#mapViewModeButton').click()`);
-  await until('window.testCesiumScene && !testCesiumScene.isDestroyed()', '3D button did not open Cesium');
+  await until('window.testCesiumScene && !testCesiumScene.isDestroyed() && !spatialMapSession.surface.hasAttribute("aria-busy")',
+    '3D button did not present a frame without moving the map');
+  assert.equal(await run('spatialMapSession.view.cameraView().zoom'), flatZoomBeforeSwitch, '3D changed the geographic scale');
+  assert.equal(await run('spatialMapSession.viewport.zoom'), Math.min(20, flatZoomBeforeSwitch + 1),
+    '3D did not select one additional level at the same scale');
   assert(await run(`(() => {
     try { window.pending2DRedraw(); return true; } catch { return false; }
   })()`), 'A queued Leaflet redraw ran against a detached canvas');
@@ -238,6 +243,15 @@ try {
   }
   await run(`document.querySelector('#mapViewModeButton').click()`);
   await until(`!spatialMapSession && document.querySelector(${JSON.stringify(cesiumCredit)}) === null`, '3D button did not restore Leaflet');
+  await call('Fetch.enable', {patterns:[
+    {urlPattern:'*/stream_markers?*', requestStage:'Request'}
+  ]});
+  await open('view=3d&speed=ped&from=1750000000&to=1750000100');
+  await until('spatialMapSession && !spatialMapSession.surface.hasAttribute("aria-busy")',
+    'The direct link waited for the measurement stream before rendering');
+  assert(await run('initialMeasurementsPending && spatialMapSession.imageryMounted'),
+    'The visible globe and its imagery must start while measurements are pending');
+  await call('Fetch.disable');
   await open('speed=plane');
   await until(`window.testCesiumScene && !testCesiumScene.isDestroyed() &&
     Object.values(circleMarkers).some(m=>Number.isFinite(m.sourceMarker?.ellipsoidHeight))`,
@@ -256,6 +270,18 @@ try {
     'The browser did not request local terrain');
   await until('testCesiumScene.globe.getHeight(Cesium.Cartographic.fromDegrees(14.41,49.41))>400',
     'The scene did not load the DEM surface');
+  const terrainCamera = await run('spatialMapSession.view.cameraState()');
+  await run(`(() => {
+    window.testCollisionFloor = testCesiumScene.globe.getHeight(Cesium.Cartographic.fromDegrees(14.41,49.41));
+    spatialMapSession.view.restoreCamera([14.41,49.41,testCollisionFloor+10,0,-90,0]);
+    document.querySelector('.leaflet-control-zoom-in').click();
+  })()`);
+  await until('testCesiumScene.camera.positionCartographic.height < testCollisionFloor+8',
+    'The zoom control did not approach the loaded surface');
+  assert(await run('testCesiumScene.camera.positionCartographic.height >= testCollisionFloor+2'),
+    'The zoom control crossed the loaded terrain clearance');
+  await run(`spatialMapSession.view.restoreCamera(${JSON.stringify(terrainCamera)})`);
+
   for (const height of [400000,35786000]) {
     const picked = await call('Runtime.evaluate', {expression:`(async function() {
       const scene = testCesiumScene;
@@ -333,6 +359,21 @@ try {
     from:'1700030001', to:'1700030021', dateMode:'month'
   })) assert.equal(restoredOptions[option], expected, 'Short link lost '+option);
   await call('Emulation.clearDeviceMetricsOverride');
+  const originalPose = await run('spatialMapSession.view.cameraState()');
+  await run("document.querySelector('.leaflet-control-zoom-in').click()");
+  await until(`spatialMapSession.view.cameraState()[2] < ${originalPose[2]} - 500`,
+    'Zoom in did not move along the oblique camera ray');
+  const lowerPose = await run('spatialMapSession.view.cameraState()');
+  await run("document.querySelector('.leaflet-control-zoom-out').click()");
+  await until(`spatialMapSession.view.cameraState()[2] > ${lowerPose[2]} + 300`,
+    'Zoom out did not reverse the oblique camera motion');
+  for (const pose of [lowerPose, await run('spatialMapSession.view.cameraState()')]) {
+    assert(pose[2] > 500, 'Flight crossed terrain');
+    for (const angle of [3,4,5]) {
+      assert(Math.abs(pose[angle] - originalPose[angle]) < 0.001, 'Zoom button changed camera orientation');
+    }
+  }
+
   await run(`document.querySelector('#mapViewModeButton').click()`);
   await until(`!spatialMapSession && !new URLSearchParams(location.search).has('camera')`, '2D URL retained the 3D camera');
   assert(await run(`document.querySelector('#sfPlane').checked`), 'Switching to 2D disabled the aircraft filter');
@@ -351,7 +392,7 @@ try {
   await until(`performance.timeOrigin !== ${flatNavigation} && typeof circleMarkers !== 'undefined' &&
     Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackID === 'plane')`, 'Explicit 2D aircraft link lost its track');
   assert.equal(await run('typeof Cesium'), 'undefined', 'Explicit 2D aircraft link loaded Cesium');
-  const seamCamera = '179.999,0.06,14000,0,-90,0';
+  const seamCamera = '179.999,0.06,20000,0,-90,0';
   const seamDate = '&from=1700030000&to=1700030003&dateMode=month';
   const seamQuery = 'view=3d&speed=ped&theme=dark&camera='+seamCamera+seamDate;
   const beforeCameraRequests = measurementRequests.length;
@@ -367,8 +408,8 @@ try {
     'The later cell winner hid a reading from the selected dates');
   await until(`testGroundBillboards?.get('walking-east')?.heightReference === Cesium.HeightReference.CLAMP_TO_TERRAIN`,
     'Ground marker was not clamped to terrain');
-  assert(await run(`testGroundBillboards.get('walking-east').width < 2 * Object.values(circleMarkers)[0].options.radius`),
-    '3D ground marker was not smaller than its 2D diameter');
+  assert(await run(`testGroundBillboards.get('walking-east').width === 2 * Object.values(circleMarkers)[0].options.radius`),
+    '3D magnification did not preserve the ground marker diameter');
   const cachedSeam = await call('Runtime.evaluate', {expression:
     `loadCachedMarkerRegions(parseMarkerStreamQueryParams(new URLSearchParams(${JSON.stringify(coldBounds.toString())}), 'ped'),
       unwrapMarkerBounds(parseMarkerStreamQueryParams(new URLSearchParams(${JSON.stringify(coldBounds.toString())}), 'ped')), false)
@@ -475,7 +516,7 @@ try {
   const tiltRequests = measurementRequests.slice(tiltRequestStart);
   const tiltZooms = tiltRequests.map(request => Number(request.searchParams.get('zoom')));
   const tiltMaxLatitude = Math.max(...tiltRequests.map(request => Number(request.searchParams.get('maxLat'))));
-  assert(new Set(tiltZooms).size > 1 && tiltRequests.length <= 5, 'The shallow view did not split foreground and background');
+  assert(new Set(tiltZooms).size > 1 && tiltRequests.length <= 13, 'The shallow view did not split foreground and background: '+tiltZooms.join(','));
   assert(tiltZooms[0] > Math.min(...tiltZooms), 'The foreground request should start before the overview');
   assert(tiltMaxLatitude >= 49.70 && tiltMaxLatitude < 50.10, 'The request did not bound the far edge');
   await until(`testGroundBillboards?.get('tilt-near')?.distanceDisplayCondition?.far > 50000 &&
@@ -493,7 +534,10 @@ try {
   await until(`markerRequestViewportKey === measurementRequestKey() && markerSettledToken === markerLoadToken &&
     Object.values(circleMarkers).filter(marker => marker.sourceMarker?.trackID === 'tilt-detail').length === 5`,
     'Lowering the camera did not load the missing foreground samples');
-  const approachingZooms = measurementRequests.slice(approachingRequestsStart).map(request => Number(request.searchParams.get('zoom')));
+  const approachingRequests = measurementRequests.slice(approachingRequestsStart);
+  assert(approachingRequests.some(request => request.searchParams.get('resolution') === 'raw'),
+    'The foreground did not request original measurements');
+  const approachingZooms = approachingRequests.map(request => Number(request.searchParams.get('zoom')));
   assert(Math.max(...approachingZooms) > Math.max(...tiltZooms), 'Moving closer did not request a higher-detail marker layer');
   console.log('Tilt viewport: '+tiltZooms.join(',')+' -> '+approachingZooms.join(',')+'; north edge '+tiltMaxLatitude+'°');
   assert(!errors.length && !failed.length, JSON.stringify({errors,failed}));

@@ -1131,6 +1131,55 @@ func (writer *stalledMarkerWriter) FlushError() error {
 	return nil
 }
 
+func TestSpatialMarkerStreamsUseOriginalRowsOnlyOnRequest(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "spatial-map.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	previous := db
+	db = store
+	defer func() { db = previous }()
+	original := database.Marker{TrackID: "walk", Date: 1700000000, Lat: 45, Lon: 10, Speed: 2, DoseRate: .4}
+	adjacent := original
+	adjacent.Date++
+	adjacent.Lon += .0000001
+	adjacent.DoseRate = .2
+	aggregate := original
+	aggregate.Zoom = 14
+	if err := store.InsertMarkersBulk(t.Context(), nil, []database.Marker{original, adjacent, aggregate}, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+		t.Fatal(err)
+	}
+	for name, handler := range map[string]http.HandlerFunc{
+		"ordinary": func(w http.ResponseWriter, r *http.Request) { streamMarkersHandler(w, r, nil) },
+		"filtered": filteredMarkersSSE(store, nil),
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, resolution := range []string{"", "aggregate", "raw"} {
+				recorder := httptest.NewRecorder()
+				request := httptest.NewRequest(http.MethodGet,
+					"/?spatial=1&zoom=14&minLat=44&maxLat=46&minLon=9&maxLon=11&realtime=0&speeds=ped&resolution="+resolution, nil)
+				handler(recorder, request)
+				body := recorder.Body.String()
+				want := 1
+				if resolution == "raw" {
+					want = 2
+				}
+				if got := strings.Count(body, "\"trackID\":\"walk\""); got != want || !strings.Contains(body, "event: done\ndata: end") {
+					t.Fatalf("resolution %q: expected %d measurements and end, got %q", resolution, want, body)
+				}
+				if (resolution == "raw") == strings.Contains(body, "\"aggregateKey\"") {
+					t.Fatalf("resolution %q: unexpected aggregation in %q", resolution, body)
+				}
+			}
+		})
+	}
+}
+
 func TestConcurrentInitialTrackStreamsReleaseDatabaseConnections(t *testing.T) {
 	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "initial-map.db")}
 	store, err := database.NewDatabase(config)

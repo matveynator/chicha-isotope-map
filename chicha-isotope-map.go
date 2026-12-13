@@ -8014,7 +8014,9 @@ func streamFilteredMarkers(boundary context.Context, store *database.Database, q
 			boundary, zoom, minLat, minLon, maxLat, maxLon, dateFrom, dateTo, ranges, store.Driver, aircraft)
 	} else {
 		layerZoom := zoom
-		detailedFlight := spatial && aircraft == database.AircraftInclude && zoom >= 15
+		resolution := query.Get("resolution")
+		detailedFlight := resolution == "raw" ||
+			(resolution == "" && spatial && aircraft == database.AircraftInclude && zoom >= 15)
 		if detailedFlight {
 			layerZoom = 0
 		}
@@ -8619,6 +8621,7 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	mapStreamZoom := mapMarkerStreamZoom(zoom)
+	rawMeasurements := q.Get("resolution") == "raw"
 	trackStreamZoom := zoom
 	if trackID != "" {
 		// Single-track views can afford denser precomputed layers while
@@ -8678,6 +8681,9 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 				streamZoom = 0
 			}
 		}
+		if rawMeasurements {
+			streamZoom = 0
+		}
 		baseSrc, errCh = db.StreamMarkerCards(ctx, trackID, streamZoom,
 			database.Bounds{MinLat: minLat, MinLon: minLon, MaxLat: maxLat, MaxLon: maxLon}, sr, aircraft, cardTiming)
 	}
@@ -8702,7 +8708,7 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 	var summaryCh <-chan markerStreamSummary
 	if !liveOnly {
 		streamSrc, summaryCh = summarizeMarkerStream(ctx, baseSrc, visibleBounds, dateFrom, dateTo)
-		if trackID == "" {
+		if trackID == "" && !rawMeasurements {
 			streamSrc = aggregateMarkers(ctx, streamSrc, nil, mapStreamZoom)
 		}
 	}

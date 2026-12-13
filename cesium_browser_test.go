@@ -131,10 +131,10 @@ func seedCesiumBrowserDatabase(t *testing.T, path string) {
 			marker.Zoom = zoom
 			markers = append(markers, marker)
 		}
-		if zoom >= 12 {
+		if zoom == 0 || zoom >= 12 {
 			for point := range 5 {
 				markers = append(markers, database.Marker{
-					TrackID: "tilt-detail", Zoom: zoom, Lat: 49.475 + float64(point)*.002, Lon: 14.41,
+					TrackID: "tilt-detail", Zoom: zoom, Lat: 49.448 + float64(point)*.0000001, Lon: 14.41,
 					Date: 1700050005 + int64(point), Speed: 2, DoseRate: .15 + float64(point)*.02,
 				})
 			}
