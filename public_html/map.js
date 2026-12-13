@@ -1213,18 +1213,18 @@ function initializeBaseLayerToggleButton() {
   }
 }
 
-// Keep the camera payload independent of the Leaflet viewport, which remains
-// available to select the initial measurements while Cesium loads.
+// Leaflet bounds support flat-map links. The 3D camera owns its footprint.
 function parseSharedCamera(rawCamera) {
   if (!rawCamera || rawCamera.length > 200) return null;
   const coordinates = rawCamera.split(',');
-  if (coordinates.length !== 6 || coordinates.some(coordinate => coordinate.trim() === '')) return null;
+  if (![6, 8].includes(coordinates.length) || coordinates.some(coordinate => coordinate.trim() === '')) return null;
   const camera = coordinates.map(Number);
   const [longitude, latitude, height, heading, pitch, roll] = camera;
   if (!camera.every(Number.isFinite) || Math.abs(longitude) > 180 || Math.abs(latitude) > 90 ||
       height < -10000 || height > 1e9 || Math.abs(heading) > 360 || Math.abs(pitch) > 90 || Math.abs(roll) > 360) {
     return null;
   }
+  if (camera.length === 8 && camera.slice(6).some(size => !Number.isInteger(size) || size < 1 || size > 32768)) return null;
   return camera;
 }
 
@@ -1348,6 +1348,8 @@ var markerLayerGroups = null;
 var markerLayerState = null;
 // Track the current viewport signature so we only reload on real view changes.
 var markerViewKey = '';
+let markerRequestViewportKey = null;
+let markerDateRangeKey = '';
 // Keep shared render helpers per view so overlap pruning stays consistent.
 var markerRenderState = null;
 // Persist filter choices so we can avoid reloading base layers on live toggles.
@@ -1394,6 +1396,12 @@ const offlineCacheDatabaseName = 'cim-offline-cache-v1';
 const offlineCacheStoreTiles = 'tiles';
 const offlineCacheStoreMarkerStreams = 'marker_streams';
 const offlineCacheStoreMeta = 'meta';
+const markerCachePresenceKey = 'pelora-marker-coverage-v2';
+const markerCacheMaxBytes = 32 * 1024 * 1024;
+const markerCacheMaxEntries = 96;
+const markerCacheMaxResponseBytes = 4 * 1024 * 1024;
+const markerCacheFreshMilliseconds = 5 * 60 * 1000;
+let offlineCacheDatabaseOpening;
 let latestCacheTrafficMode = 'network';
 let offlineCacheStatsSnapshot = null;
 let desktopRuntimeStatusLine = '';
@@ -1515,7 +1523,9 @@ function closeMapCacheResetConfirmModal() {
 }
 
 async function clearOfflineCacheWithConfirmation() {
+  markerLayerNames.concat(markerLiveLayerName).forEach(closeMarkerLayerStream);
   await offlineCacheStorage.clearAll();
+  recordMarkerCachePresence(false);
   offlineCacheStatsSnapshot = {
     tiles: { osm: 0, google: 0, mapbox: 0 },
     markers: 0,
@@ -1578,12 +1588,14 @@ function formatCompactBytes(byteCount) {
 }
 
 function openOfflineCacheDatabase() {
-  return new Promise(function(resolve, reject) {
+  if (offlineCacheDatabaseOpening) return offlineCacheDatabaseOpening;
+  offlineCacheDatabaseOpening = new Promise(function(resolve, reject) {
     if (!window.indexedDB) {
       reject(new Error('IndexedDB is not available'));
       return;
     }
-    const request = indexedDB.open(offlineCacheDatabaseName, 1);
+    const request = indexedDB.open(offlineCacheDatabaseName, 2);
+    let blocked = false;
     request.onupgradeneeded = function(event) {
       const db = event.target.result;
       if (!db.objectStoreNames.contains(offlineCacheStoreTiles)) {
@@ -1592,13 +1604,35 @@ function openOfflineCacheDatabase() {
       if (!db.objectStoreNames.contains(offlineCacheStoreMarkerStreams)) {
         db.createObjectStore(offlineCacheStoreMarkerStreams, { keyPath: 'key' });
       }
+      const streams = event.target.transaction.objectStore(offlineCacheStoreMarkerStreams);
+      streams.createIndex('coverage', ['scope', 'savedAt', 'query.minLat', 'query.minLon', 'query.maxLat', 'query.maxLon', 'byteSize']);
+      streams.createIndex('size', ['savedAt', 'byteSize', 'markerCount']);
       if (!db.objectStoreNames.contains(offlineCacheStoreMeta)) {
         db.createObjectStore(offlineCacheStoreMeta, { keyPath: 'key' });
       }
     };
-    request.onsuccess = function() { resolve(request.result); };
+    request.onsuccess = function() {
+      const connection = request.result;
+      if (blocked) {
+        connection.close();
+        return;
+      }
+      connection.onversionchange = function() {
+        connection.close();
+        offlineCacheDatabaseOpening = null;
+      };
+      resolve(connection);
+    };
     request.onerror = function() { reject(request.error || new Error('IndexedDB open failed')); };
+    request.onblocked = function() {
+      blocked = true;
+      reject(new Error('IndexedDB is waiting for another tab to close its cache'));
+    };
+  }).catch(function(error) {
+    offlineCacheDatabaseOpening = null;
+    throw error;
   });
+  return offlineCacheDatabaseOpening;
 }
 
 const offlineCacheStorage = {
@@ -1659,52 +1693,70 @@ const offlineCacheStorage = {
       tx.onerror = function() { reject(tx.error || new Error('IndexedDB provider tile cleanup failed')); };
     });
   },
-  async loadMarkerStream(streamKey) {
+  async findMarkerStreams(scope, requestBounds, legacyMatches) {
     const db = await openOfflineCacheDatabase();
     return new Promise(function(resolve, reject) {
-      const tx = db.transaction([offlineCacheStoreMarkerStreams], 'readonly');
-      const request = tx.objectStore(offlineCacheStoreMarkerStreams).get(streamKey);
-      request.onsuccess = function() { resolve(request.result || null); };
-      request.onerror = function() { reject(request.error || new Error('IndexedDB marker stream read failed')); };
-    });
-  },
-  async findMarkerStreams(matcher) {
-    const db = await openOfflineCacheDatabase();
-    return new Promise(function(resolve, reject) {
-      const matchedEntries = [];
+      const entries = [];
       const tx = db.transaction([offlineCacheStoreMarkerStreams], 'readonly');
       const store = tx.objectStore(offlineCacheStoreMarkerStreams);
-      const request = store.openCursor();
-      request.onsuccess = function(event) {
-        const cursor = event.target.result;
-        if (!cursor) {
-          resolve(matchedEntries);
+      const request = legacyMatches ? store.openCursor() :
+        store.index('coverage').openKeyCursor(IDBKeyRange.bound([scope, 0], [scope, Infinity]), 'prev');
+      let bytes = 0;
+      request.onsuccess = function() {
+        const cursor = request.result;
+        if (!cursor || entries.length >= 8 || bytes >= markerCacheMaxResponseBytes) {
+          resolve(entries);
           return;
         }
-        const markerStreamEntry = cursor.value;
-        let isMatch = false;
-        try {
-          isMatch = !!matcher(markerStreamEntry);
-        } catch (matcherError) {
-          isMatch = false;
+        if (legacyMatches) {
+          const entry = cursor.value;
+          if (legacyMatches(entry)) {
+            entries.push(entry);
+            bytes += entry.byteSize || 0;
+          }
+          cursor.continue();
+          return;
         }
-        if (isMatch) {
-          matchedEntries.push(markerStreamEntry);
+        const [, , minLat, minLon, maxLat, maxLon, byteSize] = cursor.key;
+        const coverage = unwrapMarkerBounds({minLat, minLon, maxLat, maxLon});
+        if (!markerCoverageIntersections(requestBounds, coverage).length) {
+          cursor.continue();
+          return;
         }
-        cursor.continue();
+        const entryRequest = store.get(cursor.primaryKey);
+        entryRequest.onsuccess = function() {
+          entries.push(entryRequest.result);
+          bytes += byteSize;
+          cursor.continue();
+        };
       };
-      request.onerror = function() {
-        reject(request.error || new Error('IndexedDB marker stream scan failed'));
-      };
+      tx.onabort = function() { reject(tx.error || new Error('IndexedDB marker coverage read failed')); };
     });
   },
   async saveMarkerStream(streamEntry) {
     const db = await openOfflineCacheDatabase();
     return new Promise(function(resolve, reject) {
       const tx = db.transaction([offlineCacheStoreMarkerStreams], 'readwrite');
-      tx.objectStore(offlineCacheStoreMarkerStreams).put(streamEntry);
-      tx.oncomplete = function() { resolve(); };
-      tx.onerror = function() { reject(tx.error || new Error('IndexedDB marker stream write failed')); };
+      const store = tx.objectStore(offlineCacheStoreMarkerStreams);
+      store.put(streamEntry);
+      const totals = {bytes: 0, entries: 0, markers: 0};
+      // Count index keys without cloning any cached marker arrays.
+      const scan = store.index('size').openKeyCursor(null, 'prev');
+      scan.onsuccess = function() {
+        const cursor = scan.result;
+        if (!cursor) return;
+        const [, bytes, markers] = cursor.key;
+        if (totals.entries < markerCacheMaxEntries && totals.bytes + bytes <= markerCacheMaxBytes) {
+          totals.bytes += bytes;
+          totals.entries++;
+          totals.markers += markers;
+        } else {
+          store.delete(cursor.primaryKey);
+        }
+        cursor.continue();
+      };
+      tx.oncomplete = function() { resolve(totals); };
+      tx.onabort = function() { reject(tx.error || new Error('IndexedDB marker stream write failed')); };
     });
   },
   async clearAll() {
@@ -1741,6 +1793,7 @@ function parseMarkerStreamQueryParams(params, layerName) {
     maxLon: maxLon,
     trackID: params.get('trackID') || '',
     speeds: params.get('speeds') || '',
+    spatial: params.get('spatial') || '',
     dateFrom: params.get('dateFrom') || '',
     dateTo: params.get('dateTo') || '',
     visibleMinLat: params.get('visibleMinLat') || '',
@@ -1752,86 +1805,67 @@ function parseMarkerStreamQueryParams(params, layerName) {
   };
 }
 
-function markerStreamBoundsContain(cachedBounds, requestedBounds) {
-  if (!cachedBounds || !requestedBounds) {
-    return false;
+function markerCacheMayHaveCoverage() {
+  try {
+    return localStorage.getItem(markerCachePresenceKey) === '1';
+  } catch {
+    return true;
   }
-  const boundsEpsilon = 0.000000001;
-  return cachedBounds.minLat <= requestedBounds.minLat + boundsEpsilon &&
-    cachedBounds.maxLat >= requestedBounds.maxLat - boundsEpsilon &&
-    cachedBounds.minLon <= requestedBounds.minLon + boundsEpsilon &&
-    cachedBounds.maxLon >= requestedBounds.maxLon - boundsEpsilon;
 }
 
-function markerStreamRequestCompatible(cachedQuery, requestedQuery) {
-  if (!cachedQuery || !requestedQuery) {
-    return false;
+function recordMarkerCachePresence(present) {
+  try {
+    if (present) localStorage.setItem(markerCachePresenceKey, '1');
+    else localStorage.removeItem(markerCachePresenceKey);
+  } catch {
+    // When storage is restricted, cache lookups must consult IndexedDB.
   }
-  return (cachedQuery.layerName || '') === (requestedQuery.layerName || '') &&
-    (cachedQuery.trackID || '') === (requestedQuery.trackID || '') &&
-    (cachedQuery.speeds || '') === (requestedQuery.speeds || '') &&
-    (cachedQuery.dateFrom || '') === (requestedQuery.dateFrom || '') &&
-    (cachedQuery.dateTo || '') === (requestedQuery.dateTo || '') &&
-    (cachedQuery.realtime || '') === (requestedQuery.realtime || '') &&
-    (cachedQuery.liveOnly || '') === (requestedQuery.liveOnly || '');
 }
 
-function mergeCachedMarkerStreams(markerStreamEntries, preferredZoom) {
-  if (!Array.isArray(markerStreamEntries) || markerStreamEntries.length === 0) {
-    return null;
-  }
-  const markerDedupSet = new Set();
-  const mergedMarkers = [];
-  let mergedSavedAt = 0;
-  markerStreamEntries.forEach(function(markerStreamEntry) {
-    const markers = Array.isArray(markerStreamEntry && markerStreamEntry.markers) ? markerStreamEntry.markers : [];
-    mergedSavedAt = Math.max(mergedSavedAt, Number(markerStreamEntry && markerStreamEntry.savedAt) || 0);
-    markers.forEach(function(markerRecord) {
-      const markerKey = markerRecord && markerRecord.id != null
-        ? `id:${markerRecord.id}`
-        : `p:${markerRecord && markerRecord.lat}:${markerRecord && markerRecord.lon}:${markerRecord && markerRecord.date}:${markerRecord && markerRecord.trackID}`;
-      if (markerDedupSet.has(markerKey)) {
-        return;
-      }
-      markerDedupSet.add(markerKey);
-      mergedMarkers.push(markerRecord);
+function markerCacheScope(query) {
+  return JSON.stringify([query.layerName, query.zoom, query.trackID, query.speeds, query.dateFrom, query.dateTo,
+    query.realtime, query.liveOnly, query.spatial]);
+}
+
+function unwrapMarkerBounds(bounds) {
+  return {...bounds, maxLon: bounds.maxLon < bounds.minLon ? bounds.maxLon + 360 : bounds.maxLon};
+}
+
+function markerCoverageIntersections(requestedBounds, cachedBounds) {
+  const offset = Math.floor((requestedBounds.minLon - cachedBounds.minLon) / 360) * 360;
+  return [offset, offset + 360].map(function(shift) {
+    return getBoundsIntersection(requestedBounds, {
+      minLat: cachedBounds.minLat, maxLat: cachedBounds.maxLat,
+      minLon: cachedBounds.minLon + shift, maxLon: cachedBounds.maxLon + shift
     });
-  });
-  return {
-    key: `merged:${preferredZoom}:${markerStreamEntries.length}`,
-    markers: mergedMarkers,
-    summary: null,
-    markerCount: mergedMarkers.length,
-    savedAt: mergedSavedAt,
-  };
+  }).filter(Boolean);
 }
 
-async function loadBestOfflineMarkerStream(layerName, params, exactStreamKey) {
-  const exactEntry = await offlineCacheStorage.loadMarkerStream(exactStreamKey);
-  if (exactEntry && Array.isArray(exactEntry.markers) && exactEntry.markers.length > 0) {
-    return exactEntry;
-  }
-  const requestedQuery = parseMarkerStreamQueryParams(params, layerName);
-  if (!requestedQuery) {
-    return null;
-  }
-  const matchingEntries = await offlineCacheStorage.findMarkerStreams(function(markerStreamEntry) {
-    if (!markerStreamEntry || !Array.isArray(markerStreamEntry.markers) || markerStreamEntry.markers.length === 0) {
-      return false;
+function subtractMarkerCoverage(regions, coveredBounds) {
+  return regions.flatMap(function(region) {
+    let remaining = [region];
+    for (const intersection of markerCoverageIntersections(region, coveredBounds)) {
+      remaining = remaining.flatMap(part => buildIncrementalBoundsRegions(intersection, part));
     }
-    const cachedQuery = markerStreamEntry.query || null;
-    if (!markerStreamRequestCompatible(cachedQuery, requestedQuery)) {
-      return false;
-    }
-    if (Number(cachedQuery.zoom) !== requestedQuery.zoom) {
-      return false;
-    }
-    return markerStreamBoundsContain(cachedQuery, requestedQuery);
+    return remaining;
   });
-  if (!matchingEntries || matchingEntries.length === 0) {
-    return null;
+}
+
+async function loadCachedMarkerRegions(query, requestBounds, allowLegacy) {
+  const scope = markerCacheScope(query);
+  function overlaps(entry) {
+    return entry.query && Array.isArray(entry.markers) &&
+      markerCoverageIntersections(requestBounds, unwrapMarkerBounds(entry.query)).length > 0;
   }
-  return mergeCachedMarkerStreams(matchingEntries, requestedQuery.zoom);
+  const entries = await offlineCacheStorage.findMarkerStreams(scope, requestBounds);
+  if (entries.length || !allowLegacy) return entries;
+  // Version 1 entries remain readable offline. Old spatial flight keys carry
+  // their height mode in the URL rather than in the cached query metadata.
+  return offlineCacheStorage.findMarkerStreams(scope, requestBounds, function(entry) {
+    if (!overlaps(entry) || entry.scope) return false;
+    const spatial = new URLSearchParams(entry.key.split(':').slice(2).join(':')).get('spatial') || '';
+    return markerCacheScope({...entry.query, spatial}) === scope;
+  });
 }
 
 async function readOfflineCacheStats() {
@@ -1922,28 +1956,12 @@ async function recordDownloadedTiles(downloadedTileCount) {
   await updateOfflineCacheStats(stats);
 }
 
-async function applyMarkerStatsDelta(previousEntry, nextEntry) {
+async function updateMarkerCacheStats(totals) {
   const stats = offlineCacheStatsSnapshot || await readOfflineCacheStats();
-  const safePrev = Math.max(0, Number(previousEntry && previousEntry.byteSize) || 0);
-  const safeNext = Math.max(0, Number(nextEntry && nextEntry.byteSize) || 0);
-  const previousCountRaw = previousEntry && previousEntry.markerCount != null
-    ? previousEntry.markerCount
-    : (previousEntry && Array.isArray(previousEntry.markers) ? previousEntry.markers.length : 0);
-  const nextCountRaw = nextEntry && nextEntry.markerCount != null
-    ? nextEntry.markerCount
-    : (nextEntry && Array.isArray(nextEntry.markers) ? nextEntry.markers.length : 0);
-  const safePrevMarkerCount = Math.max(0, Number(previousCountRaw) || 0);
-  const safeNextMarkerCount = Math.max(0, Number(nextCountRaw) || 0);
-  const hadPrevious = !!previousEntry;
-  const hasNext = !!nextEntry;
-  stats.markers = Math.max(0, (Number(stats.markers) || 0) - safePrev + safeNext);
-  stats.markerPoints = Math.max(0, (Number(stats.markerPoints) || 0) - safePrevMarkerCount + safeNextMarkerCount);
-  if (!hadPrevious && hasNext) {
-    stats.markerStreams = (Number(stats.markerStreams) || 0) + 1;
-  } else if (hadPrevious && !hasNext) {
-    stats.markerStreams = Math.max(0, (Number(stats.markerStreams) || 0) - 1);
-  }
-  stats.total = Math.max(0, stats.tiles.osm + stats.tiles.google + stats.tiles.mapbox + stats.markers);
+  stats.markers = totals.bytes;
+  stats.markerStreams = totals.entries;
+  stats.markerPoints = totals.markers;
+  stats.total = stats.tiles.osm + stats.tiles.google + stats.tiles.mapbox + totals.bytes;
   await updateOfflineCacheStats(stats);
 }
 
@@ -2277,6 +2295,7 @@ function stopSpatialMap() {
       spatialInitialLayer = null;
       setBaseLayer(layer);
     }
+    scheduleMeasurementViewportUpdate();
     return;
   }
   if (session.layer) map.attributionControl.removeAttribution(spatialImagery[session.layer].attribution);
@@ -2291,6 +2310,23 @@ function stopSpatialMap() {
   setBaseLayer(session.layer);
   refreshMapControlSelectedStates();
   refreshBaseLayerToggleIcon();
+  scheduleMeasurementViewportUpdate();
+}
+
+function useSpatialViewport(camera) {
+  const session = spatialMapSession;
+  if (!session) return;
+  session.viewport = null;
+  if (camera) {
+    session.viewport = {bounds: camera.bounds, zoom: camera.measurementZoom};
+    const center = map.getCenter();
+    const point = L.latLng(camera.lat, camera.lon);
+    if (map.getZoom() !== camera.zoom || map.distance(center, point) > 156543 / Math.pow(2, camera.zoom)) {
+      session.flatSetView.call(map, point, camera.zoom, {animate: false});
+    }
+  }
+  updateUrl();
+  scheduleMeasurementViewportUpdate();
 }
 
 function spatialMapFailed(error) {
@@ -2323,6 +2359,7 @@ function syncSpatialMap(enabled) {
   }
   spatialAssets.then(function() {
     if (generation !== spatialMapGeneration) return;
+    const directSpatialLoad = Boolean(spatialInitialLayer);
     const layer = spatialInitialLayer || getActiveBaseLayerName();
     spatialInitialLayer = null;
     [osmLayer, googleSatellite, mapboxSatellite].forEach(function(baseLayer) {
@@ -2343,17 +2380,7 @@ function syncSpatialMap(enabled) {
         failed: spatialMapFailed,
         measurementsLoading: function() { return initialMeasurementsPending; },
         markerFrame: function() { markMapStartup('cesium-marker-frame'); },
-        moved: function(camera) {
-          if (camera) {
-            const center = map.getCenter();
-            const point = L.latLng(camera.lat, camera.lon);
-            if (map.getZoom() !== camera.zoom || map.distance(center, point) > 156543 / Math.pow(2, camera.zoom)) {
-              flatSetView.call(map, point, camera.zoom, {animate: false});
-              return;
-            }
-          }
-          updateUrl();
-        }
+        moved: useSpatialViewport
       });
     } catch (error) {
       surface.remove();
@@ -2362,7 +2389,7 @@ function syncSpatialMap(enabled) {
     }
     const handlers = map._handlers.filter(handler => handler.enabled());
     handlers.forEach(handler => handler.disable());
-    spatialMapSession = {surface, layer: null, view, flatSetView, handlers};
+    spatialMapSession = {surface, layer: null, view, flatSetView, handlers, viewport: null};
     markMapStartup('cesium-initialized');
     updateMapAttributionPrefix();
     map.setView = function(center, zoom, options) {
@@ -2377,7 +2404,11 @@ function syncSpatialMap(enabled) {
     } else {
       view.setView(map.getCenter(), map.getZoom());
     }
-    updateUrl();
+    useSpatialViewport(view.cameraView());
+    if (directSpatialLoad && initialMeasurementsPending) {
+      cancelDebouncedMarkerUpdate();
+      updateMarkers(false);
+    }
     transferMarkerGraphics();
     syncMarkerLayerVisibility(loadSpeedFilterState());
     if (doseMarkerCanvasRenderer && map.hasLayer(doseMarkerCanvasRenderer)) {
@@ -4517,12 +4548,14 @@ document.addEventListener('DOMContentLoaded', function () {
 
   if (isTrackView) {
     map.on('zoomend', function() {
+      if (spatialMapSession) return;
       adjustMarkerRadius();
       scheduleTrackViewReload();
     });
-    map.on('moveend', scheduleTrackViewReload);
+    map.on('moveend', function() { if (!spatialMapSession) scheduleTrackViewReload(); });
   } else {
     map.on('zoomend', function() {
+      if (spatialMapSession) return;
       adjustMarkerRadius();
       if (trackPlaybackActive) {
         // Zoom changes the requested marker layer, so restart playback on a clean surface.
@@ -4541,6 +4574,7 @@ document.addEventListener('DOMContentLoaded', function () {
       debounceUpdateMarkers();
     });
     map.on('moveend', function() {
+      if (spatialMapSession) return;
       if (trackPlaybackActive || playbackMarkersRendered) {
         // Panning changes visible bounds, so replay overlays must be discarded before reloading markers.
         stopPlayback(true);
@@ -4566,8 +4600,8 @@ document.addEventListener('DOMContentLoaded', function () {
   initializeUIElements();
   initializeMobileControlDock();
   cancelDebouncedMarkerUpdate();
-  updateMarkers(false);
-  syncSpatialMap(initialSpatialView);
+  if (initialSpatialView) syncSpatialMap(true);
+  else updateMarkers(false);
   initializeDesktopAdminUI();
   createPlaybackCalendarControl();
   requestAnimationFrame(function() { markMapStartup('map-interface'); });
@@ -4995,14 +5029,13 @@ function createDateRangeSlider(){
 
   // The server streams points in track order so the first route can start immediately.
   function streamPlaybackMarkers(signal, speedTags, onTrackReady, onDone) {
-    const bounds = map.getBounds();
+    const viewport = visibleMeasurementViewport();
+    if (!viewport) { onDone(); return Promise.resolve(); }
+    const bounds = measurementRequestBounds(viewport.bounds);
     const range = resolvePlaybackRange();
     const params = new URLSearchParams({
-      zoom: map.getZoom(),
-      minLat: bounds.getSouthWest().lat,
-      minLon: bounds.getSouthWest().lng,
-      maxLat: bounds.getNorthEast().lat,
-      maxLon: bounds.getNorthEast().lng,
+      zoom: viewport.zoom,
+      ...bounds,
       dateFrom: Math.floor(range[0]),
       dateTo: Math.floor(range[1]),
       speeds: speedTags.join(','),
@@ -5884,20 +5917,54 @@ function initMarkerLayers() {
   };
 }
 
-function buildMarkerViewKey() {
-  if (!map) {
-    return '';
-  }
-  const bounds = map.getBounds();
-  const zoom = map.getZoom();
+function visibleMeasurementViewport() {
+  if (spatialMapSession) return spatialMapSession.viewport;
+  if (spatialMapWanted && spatialInitialLayer) return null;
+  return map ? {bounds: captureBoundsSnapshot(map.getBounds()), zoom: map.getZoom()} : null;
+}
+
+function buildMarkerViewKey(viewport = visibleMeasurementViewport()) {
+  if (!viewport) return '';
+  const {bounds, zoom} = viewport;
   // Round to fixed precision so minor float drift doesn't thrash reloads.
-  return [
-    zoom,
-    bounds.getSouthWest().lat.toFixed(5),
-    bounds.getSouthWest().lng.toFixed(5),
-    bounds.getNorthEast().lat.toFixed(5),
-    bounds.getNorthEast().lng.toFixed(5),
-  ].join('|');
+  return [spatialMapSession ? '3d' : '2d', zoom, bounds.minLat.toFixed(5), bounds.minLon.toFixed(5), bounds.maxLat.toFixed(5), bounds.maxLon.toFixed(5)].join('|');
+}
+
+function measurementRequestKey(viewport = visibleMeasurementViewport()) {
+  if (viewport && isTrackView && !shouldLimitTrackViewToViewport()) return String(viewport.zoom);
+  return buildMarkerViewKey(viewport);
+}
+
+function scheduleMeasurementViewportUpdate() {
+  if (measurementRequestKey() === markerRequestViewportKey) return;
+  if (isTrackView) {
+    scheduleTrackViewReload();
+  } else if (trackPlaybackActive || playbackMarkersRendered) {
+    stopPlayback(true);
+  } else {
+    debounceUpdateMarkers();
+  }
+}
+
+// Keep longitude unwrapped for overlap calculations, then encode a crossing
+// rectangle as west > east for the database's two indexed longitude ranges.
+function snapMarkerCoverage(bounds, zoom) {
+  const scale = 2 ** zoom;
+  // Match server cell boundaries so a cached cell keeps its strongest point
+  // when the next viewport only needs the adjacent cells.
+  const west = Math.floor(bounds.minLon * scale) || -1;
+  const east = Math.ceil(bounds.maxLon * scale) || 1;
+  const south = Math.floor(bounds.minLat * scale) || -1;
+  const north = Math.ceil(bounds.maxLat * scale) || 1;
+  return {minLat: Math.max(-90, south / scale), minLon: west / scale,
+    maxLat: Math.min(90, north / scale), maxLon: east / scale};
+}
+
+function measurementRequestBounds(bounds) {
+  if (bounds.maxLon - bounds.minLon >= 360) return {...bounds, minLon: -180, maxLon: 180};
+  const normalizeLongitude = longitude => longitude - 360 * Math.ceil((longitude - 180) / 360);
+  const west = normalizeLongitude(bounds.minLon);
+  return {...bounds, minLon: west === 180 ? -180 : west, maxLon: normalizeLongitude(bounds.maxLon)};
 }
 
 function captureBoundsSnapshot(bounds) {
@@ -5935,10 +6002,9 @@ function boundsContainPoint(boundsSnapshot, lat, lon) {
   if (!boundsSnapshot) {
     return false;
   }
-  return lat >= boundsSnapshot.minLat &&
-    lat <= boundsSnapshot.maxLat &&
-    lon >= boundsSnapshot.minLon &&
-    lon <= boundsSnapshot.maxLon;
+  const longitude = lon + 360 * Math.ceil((boundsSnapshot.minLon - lon) / 360);
+  return lat >= boundsSnapshot.minLat && lat <= boundsSnapshot.maxLat &&
+    longitude >= boundsSnapshot.minLon && longitude <= boundsSnapshot.maxLon;
 }
 
 function boundsContainBounds(outerBounds, innerBounds) {
@@ -6229,212 +6295,205 @@ function shouldOnlyToggleLive(prev, next) {
   return baseSame && liveOnly;
 }
 
-function startMarkerLayerStream(layerName, params, viewKey, handlers) {
-  if (!params) {
-    return;
-  }
-  initMarkerLayers();
+function startMarkerLayerStream(layerName, params, viewKey, handlers, refreshCache = false) {
   const state = markerLayerState[layerName];
-  if (!state) {
-    return;
-  }
-  const enableMarkerStreamCache = !window.desktopWebViewMode;
   if (layerName === 'plane') params.set('spatial', '1');
-  const streamKey = `v6:${layerName}:${params.toString()}`;
-  const streamQuery = parseMarkerStreamQueryParams(params, layerName);
-  if (!state.pendingStreams) {
-    state.streamFailed = false;
-  }
-  state.pendingStreams = (state.pendingStreams || 0) + 1;
-  state.loaded = false;
-  state.viewKey = viewKey || '';
-  let streamSummary = null;
-  let streamMin = Infinity;
-  let streamMax = -Infinity;
-  let streamSettled = false;
-  const streamedMarkers = [];
-
-  function markStreamFinished(streamSucceeded) {
-    if (!streamSucceeded) {
-      state.streamFailed = true;
-    }
-    state.pendingStreams = Math.max(0, (state.pendingStreams || 0) - 1);
-    state.loaded = !state.streamFailed && state.pendingStreams === 0;
-  }
-
-  function emitFromCache(entry) {
-    if (!entry || !Array.isArray(entry.markers)) {
-      return false;
-    }
-    entry.markers.forEach(function(marker) {
-      if (typeof marker.date === 'number') {
-        streamMin = Math.min(streamMin, marker.date);
-        streamMax = Math.max(streamMax, marker.date);
-      }
-      if (handlers && typeof handlers.onMarker === 'function') {
-        handlers.onMarker(marker);
-      }
-    });
-    streamSummary = entry.summary || null;
-    latestCacheTrafficMode = 'cache';
-    renderOfflineCacheStatus();
-    if (handlers && typeof handlers.onDone === 'function') {
-      handlers.onDone(streamSummary, streamMin, streamMax);
-    }
-    markStreamFinished(true);
-    return true;
-  }
-
-  async function persistStreamCache() {
-    if (!enableMarkerStreamCache) {
-      return;
-    }
-    const payload = { markers: streamedMarkers, summary: streamSummary || null };
-    const encoded = JSON.stringify(payload);
-    const byteSize = new Blob([encoded]).size;
-    const markerCount = streamedMarkers.length;
-    const previousEntry = await offlineCacheStorage.loadMarkerStream(streamKey);
-    const nextEntry = {
-      key: streamKey,
-      layerName: layerName,
-      query: streamQuery,
-      markers: streamedMarkers,
-      summary: streamSummary || null,
-      byteSize: byteSize,
-      markerCount: markerCount,
-      savedAt: Date.now(),
-    };
-    await offlineCacheStorage.saveMarkerStream(nextEntry);
-    await applyMarkerStatsDelta(previousEntry || null, nextEntry);
-  }
-
-  const shouldReadMarkerStreamFromOfflineCache = !navigator.onLine && !window.desktopWebViewMode;
-  if (shouldReadMarkerStreamFromOfflineCache) {
-    if (!enableMarkerStreamCache) {
-      if (handlers && typeof handlers.onError === 'function') {
-        handlers.onError();
-      }
-      markStreamFinished(false);
-      return;
-    }
-    loadBestOfflineMarkerStream(layerName, params, streamKey)
-      .then(function(cachedEntry) {
-        if (!emitFromCache(cachedEntry)) {
-          if (handlers && typeof handlers.onError === 'function') {
-            handlers.onError();
-          }
-          markStreamFinished(false);
-        }
-      })
-      .catch(function() {
-        if (handlers && typeof handlers.onError === 'function') {
-          handlers.onError();
-        }
-        markStreamFinished(false);
-      });
-    return;
-  }
-
-  if (measureMapStartup) params.set('perf', '1');
+  const query = parseMarkerStreamQueryParams(params, layerName);
+  const requestBounds = unwrapMarkerBounds(query);
   const endpoint = layerName === 'plane' ? '/stream_filtered_markers' : '/stream_markers';
-  const es = new EventSource(endpoint + '?' + params.toString());
-  if (!state.source || typeof state.source.add !== 'function') {
-    state.source = new Set();
-  }
-  state.source.add(es);
-  es.addEventListener('open', function() { markMapStartup('sse-open'); }, {once: true});
-
-  es.onmessage = e => {
-    let marker;
-    try {
-      marker = JSON.parse(e.data);
-    } catch (err) {
-      return;
-    }
-    if (!marker) {
-      return;
-    }
-    markMapStartup('marker-received');
-    if (enableMarkerStreamCache) streamedMarkers.push(marker);
-    if (typeof marker.date === 'number') {
-      streamMin = Math.min(streamMin, marker.date);
-      streamMax = Math.max(streamMax, marker.date);
-    }
-    if (handlers && typeof handlers.onMarker === 'function') {
-      handlers.onMarker(marker);
+  const supportsCache = !window.desktopWebViewMode;
+  const live = layerName === markerLiveLayerName;
+  let closed = false;
+  let closeStream;
+  const session = {
+    close: function() {
+      closed = true;
+      if (closeStream) closeStream(false);
     }
   };
+  state.source.add(session);
+  if (!state.pendingStreams) state.streamFailed = false;
+  state.pendingStreams++;
+  state.loaded = false;
+  state.viewKey = viewKey;
 
-  es.addEventListener('meta', e => {
-    try {
-      streamSummary = JSON.parse(e.data);
-    } catch (err) {
-      streamSummary = null;
-    }
-  });
-
-  function finishStream(event) {
-    if (streamSettled) {
-      return;
-    }
-    if (!event || event.data !== 'end') {
-      failStreamWithCacheFallback();
-      return;
-    }
-    streamSettled = true;
-    persistStreamCache()
-      .then(function() {
-        latestCacheTrafficMode = 'network';
-        renderOfflineCacheStatus();
-      })
-      .catch(function(error) {
-        console.warn('marker stream cache save failed:', error);
-      });
-    state.source.delete(es);
-    markStreamFinished(true);
-    if (handlers && typeof handlers.onDone === 'function') {
-      handlers.onDone(streamSummary, streamMin, streamMax);
-    }
-    es.close();
+  function finish(success, summary, queriedServer) {
+    if (closed) return;
+    session.close();
+    state.source.delete(session);
+    state.streamFailed ||= !success;
+    state.pendingStreams--;
+    state.loaded = !state.streamFailed && state.pendingStreams === 0;
+    if (success) handlers.onDone(summary, queriedServer);
+    else handlers.onError();
   }
 
-  function failStreamWithCacheFallback() {
-    if (streamSettled) {
-      return;
-    }
-    streamSettled = true;
-    state.source.delete(es);
-    if (!enableMarkerStreamCache) {
-      if (handlers && typeof handlers.onError === 'function') {
-        handlers.onError();
-      }
-      markStreamFinished(false);
-      es.close();
-      return;
-    }
-    loadBestOfflineMarkerStream(layerName, params, streamKey)
-      .then(function(cachedEntry) {
-        if (emitFromCache(cachedEntry)) {
+  function cacheResponse(streamParams, markers, summary, bytes) {
+    const streamQuery = parseMarkerStreamQueryParams(streamParams, layerName);
+    const scope = markerCacheScope(streamQuery);
+    const entry = {
+      key: JSON.stringify([scope, streamQuery.minLat, streamQuery.minLon, streamQuery.maxLat, streamQuery.maxLon]),
+      scope,
+      query: streamQuery, markers: [...markers.values()], summary, byteSize: bytes,
+      markerCount: markers.size, savedAt: Date.now()
+    };
+    offlineCacheStorage.saveMarkerStream(entry).then(function(totals) {
+      recordMarkerCachePresence(totals.entries > 0);
+      return updateMarkerCacheStats(totals);
+    }).catch(function(error) {
+      console.warn('marker stream cache save failed:', error);
+    });
+  }
+
+  function streamRegion(region, provisional, summaries) {
+    return new Promise(function(resolve) {
+      const streamParams = new URLSearchParams(params);
+      const bounds = measurementRequestBounds(region);
+      for (const field of ['minLat', 'minLon', 'maxLat', 'maxLon']) streamParams.set(field, bounds[field]);
+      const url = new URLSearchParams(streamParams);
+      url.set('batch', '1');
+      if (measureMapStartup) url.set('perf', '1');
+      const source = new EventSource(endpoint + '?' + url.toString());
+      const markers = new Map();
+      const superseded = new Set();
+      let bytes = 0;
+      let summary = null;
+      closeStream = function(success) {
+        source.close();
+        closeStream = null;
+        if (success) {
+          if (summary) summaries.push(summary);
+          if (supportsCache && bytes <= markerCacheMaxResponseBytes) cacheResponse(streamParams, markers, summary, bytes);
+          handlers.onRegionUpdated?.(region, provisional, superseded);
+        }
+        resolve(success);
+      };
+      source.addEventListener('open', function() { markMapStartup('sse-open'); }, {once: true});
+      function receiveMarkers(event) {
+        let records;
+        try {
+          const decoded = JSON.parse(event.data);
+          records = event.type === 'markers' ? decoded : [decoded];
+          if (!Array.isArray(records) || records.some(marker => !marker || !Number.isFinite(marker.lat) || !Number.isFinite(marker.lon))) {
+            throw new Error('Invalid marker records');
+          }
+        } catch (error) {
+          console.warn('invalid marker stream message:', error);
+          closeStream(false);
           return;
         }
-        if (handlers && typeof handlers.onError === 'function') {
-          handlers.onError();
+        markMapStartup('marker-received');
+        if (supportsCache && bytes <= markerCacheMaxResponseBytes) {
+          // UTF-16 length times three bounds the UTF-8 bytes without re-encoding.
+          bytes += event.data.length * 3 + 1;
+          if (bytes > markerCacheMaxResponseBytes) markers.clear();
         }
-        markStreamFinished(false);
-      })
-      .catch(function() {
-        if (handlers && typeof handlers.onError === 'function') {
-          handlers.onError();
+        for (const marker of records) {
+          const key = markerRenderKey(marker);
+          const replacesCache = provisional.has(key);
+          if (replacesCache) superseded.add(key);
+          if (supportsCache && bytes <= markerCacheMaxResponseBytes) markers.set(key, marker);
+          handlers.onMarker(marker, false, replacesCache);
         }
-        markStreamFinished(false);
+      }
+      source.onmessage = receiveMarkers;
+      source.addEventListener('markers', receiveMarkers);
+      source.addEventListener('meta', function(event) {
+        try {
+          summary = JSON.parse(event.data);
+        } catch (error) {
+          console.warn('invalid marker stream summary:', error);
+        }
       });
-    es.close();
+      source.addEventListener('done', function(event) { closeStream(event.data === 'end'); });
+      source.onerror = function() { closeStream(false); };
+    });
   }
 
-  es.addEventListener('done', finishStream);
+  async function load() {
+    const online = navigator.onLine;
+    let missing = [requestBounds];
+    const provisional = new Map();
+    const summaries = [];
+    let cached = [];
+    if (supportsCache && (!online || (!live && markerCacheMayHaveCoverage()))) {
+      try {
+        cached = await loadCachedMarkerRegions(query, requestBounds, !online);
+      } catch (error) {
+        console.warn('marker stream cache read failed:', error);
+      }
+    }
+    if (closed) return;
+    const newerCoverage = [];
+    for (const entry of cached) {
+      const fresh = !online || (!refreshCache && Date.now() - entry.savedAt < markerCacheFreshMilliseconds);
+      const coverage = unwrapMarkerBounds(entry.query);
+      if (fresh) missing = subtractMarkerCoverage(missing, coverage);
+      for (const marker of entry.markers) {
+        if (!boundsContainPoint(requestBounds, marker.lat, marker.lon) ||
+            newerCoverage.some(bounds => boundsContainPoint(bounds, marker.lat, marker.lon))) continue;
+        if (!fresh) provisional.set(markerRenderKey(marker), marker);
+        handlers.onMarker(marker, !fresh, false);
+      }
+      newerCoverage.push(coverage);
+      const visibleBounds = unwrapMarkerBounds({
+        minLat: Number(entry.query.visibleMinLat), minLon: Number(entry.query.visibleMinLon),
+        maxLat: Number(entry.query.visibleMaxLat), maxLon: Number(entry.query.visibleMaxLon)
+      });
+      // A cached summary describes its recorded visible rectangle, which may
+      // include points outside the current view when only a strip overlaps.
+      if (fresh && entry.summary && ['visibleMinLat', 'visibleMinLon', 'visibleMaxLat', 'visibleMaxLon'].every(field =>
+        query[field] === entry.query[field]) && markerCoverageIntersections(requestBounds, visibleBounds).length) summaries.push(entry.summary);
+    }
+    if (cached.length) {
+      markMapStartup('marker-cache-hit');
+      latestCacheTrafficMode = 'cache';
+      renderOfflineCacheStatus();
+    }
+    if (!online) {
+      finish(cached.length > 0, combineMarkerRegionSummaries(summaries));
+      return;
+    }
+    // Highly fragmented coverage would otherwise turn a pan into a long
+    // sequence of tiny HTTP requests.
+    if (missing.length > 4) missing = [requestBounds];
+    let success = true;
+    for (const region of missing) {
+      if (closed) return;
+      if (!await streamRegion(region, provisional, summaries)) success = false;
+    }
+    if (closed) return;
+    if (!success && live && supportsCache) {
+      const [fallback] = await loadCachedMarkerRegions(query, requestBounds, true);
+      if (closed) return;
+      if (fallback) {
+        for (const marker of fallback.markers) {
+          if (boundsContainPoint(requestBounds, marker.lat, marker.lon)) handlers.onMarker(marker);
+        }
+        finish(true, fallback.summary);
+        return;
+      }
+    }
+    if (missing.length && success) {
+      latestCacheTrafficMode = 'network';
+      renderOfflineCacheStatus();
+    }
+    finish(success, combineMarkerRegionSummaries(summaries), missing.length > 0);
+  }
 
-  es.onerror = () => {
-    failStreamWithCacheFallback();
+  load().catch(function(error) {
+    console.warn('marker layer load failed:', error);
+    finish(false);
+  });
+}
+
+function combineMarkerRegionSummaries(summaries) {
+  if (!summaries.length) return null;
+  const visible = summaries.filter(summary => summary.visibleCount > 0);
+  return {
+    visibleCount: visible.reduce((count, summary) => count + summary.visibleCount, 0),
+    visibleMinTs: visible.length ? Math.min(...visible.map(summary => summary.visibleMinTs)) : 0,
+    visibleMaxTs: visible.length ? Math.max(...visible.map(summary => summary.visibleMaxTs)) : 0
   };
 }
 
@@ -6463,14 +6522,12 @@ function updateLiveLayerOnly(state, options) {
     }
     closeMarkerLayerStream(markerLiveLayerName);
     clearMarkerLayerGroup(markerLiveLayerName);
-    const bounds = map.getBounds();
-    const prefetchBounds = expandBoundsSnapshot(captureBoundsSnapshot(bounds), 0.5);
+    const viewport = visibleMeasurementViewport();
+    if (!viewport) { if (manageLoadingOverlay && loadingEl) loadingEl.style.display = 'none'; return; }
+    const requestBounds = spatialMapSession ? viewport.bounds : expandBoundsSnapshot(viewport.bounds, 0.5);
     const params = new URLSearchParams({
-      zoom: map.getZoom(),
-      minLat: prefetchBounds.minLat,
-      minLon: prefetchBounds.minLon,
-      maxLat: prefetchBounds.maxLat,
-      maxLon: prefetchBounds.maxLon,
+      zoom: viewport.zoom,
+      ...measurementRequestBounds(requestBounds),
       realtime: '1',
       liveOnly: '1',
     });
@@ -6529,7 +6586,7 @@ function updateLiveLayerOnly(state, options) {
   markerFilterState = cloneMarkerFilterState(state);
 }
 
-function updateMapMarkers(loadingEl, forceReload, loadToken) {
+function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
   initMarkerLayers();
   if (!map || !markerLayerGroups) {
     markerSettledToken = loadToken;
@@ -6541,18 +6598,17 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
   const prevState = markerFilterState;
   const baseChanged = baseFiltersChanged(prevState, state);
   const liveChanged = liveFilterChanged(prevState, state);
-  const viewKey = buildMarkerViewKey();
+  const viewKey = buildMarkerViewKey(viewport);
   const viewChanged = viewKey && viewKey !== markerViewKey;
-  const bounds = map.getBounds();
-  const viewportBounds = captureBoundsSnapshot(bounds);
-  const prefetchBounds = expandBoundsSnapshot(viewportBounds, 0.5);
+  const {bounds: viewportBounds, zoom} = viewport;
+  const coverageBounds = snapMarkerCoverage(viewportBounds, zoom);
+  const prefetchBounds = spatialMapSession ? coverageBounds : snapMarkerCoverage(expandBoundsSnapshot(viewportBounds, 0.5), zoom);
   const previousViewport = markerViewportState;
   const anyBaseEnabled = markerLayerNames.some(function(name) {
     return markerLayerEnabled(name, state);
   });
   const shouldReload = forceReload || viewChanged || (anyBaseEnabled && (!previousViewport || !previousViewport.bounds));
-  const zoom = map.getZoom();
-  const zoomChanged = !previousViewport || previousViewport.zoom !== zoom;
+  const zoomChanged = !previousViewport || previousViewport.zoom !== zoom || previousViewport.spatial !== Boolean(spatialMapSession);
   const canUseIncrementalReload = shouldReload &&
     !forceReload &&
     !baseChanged &&
@@ -6560,14 +6616,24 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
     !!previousViewport &&
     !!previousViewport.bounds;
   const missingRegions = canUseIncrementalReload
-    ? buildIncrementalBoundsRegions(previousViewport.bounds, viewportBounds)
-    : [viewportBounds];
+    ? subtractMarkerCoverage([coverageBounds], previousViewport.bounds)
+    : [coverageBounds];
   if (shouldReload) {
     markerViewKey = viewKey;
   }
 
+  const retiringLayers = new Set();
   if (shouldReload && !canUseIncrementalReload) {
-    clearMarkerLayerGroups();
+    if (spatialMapSession && !forceReload && previousViewport) {
+      // Keep the previous frame visible until each layer has a replacement
+      // at the new scale. Same-scale pans keep the overlapping primitives.
+      for (const name of markerLayerNames) {
+        closeMarkerLayerStream(name);
+        retiringLayers.add(name);
+      }
+    } else {
+      clearMarkerLayerGroups();
+    }
     markerRenderState = createMarkerRenderState(zoom);
   } else if (!markerRenderState) {
     markerRenderState = createMarkerRenderState(map.getZoom());
@@ -6576,6 +6642,9 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
   syncMarkerLayerVisibility(state);
 
   const savedRange = loadCustomDateRangeState();
+  const dateRangeKey = savedRange?.join(':') || '';
+  const dateRangeChanged = dateRangeKey !== markerDateRangeKey;
+  markerDateRangeKey = dateRangeKey;
 
   const renderQueue = [];
   let renderQueueIndex = 0;
@@ -6583,18 +6652,19 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
   let pendingRenderItems = 0;
   let firstVisibleMarkerRendered = false;
   let streamsFinalized = false;
+  let visibleNetworkUsed = false;
   let prefetchStarted = false;
   let prefetchRunning = false;
   let prefetchFailed = false;
   const prefetchRequests = [];
   const prioritizeViewport = shouldReload && !canUseIncrementalReload;
-  const peripheralRegions = prioritizeViewport ? buildIncrementalBoundsRegions(viewportBounds, prefetchBounds) : [];
+  const peripheralRegions = prioritizeViewport ? buildIncrementalBoundsRegions(coverageBounds, prefetchBounds) : [];
 
   function isActiveLoad() {
     return loadToken === markerLoadToken;
   }
 
-  function enqueueMarker(marker, layerName) {
+  function enqueueMarker(marker, layerName, provisional, replacesCache) {
     if (!isActiveLoad()) {
       return;
     }
@@ -6602,10 +6672,14 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
     // A burst of EventSource callbacks can otherwise delay the render queue's first frame.
     if (!firstVisibleMarkerRendered && boundsContainPoint(viewportBounds, marker.lat, marker.lon)) {
       firstVisibleMarkerRendered = true;
-      renderQueuedMarker(marker, layerName);
+      renderQueuedMarker(marker, layerName, provisional, replacesCache);
       return;
     }
-    renderQueue.push({ marker: marker, layerName: layerName });
+    enqueueMarkerRender({marker, layerName, provisional, replacesCache});
+  }
+
+  function enqueueMarkerRender(entry) {
+    renderQueue.push(entry);
     pendingRenderItems += 1;
     if (!renderScheduled) {
       renderScheduled = true;
@@ -6626,7 +6700,8 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
       const entry = renderQueue[renderQueueIndex];
       renderQueue[renderQueueIndex] = null;
       renderQueueIndex += 1;
-      renderQueuedMarker(entry.marker, entry.layerName);
+      if (entry.reconcile) entry.reconcile();
+      else renderQueuedMarker(entry.marker, entry.layerName, entry.provisional, entry.replacesCache);
       pendingRenderItems -= 1;
     }
     if (renderQueueIndex < renderQueue.length) {
@@ -6639,7 +6714,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
     finalizeStreams();
   }
 
-  function renderQueuedMarker(m, layerName) {
+  function renderQueuedMarker(m, layerName, provisional, replacesCache) {
     const group = markerLayerGroups[layerName];
     if (!group) {
       return;
@@ -6648,8 +6723,9 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
     const key = markerRenderKey(m);
     const markerKey = m.aggregateKey ? layerName + ':' + key : key;
     const existing = circleMarkers[markerKey];
-    if (m.aggregateKey && existing && existing.layerGroupName === layerName &&
-        existing.sourceMarker && !markerWinsCell(m, existing.sourceMarker)) return;
+    if (existing?.layerGroupName === layerName && existing.sourceMarker && !(existing.provisionalCache && replacesCache)) {
+      if (m.aggregateKey ? !markerWinsCell(m, existing.sourceMarker) : existing.sourceMarker.id === m.id) return;
+    }
     let marker;
     if (m.speed < 0) { // realtime marker with value inside the circle
       const nowSec = Date.now() / 1000;
@@ -6673,6 +6749,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
     marker.sourceMarker = m;
     marker.markerLat = m.lat;
     marker.markerLon = m.lon;
+    marker.provisionalCache = provisional;
     removeMarkerByKey(markerKey);
     marker.markerKey = markerKey;
     marker.layerGroupName = layerName;
@@ -6682,7 +6759,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
     if (m.speed >= 0) {
       attachTrackMarkerHitTarget(marker, m, group);
     }
-    if (m.speed >= 0 && (!spatialMapWanted || layerName !== 'plane') && markerRenderState.pruneOverlap) {
+    if (m.speed >= 0 && !spatialMapSession && markerRenderState.pruneOverlap) {
       markerRenderState.pruneOverlap(markerKey, m.lat, m.lon, marker.options && marker.options.radius, m.doseRate);
     }
   }
@@ -6723,7 +6800,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
     finishInitialMeasurements();
     const connection = navigator.connection;
     const slowConnection = connection && (connection.saveData || connection.rtt >= 200 || connection.downlink <= 3);
-    if (prioritizeViewport && !prefetchStarted && !baseStreamFailed && peripheralRegions.length && !slowConnection && !state.plane) {
+    if (prioritizeViewport && visibleNetworkUsed && !prefetchStarted && !baseStreamFailed && peripheralRegions.length && !slowConnection && !state.plane) {
       prefetchStarted = true;
       markerLayerNames.forEach(function(name) {
         if (!markerLayerEnabled(name, state)) return;
@@ -6773,9 +6850,11 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
     let datedMarkerCount = summaryMarkerCount;
     const renderedRange = collectRenderedVisibleDateRange();
     const hasRenderedVisibleDateRange = renderedRange.count > 0 && Number.isFinite(renderedRange.minTs) && Number.isFinite(renderedRange.maxTs);
-    if ((!sliderRange || datedMarkerCount <= 0 || !canUseDateRangeSummary) && hasRenderedVisibleDateRange) {
+    if (hasRenderedVisibleDateRange) {
       datedMarkerCount = Math.max(datedMarkerCount, renderedRange.count);
-      sliderRange = normalizeDateSliderRange(renderedRange.minTs, renderedRange.maxTs);
+      sliderRange = normalizeDateSliderRange(
+        Math.min(sliderRange?.[0] ?? Infinity, renderedRange.minTs),
+        Math.max(sliderRange?.[1] ?? -Infinity, renderedRange.maxTs));
     }
     const needSlider = datedMarkerCount > 0 && !!sliderRange;
     if (needSlider && window.__setDateSliderVisibility){
@@ -6789,7 +6868,8 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
     }
     markerViewportState = {
       zoom: zoom,
-      bounds: baseStreamFailed ? null : (prefetchRunning && !prefetchFailed && !prefetchRequests.length ? prefetchBounds : viewportBounds),
+      spatial: Boolean(spatialMapSession),
+      bounds: baseStreamFailed ? null : (prefetchRunning && !prefetchFailed && !prefetchRequests.length ? prefetchBounds : coverageBounds),
     };
     markerSettledToken = loadToken;
     if (loadingEl) loadingEl.style.display = 'none';
@@ -6804,16 +6884,17 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
   }
 
   function buildStreamParamsForBounds(speedTag, includeRealtime, liveOnly, boundsSnapshot) {
-    const requestBounds = boundsSnapshot || viewportBounds;
+    const requestBounds = measurementRequestBounds(boundsSnapshot || viewportBounds);
     const params = new URLSearchParams({
       zoom: zoom,
-      minLat: requestBounds.minLat,
-      minLon: requestBounds.minLon,
-      maxLat: requestBounds.maxLat,
-      maxLon: requestBounds.maxLon,
+      ...requestBounds,
     });
     if (speedTag) {
       params.set('speeds', speedTag);
+      if (savedRange) {
+        params.set('dateFrom', Math.floor(savedRange[0]));
+        params.set('dateTo', Math.floor(savedRange[1]));
+      }
     }
     if (includeRealtime) {
       params.set('realtime', '1');
@@ -6823,12 +6904,11 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
     if (liveOnly) {
       params.set('liveOnly', '1');
     }
-    if (viewportBounds) {
-      params.set('visibleMinLat', viewportBounds.minLat);
-      params.set('visibleMinLon', viewportBounds.minLon);
-      params.set('visibleMaxLat', viewportBounds.maxLat);
-      params.set('visibleMaxLon', viewportBounds.maxLon);
-    }
+    const visibleBounds = measurementRequestBounds(viewportBounds);
+    params.set('visibleMinLat', visibleBounds.minLat);
+    params.set('visibleMinLon', visibleBounds.minLon);
+    params.set('visibleMaxLat', visibleBounds.maxLat);
+    params.set('visibleMaxLon', visibleBounds.maxLon);
     return params;
   }
 
@@ -6853,10 +6933,15 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
     });
   }
 
+  function retireLayer(layerName) {
+    if (!retiringLayers.delete(layerName)) return;
+    markerLayerGroups[layerName].eachLayer(function(marker) { removeMarkerByKey(marker.markerKey); });
+  }
+
   function requestLayerStream(layerName, params, trackSummaries, allowSliderSummary, peripheral) {
     pendingStreams += 1;
     startMarkerLayerStream(layerName, params, viewKey, {
-      onMarker: function(m) {
+      onMarker: function(m, provisional, replacesCache) {
         if (!isActiveLoad()) {
           return;
         }
@@ -6870,13 +6955,26 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
         if (!isLive && savedRange && (m.date < savedRange[0] || m.date > savedRange[1])) {
           return;
         }
-        enqueueMarker(m, layerName);
+        retireLayer(layerName);
+        enqueueMarker(m, layerName, provisional, replacesCache);
       },
-      onDone: function(summary, streamMin, streamMax) {
+      onRegionUpdated: function(region, provisional, superseded) {
+        if (!isActiveLoad() || !provisional.size) return;
+        enqueueMarkerRender({reconcile: function() {
+          for (const [key, marker] of provisional) {
+            if (superseded.has(key) || !boundsContainPoint(region, marker.lat, marker.lon)) continue;
+            const graphicsKey = marker.aggregateKey ? layerName + ':' + key : key;
+            if (circleMarkers[graphicsKey]?.sourceMarker === marker) removeMarkerByKey(graphicsKey);
+          }
+        }});
+      },
+      onDone: function(summary, queriedServer) {
         if (!isActiveLoad()) {
           return;
         }
+        retireLayer(layerName);
         mergeVisibleSummary(summary, allowSliderSummary);
+        visibleNetworkUsed ||= !peripheral && queriedServer;
         pendingStreams -= 1;
         if (peripheral && prefetchRequests.length) startPeripheralStream();
         finalizeStreams();
@@ -6885,6 +6983,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
         if (!isActiveLoad()) {
           return;
         }
+        retireLayer(layerName);
         if (peripheral) prefetchFailed = true;
         if (trackSummaries) {
           baseStreamFailed = true;
@@ -6892,10 +6991,8 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
         pendingStreams -= 1;
         finalizeStreams();
       },
-    });
+    }, forceReload && !dateRangeChanged);
   }
-
-  const liveEnabled = markerLayerEnabled(markerLiveLayerName, state);
 
   if (shouldReload) {
     if (canUseIncrementalReload) {
@@ -6904,17 +7001,19 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
     markerLayerNames.forEach(function(name) {
       if (!markerLayerEnabled(name, state)) {
         closeMarkerLayerStream(name);
+        retireLayer(name);
+        return;
+      }
+      if (canUseIncrementalReload && missingRegions.length === 0 && markerLayerState[name].loaded) {
+        markerLayerState[name].viewKey = viewKey;
         return;
       }
       closeMarkerLayerStream(name);
-      if (canUseIncrementalReload && missingRegions.length === 0) {
-        return;
-      }
       // Keep existing layers during incremental panning so center markers stay stable.
       if (!canUseIncrementalReload && markerLayerState && markerLayerState[name]) {
         markerLayerState[name].viewKey = viewKey;
       }
-      const requestRegions = canUseIncrementalReload ? missingRegions : [viewportBounds];
+      const requestRegions = canUseIncrementalReload && missingRegions.length ? missingRegions : [coverageBounds];
       requestRegions.forEach(function(regionBounds) {
         const params = buildStreamParamsForBounds(name, false, false, regionBounds);
         requestLayerStream(name, params, true, boundsContainBounds(regionBounds, viewportBounds));
@@ -6924,10 +7023,8 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
     markerLayerNames.forEach(function(name) {
       const prevEnabled = markerLayerEnabled(name, prevState || {});
       const nextEnabled = markerLayerEnabled(name, state);
-      if (prevEnabled === nextEnabled) {
-        return;
-      }
       const layerState = markerLayerState[name];
+      if (prevEnabled === nextEnabled && (!nextEnabled || layerState.loaded)) return;
       if (!nextEnabled) {
         if (spatialMapSession && layerState.loaded) return;
         closeMarkerLayerStream(name);
@@ -6940,7 +7037,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
         // Clear partial data so a fresh stream doesn't duplicate markers.
         clearMarkerLayerGroup(name);
       }
-      const params = buildStreamParamsForBounds(name, false, false, viewportBounds);
+      const params = buildStreamParamsForBounds(name, false, false, coverageBounds);
       requestLayerStream(name, params, true, true);
     });
   }
@@ -6974,6 +7071,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
  * and keep the date sliders in sync with the viewport.
  */
 function updateMarkers(forceReload, retainTrackPreview){
+  if (spatialMapWanted && spatialInitialLayer && !spatialMapSession) return;
   const loadToken = ++markerLoadToken;
   const loadingEl = document.getElementById('loadingOverlay');
   if (trackPlaybackActive || trackViewPlaybackActive) {
@@ -6990,25 +7088,28 @@ function updateMarkers(forceReload, retainTrackPreview){
       return;
     }
   }
+  const viewport = visibleMeasurementViewport();
+  markerRequestViewportKey = measurementRequestKey(viewport);
+  if (!viewport) {
+    markerLayerNames.concat(markerLiveLayerName).forEach(closeMarkerLayerStream);
+    if (markerStreamSource) markerStreamSource.close();
+    markerViewKey = '';
+    markerSettledToken = loadToken;
+    finishInitialMeasurements();
+    if (loadingEl) loadingEl.style.display = 'none';
+    return;
+  }
   if (!isTrackView) {
-    updateMapMarkers(loadingEl, forceReload, loadToken);
+    updateMapMarkers(loadingEl, forceReload, loadToken, viewport);
     return;
   }
   if (loadingEl) loadingEl.style.display='block';
 
   if (markerStreamSource) markerStreamSource.close();
 
-  const zoom   = map.getZoom();
-  const bounds = map.getBounds();
-  const prefetchBounds = expandBoundsSnapshot(captureBoundsSnapshot(bounds), 0.5);
-
-  const params = {
-    zoom  : zoom,
-    minLat: prefetchBounds.minLat,
-    minLon: prefetchBounds.minLon,
-    maxLat: prefetchBounds.maxLat,
-    maxLon: prefetchBounds.maxLon
-  };
+  const {bounds, zoom} = viewport;
+  const trackBoundsToRequest = spatialMapSession ? bounds : expandBoundsSnapshot(bounds, 0.5);
+  const params = {zoom, ...measurementRequestBounds(trackBoundsToRequest)};
   if (currentTrackID) {
     params.trackID = currentTrackID; // focus on a single track when set
     if (loadSpeedFilterState().plane) params.spatial = 1;

@@ -13,6 +13,7 @@ function createPeloraCesiumScene(container, options) {
   });
   const tileCoverage = new Map();
   let requestsInFlight = 0;
+  let measurementFrameRendered = false;
   function geometry(heights, level) {
     return new CesiumAPI.HeightmapTerrainData({
       buffer: heights, width: 65, height: 65, childTileMask: level >= 13 ? 0 : 15
@@ -20,7 +21,7 @@ function createPeloraCesiumScene(container, options) {
   }
   terrain.requestTileGeometry = function(x, y, level) {
     if (level < 7) return Promise.resolve(geometry(new Float32Array(65 * 65), level));
-    const concurrency = options.measurementsLoading?.() ? 1 : 4;
+    const concurrency = options.measurementsLoading?.() ? Number(measurementFrameRendered) : 4;
     if (requestsInFlight >= concurrency) return undefined;
     requestsInFlight++;
     return fetch('/api/cesium-terrain/' + level + '/' + x + '/' + y, {signal: abort.signal})
@@ -68,7 +69,9 @@ function createPeloraCesiumScene(container, options) {
   const scene = widget.scene;
   const removeFirstRenderListener = scene.postRender.addEventListener(function() {
     if (primitiveByMarker.size) {
+      measurementFrameRendered = true;
       options.markerFrame?.();
+      scene.requestRender();
       removeFirstRenderListener();
     }
   });
@@ -97,6 +100,12 @@ function createPeloraCesiumScene(container, options) {
   let frame = 0;
   let imagery;
   let disposed = false;
+  let sharedFrame;
+  const markerPerspective = new CesiumAPI.NearFarScalar(500, 1, 2000000, 0.7);
+
+  function markerDiameter(marker) {
+    return Math.max(3.5, marker.options.radius * 1.65);
+  }
 
   function setImagery(layer) {
     if (imagery) scene.imageryLayers.remove(imagery);
@@ -108,11 +117,12 @@ function createPeloraCesiumScene(container, options) {
 
   function rangeForZoom(zoom) {
     const groundResolution = 156543.03392804097 / Math.pow(2, zoom);
-    return groundResolution * container.clientHeight / (2 * Math.tan(scene.camera.frustum.fovy / 2));
+    const frameHeight = sharedFrame?.[1] ?? container.clientHeight;
+    return groundResolution * frameHeight / (2 * Math.tan(scene.camera.frustum.fovy / 2));
   }
 
   function setView(center, zoom) {
-    const target = CesiumAPI.Cartesian3.fromDegrees(center.lng, Math.max(-89.5, Math.min(89.5, center.lat)));
+    const target = CesiumAPI.Cartesian3.fromDegrees(center.lng, Math.max(-90, Math.min(90, center.lat)));
     scene.camera.lookAt(target, new CesiumAPI.HeadingPitchRange(scene.camera.heading || 0,
       -CesiumAPI.Math.toRadians(50), Math.max(50, rangeForZoom(zoom))));
     scene.camera.lookAtTransform(CesiumAPI.Matrix4.IDENTITY);
@@ -123,11 +133,31 @@ function createPeloraCesiumScene(container, options) {
     const camera = scene.camera;
     const position = camera.positionCartographic;
     return [CesiumAPI.Math.toDegrees(position.longitude), CesiumAPI.Math.toDegrees(position.latitude), position.height,
-      CesiumAPI.Math.toDegrees(camera.heading), CesiumAPI.Math.toDegrees(camera.pitch), CesiumAPI.Math.toDegrees(camera.roll)];
+      CesiumAPI.Math.toDegrees(camera.heading), CesiumAPI.Math.toDegrees(camera.pitch), CesiumAPI.Math.toDegrees(camera.roll),
+      ...(sharedFrame || [container.clientWidth, container.clientHeight])];
+  }
+
+  function resizeCameraFrame() {
+    if (sharedFrame) {
+      // Fit the original aspect ratio inside the recipient's screen so the
+      // same camera exposes the same geographic footprint on any device.
+      const [width, height] = sharedFrame;
+      const parent = container.parentElement;
+      const scale = Math.min(parent.clientWidth / width, parent.clientHeight / height);
+      container.style.width = width * scale + 'px';
+      container.style.height = height * scale + 'px';
+      container.style.margin = 'auto';
+    }
+    widget.resize();
+    if (sharedFrame) scene.camera.frustum.aspectRatio = sharedFrame[0] / sharedFrame[1];
   }
 
   function restoreCamera(state) {
-    const [longitude, latitude, height, heading, pitch, roll] = state;
+    const [longitude, latitude, height, heading, pitch, roll, width, frameHeight] = state;
+    if (width && frameHeight) {
+      sharedFrame = [width, frameHeight];
+      resizeCameraFrame();
+    }
     scene.camera.setView({
       destination: CesiumAPI.Cartesian3.fromDegrees(longitude, latitude, height),
       orientation: {
@@ -140,16 +170,111 @@ function createPeloraCesiumScene(container, options) {
     scene.requestRender();
   }
 
+  // At the horizon the corners can miss the ellipsoid even when a large
+  // part of the screen sees land. Trace the visible limb in screen space.
+  function sampleVisibleRectangle(ellipsoid, width, height, approximate) {
+    const camera = scene.camera;
+    const projectedGlobe = CesiumAPI.SceneTransforms.worldToWindowCoordinates(scene, CesiumAPI.Cartesian3.ZERO);
+    const anchor = projectedGlobe
+      ? new CesiumAPI.Cartesian2(Math.max(0, Math.min(width, projectedGlobe.x)), Math.max(0, Math.min(height, projectedGlobe.y)))
+      : new CesiumAPI.Cartesian2(width / 2, height / 2);
+    let anchorHit = camera.pickEllipsoid(anchor, ellipsoid);
+    if (!anchorHit) {
+      // The globe center can be behind the camera during an upward tilt.
+      for (let row = 0; row <= 4 && !anchorHit; row++) {
+        for (let column = 0; column <= 4 && !anchorHit; column++) {
+          anchor.x = width * column / 4;
+          anchor.y = height * row / 4;
+          anchorHit = camera.pickEllipsoid(anchor, ellipsoid);
+        }
+      }
+    }
+    if (!anchorHit) return null;
+
+    const positions = [ellipsoid.cartesianToCartographic(anchorHit)];
+    let touchesHorizon = false;
+    const screenPoint = new CesiumAPI.Cartesian2();
+    for (let step = 0; step < 32; step++) {
+      const edge = Math.floor(step / 8);
+      const offset = (step % 8) / 8;
+      const x = edge === 0 ? width * offset : edge === 1 ? width : edge === 2 ? width * (1 - offset) : 0;
+      const y = edge === 0 ? 0 : edge === 1 ? height * offset : edge === 2 ? height : height * (1 - offset);
+      screenPoint.x = x;
+      screenPoint.y = y;
+      let hit = camera.pickEllipsoid(screenPoint, ellipsoid);
+      if (!hit) {
+        touchesHorizon = true;
+        let inside = 0;
+        let outside = 1;
+        hit = anchorHit;
+        for (let iteration = 0; iteration < 16; iteration++) {
+          const fraction = (inside + outside) / 2;
+          screenPoint.x = anchor.x + (x - anchor.x) * fraction;
+          screenPoint.y = anchor.y + (y - anchor.y) * fraction;
+          const intersection = camera.pickEllipsoid(screenPoint, ellipsoid);
+          if (intersection) {
+            inside = fraction;
+            hit = intersection;
+          } else {
+            outside = fraction;
+          }
+        }
+      }
+      positions.push(ellipsoid.cartesianToCartographic(hit));
+    }
+    const rectangle = CesiumAPI.Rectangle.fromCartographicArray(positions);
+    if (touchesHorizon && rectangle.width < Math.PI * 2) {
+      // The sampled limb is curved between rays. Keep the query conservative.
+      const longitudeMargin = rectangle.width / 200;
+      const latitudeMargin = rectangle.height / 200;
+      rectangle.west = CesiumAPI.Math.negativePiToPi(rectangle.west - longitudeMargin);
+      rectangle.east = CesiumAPI.Math.negativePiToPi(rectangle.east + longitudeMargin);
+      rectangle.south = Math.max(-Math.PI / 2, rectangle.south - latitudeMargin);
+      rectangle.north = Math.min(Math.PI / 2, rectangle.north + latitudeMargin);
+    }
+    for (const direction of [-1, 1]) {
+      const latitude = direction * Math.PI / 2;
+      const pole = ellipsoid.cartographicToCartesian(new CesiumAPI.Cartographic(0, latitude));
+      if ((camera.positionWC.z - pole.z) * direction <= 0 ||
+          CesiumAPI.Cartesian3.dot(CesiumAPI.Cartesian3.subtract(pole, camera.positionWC, new CesiumAPI.Cartesian3()), camera.directionWC) <= 0) continue;
+      const pixel = CesiumAPI.SceneTransforms.worldToWindowCoordinates(scene, pole);
+      if (!pixel || pixel.x < 0 || pixel.x > width || pixel.y < 0 || pixel.y > height) continue;
+      rectangle.west = -Math.PI;
+      rectangle.east = Math.PI;
+      if (direction > 0) rectangle.north = latitude;
+      else rectangle.south = latitude;
+    }
+    // A very small visible sliver can fall between perimeter samples.
+    return rectangle.width > 0 && rectangle.height > 0 ? rectangle : approximate;
+  }
+
   function cameraView() {
-    const bounds = scene.camera.computeViewRectangle();
-    const ray = scene.camera.getPickRay(new CesiumAPI.Cartesian2(scene.canvas.clientWidth / 2, scene.canvas.clientHeight / 2));
-    const surface = ray && scene.globe.pick(ray, scene);
-    const center = surface && tilingScheme.ellipsoid.cartesianToCartographic(surface);
-    if (!bounds || !center) return null;
-    const distance = CesiumAPI.Cartesian3.distance(surface, scene.camera.positionWC);
-    const zoom = Math.round(Math.log2(rangeForZoom(0) / distance));
-    return {lat: CesiumAPI.Math.toDegrees(center.latitude), lon: CesiumAPI.Math.toDegrees(center.longitude),
-      zoom: Math.min(20, Math.max(1, zoom))};
+    const camera = scene.camera;
+    const ellipsoid = scene.globe.ellipsoid;
+    const width = scene.canvas.clientWidth;
+    const height = scene.canvas.clientHeight;
+    if (!width || !height) return null;
+    const approximate = camera.computeViewRectangle(ellipsoid);
+    if (!approximate) return null;
+    const rectangle = sampleVisibleRectangle(ellipsoid, width, height, approximate);
+    if (!rectangle || rectangle.width <= 0 || rectangle.height <= 0) return null;
+    const surface = camera.pickEllipsoid(new CesiumAPI.Cartesian2(width / 2, height / 2), ellipsoid);
+    const center = surface ? ellipsoid.cartesianToCartographic(surface) : CesiumAPI.Rectangle.center(rectangle);
+    const distance = surface ? CesiumAPI.Cartesian3.distance(surface, camera.positionWC) : Math.max(1, camera.positionCartographic.height);
+    const degrees = CesiumAPI.Math.toDegrees;
+    const west = degrees(rectangle.west);
+    const latitudeNearestEquator = Math.max(rectangle.south, Math.min(rectangle.north, 0));
+    const [referenceWidth, referenceHeight] = sharedFrame || [width, height];
+    const footprintResolution = Math.max(rectangle.height / referenceHeight,
+      rectangle.width * Math.cos(latitudeNearestEquator) / referenceWidth) * ellipsoid.maximumRadius;
+    const viewZoom = Math.log2(rangeForZoom(0) / Math.max(1, distance));
+    const footprintZoom = Math.log2(156543.03392804097 / footprintResolution);
+    return {
+      lat: degrees(center.latitude), lon: degrees(center.longitude),
+      zoom: Math.min(20, Math.max(1, Math.round(viewZoom))),
+      measurementZoom: Math.min(20, Math.max(1, Math.floor(Math.min(viewZoom, footprintZoom)))),
+      bounds: {minLat: degrees(rectangle.south), minLon: west, maxLat: degrees(rectangle.north), maxLon: west + degrees(rectangle.width)}
+    };
   }
 
   function absolutePosition(measurement) {
@@ -164,8 +289,11 @@ function createPeloraCesiumScene(container, options) {
     return CesiumAPI.Cartesian3.fromDegrees(measurement.lon, measurement.lat, measurement.ellipsoidHeight);
   }
 
-  function batchFor(layerName, latitude, longitude, absolute) {
-    const key = [layerName, Math.floor(latitude * 2), Math.floor(longitude * 2), absolute].join(':');
+  function batchFor(layerName, latitude, longitude, absolute, zoom) {
+    // At low detail, larger geographic batches avoid a draw call for each
+    // sparsely populated region of a globe-scale view.
+    const cellSize = Math.min(8, Math.max(0.5, 2 ** (8 - zoom)));
+    const key = [layerName, cellSize, Math.floor(latitude / cellSize), Math.floor(longitude / cellSize), absolute].join(':');
     let batch = latestBatches.get(key);
     // Appending can rebuild a Cesium collection's GPU buffer. Close each
     // batch at a fixed size so future updates only affect the current batch.
@@ -186,19 +314,20 @@ function createPeloraCesiumScene(container, options) {
     const layerName = marker.layerGroupName || 'track';
     const color = CesiumAPI.Color.fromCssColorString(options.color(measurement.doseRate)) || CesiumAPI.Color.WHITE;
     const position = absolutePosition(measurement);
+    const batchZoom = measurement.aggregateKey ? measurement.zoom : 14;
     if (position) {
       const region = CesiumAPI.Cartographic.fromCartesian(position);
       if (!region) return;
-      const batch = batchFor(layerName, CesiumAPI.Math.toDegrees(region.latitude), CesiumAPI.Math.toDegrees(region.longitude), true);
+      const batch = batchFor(layerName, CesiumAPI.Math.toDegrees(region.latitude), CesiumAPI.Math.toDegrees(region.longitude), true, batchZoom);
       const primitive = batch.collection.add({
-        position, color, pixelSize: marker.options.radius * 2,
+        position, color, pixelSize: markerDiameter(marker), scaleByDistance: markerPerspective,
         outlineColor: CesiumAPI.Color.DARKSLATEGRAY, outlineWidth: 1, id: marker
       });
       primitiveByMarker.set(marker, {batch, primitive});
       return;
     }
     if (!Number.isFinite(measurement.lat) || !Number.isFinite(measurement.lon)) return;
-    const batch = batchFor(layerName, measurement.lat, measurement.lon, false);
+    const batch = batchFor(layerName, measurement.lat, measurement.lon, false, batchZoom);
     const clearance = measurement.popupAltitude?.aboveGround;
     const relative = measurement.trackType === 'plane' && !measurement.popupAltitude?.groundEstimated &&
       Number.isFinite(clearance) && clearance > 0;
@@ -210,7 +339,7 @@ function createPeloraCesiumScene(container, options) {
       heightReference: covered ? CesiumAPI.HeightReference.RELATIVE_TO_TERRAIN : CesiumAPI.HeightReference.CLAMP_TO_TERRAIN,
       image: markerTexture,
       color: altitudeUnknown ? color.withAlpha(0.5) : color,
-      width: marker.options.radius * 2, height: marker.options.radius * 2, id: marker
+      width: markerDiameter(marker), height: markerDiameter(marker), scaleByDistance: markerPerspective, id: marker
     });
     primitiveByMarker.set(marker, {batch, primitive, altitudeUnknown});
   }
@@ -257,8 +386,8 @@ function createPeloraCesiumScene(container, options) {
     const {primitive} = current;
     const color = CesiumAPI.Color.fromCssColorString(options.color(marker.sourceMarker.doseRate)) || CesiumAPI.Color.WHITE;
     primitive.color = current.altitudeUnknown ? color.withAlpha(0.5) : color;
-    if (current.batch.absolute) primitive.pixelSize = marker.options.radius * 2;
-    else primitive.width = primitive.height = marker.options.radius * 2;
+    if (current.batch.absolute) primitive.pixelSize = markerDiameter(marker);
+    else primitive.width = primitive.height = markerDiameter(marker);
     scene.requestRender();
   }
 
@@ -279,13 +408,25 @@ function createPeloraCesiumScene(container, options) {
     for (const marker of awaitingTerrain) {
       const measurement = marker.sourceMarker;
       if (!coveredByTerrain(CesiumAPI.Cartographic.fromDegrees(measurement.lon, measurement.lat))) continue;
-      remove(marker);
-      schedule(marker, true);
+      const current = primitiveByMarker.get(marker);
+      if (!current) continue;
+      const primitive = current.primitive;
+      primitive.position = CesiumAPI.Cartesian3.fromDegrees(measurement.lon, measurement.lat, measurement.popupAltitude.aboveGround);
+      primitive.heightReference = CesiumAPI.HeightReference.RELATIVE_TO_TERRAIN;
+      current.altitudeUnknown = false;
+      awaitingTerrain.delete(marker);
+      restyle(marker);
     }
   });
   const stopCamera = scene.camera.moveEnd.addEventListener(function() {
     options.moved(cameraView());
   });
+  const resizeObserver = new ResizeObserver(function() {
+    if (disposed) return;
+    resizeCameraFrame();
+    options.moved(cameraView());
+  });
+  resizeObserver.observe(container.parentElement);
   const stopRenderError = scene.renderError.addEventListener(function(sceneWithError, error) {
     queueMicrotask(function() {
       if (!disposed) options.failed(error);
@@ -311,6 +452,7 @@ function createPeloraCesiumScene(container, options) {
       disposed = true;
       abort.abort();
       stopCamera();
+      resizeObserver.disconnect();
       stopRenderError();
       stopTerrain();
       if (frame) cancelAnimationFrame(frame);

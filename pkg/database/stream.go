@@ -38,10 +38,22 @@ const (
 	AircraftExclude
 )
 
+// A west boundary beyond the east boundary spans the antimeridian.
+func markerLongitudePredicate(west, east string, wraps bool) string {
+	if wraps {
+		return "(lon >= " + west + " OR lon <= " + east + ")"
+	}
+	return "lon BETWEEN " + west + " AND " + east
+}
+
 // A world-scale viewport benefits from building the classification sets once.
 // Local views use primary-key lookups rather than scanning all known tracks.
 func wideMarkerViewport(minLat, minLon, maxLat, maxLon float64) bool {
-	return (maxLat-minLat)*(maxLon-minLon) >= 15000
+	longitudeSpan := maxLon - minLon
+	if longitudeSpan < 0 {
+		longitudeSpan += 360
+	}
+	return (maxLat-minLat)*longitudeSpan >= 15000
 }
 
 // Aircraft membership is projected by the enrichment worker so map reads never

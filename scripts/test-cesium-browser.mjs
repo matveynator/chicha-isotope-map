@@ -9,7 +9,7 @@ const browserCandidates = [process.env.CHROME_BIN, 'google-chrome', 'chromium', 
 const browser = browserCandidates[0];
 let chromeStderr = '';
 const chrome = spawn(browser,
-  ['--headless','--no-sandbox','--disable-dev-shm-usage','--enable-unsafe-swiftshader','--use-angle=swiftshader','--disable-backgrounding-occluded-windows','--disable-renderer-backgrounding','--disable-background-timer-throttling','--remote-debugging-port=0','--window-size=960,720','--user-data-dir='+dir,'about:blank'],{stdio:['ignore','ignore','pipe']});
+  ['--headless','--no-sandbox','--disable-dev-shm-usage','--enable-unsafe-swiftshader','--use-angle=swiftshader','--disable-backgrounding-occluded-windows','--disable-renderer-backgrounding','--disable-background-timer-throttling','--enable-precise-memory-info','--remote-debugging-port=0','--window-size=960,720','--user-data-dir='+dir,'about:blank'],{stdio:['ignore','ignore','pipe']});
 chrome.stderr?.on('data', chunk => { chromeStderr = (chromeStderr + chunk).slice(-8000); });
 chrome.on('error', error => { chromeStderr = (chromeStderr + '\n' + error.message).slice(-8000); });
 let socket;
@@ -25,11 +25,15 @@ try {
   let sequence=0;
   const waiting=new Map(), errors=[], failed=[];
   const markerRequests = [];
+  const measurementRequests = [];
   socket.onmessage=function(event){
     const reply=JSON.parse(event.data), resolve=waiting.get(reply.id);
     if(resolve){waiting.delete(reply.id);resolve(reply.result||reply.error);}
     if(reply.method==='Runtime.exceptionThrown') errors.push(reply.params.exceptionDetails.exception?.description);
     if(reply.method==='Runtime.consoleAPICalled' && reply.params.type==='error') errors.push(reply.params.args.map(a=>a.description||a.value).join(' '));
+    if (reply.method === 'Network.requestWillBeSent' && /\/stream_(?:filtered_)?markers\?/.test(reply.params.request.url)) {
+      measurementRequests.push(new URL(reply.params.request.url));
+    }
     if (reply.method === 'Network.responseReceived') {
       const response = reply.params.response;
       if (response.status >= 400 && response.url.includes('127.0.0.')) failed.push(response.url + ': ' + response.status);
@@ -59,6 +63,15 @@ try {
         window.testCesiumScene = this;
         return render.call(this, time);
       };
+      const addBillboard = Cesium.BillboardCollection.prototype.add;
+      Cesium.BillboardCollection.prototype.add = function(options) {
+        const billboard = addBillboard.call(this, options);
+        if (options?.id?.sourceMarker) {
+          window.testGroundBillboards ||= new Map();
+          window.testGroundBillboards.set(options.id.sourceMarker.trackID, billboard);
+        }
+        return billboard;
+      };
       const add = Cesium.PointPrimitiveCollection.prototype.add;
       Cesium.PointPrimitiveCollection.prototype.add = function(options) {
         const point = add.call(this, options);
@@ -77,8 +90,19 @@ try {
     await until(`performance.timeOrigin !== ${previousOrigin} && document.querySelector("#sfPlane") !== null`,'Map controls missing');
   }
   if (repeats) {
+    const simulatedRTT = Number(process.env.PELORA_BENCH_CDP_RTT || 0);
+    if (simulatedRTT) {
+      const throughput = Number(process.env.PELORA_BENCH_CDP_MBPS || 20) * 125000;
+      await call('Network.emulateNetworkConditions', {
+        offline:false, latency:simulatedRTT, downloadThroughput:throughput, uploadThroughput:throughput
+      });
+    }
     await call('Page.addScriptToEvaluateOnNewDocument', {source:`
-      const startup = window.startup = {nativeOnline: navigator.onLine};
+      const startup = window.startup = {nativeOnline: navigator.onLine, frames: 0, longTaskMilliseconds: 0};
+      const spatial = new URLSearchParams(location.search).get('view') === '3d';
+      new PerformanceObserver(entries => {
+        for (const entry of entries.getEntries()) startup.longTaskMilliseconds += entry.duration;
+      }).observe({type:'longtask', buffered:true});
       // A Linux namespace with only loopback looks offline to Chromium even
       // while the fixture server is reachable. Keep the application online
       // and leave all actual request delays to the kernel shaper.
@@ -93,8 +117,12 @@ try {
         }
       };
       function measureFrame() {
-        if (typeof circleMarkers !== 'undefined' && Object.keys(circleMarkers).length) {
-          startup.first ??= performance.now();
+        if (!startup.first) {
+          if (spatial) startup.first = performance.getEntriesByName('cesium-marker-frame')[0]?.startTime;
+          else if (typeof circleMarkers !== 'undefined' && Object.keys(circleMarkers).length) startup.first = performance.now();
+        }
+        if (startup.first) {
+          startup.frames++;
           if (typeof markerSettledToken !== 'undefined' && markerSettledToken === markerLoadToken) {
             startup.complete = performance.now();
             return;
@@ -105,46 +133,59 @@ try {
       requestAnimationFrame(measureFrame);
     `});
     const runs = [];
-    for (let index = 0; index < repeats; index++) {
-      for (const cache of ['cold', 'warm']) {
-        if (cache === 'cold') {
-          await call('Network.clearBrowserCache');
-          await call('Storage.clearDataForOrigin', {origin, storageTypes:'all'});
+    const selectedView = process.env.PELORA_BENCH_VIEW || 'both';
+    const views = selectedView === 'both' ? ['2d', '3d'] : [selectedView];
+    assert(views.every(view => view === '2d' || view === '3d'), 'Invalid benchmark view');
+    for (const view of views) {
+      for (let index = 0; index < repeats; index++) {
+        for (const cache of ['cold', 'warm']) {
+          if (cache === 'cold') {
+            await call('Network.clearBrowserCache');
+            await call('Storage.clearDataForOrigin', {origin, storageTypes:'all'});
+          }
+          const camera = view === '3d' ? '&camera=14.42,49.41,6000,0,-89,0' : '';
+          const requestStart = measurementRequests.length;
+          await open('speed=ped,car&perf=1&view='+view+camera);
+          markerRequests.length = 0;
+          try {
+            await until('window.startup && Number.isFinite(startup.complete)', 'Visible stream timed out', 90000);
+          } catch (error) {
+            const browserState = await run(`({startup:window.startup, zoom:window.map?.getZoom(), settled:window.markerSettledToken,
+              active:window.markerLoadToken, rendered:Object.keys(window.circleMarkers ?? {}).length,
+              resources:performance.getEntriesByType('resource').map(entry => ({url:entry.name, end:entry.responseEnd})).slice(-20)})`);
+            throw new Error(JSON.stringify({cache, index, markerRequests, browserState}), {cause:error});
+          }
+          const sample = await run(`(() => {
+            const navigation = performance.getEntriesByType('navigation')[0];
+            const resources = performance.getEntriesByType('resource').filter(entry => entry.name.startsWith(location.origin));
+            const transfer = [navigation, ...resources];
+            return { ...startup, frameRate:(startup.frames - 1) * 1000 / Math.max(1, startup.complete - startup.first),
+              heapBytes:performance.memory?.usedJSHeapSize, dns:navigation.domainLookupEnd-navigation.domainLookupStart,
+              tcp:(navigation.secureConnectionStart || navigation.connectEnd)-navigation.connectStart,
+              tls:navigation.secureConnectionStart ? navigation.connectEnd-navigation.secureConnectionStart : 0,
+              ttfb:navigation.responseStart, html:navigation.responseEnd,
+              protocol:navigation.nextHopProtocol, htmlBytes:navigation.encodedBodySize,
+              bytes:transfer.reduce((sum, entry) => sum + entry.transferSize, 0), requests:transfer.length,
+              phases:Object.fromEntries(performance.getEntriesByType('mark').map(mark => [mark.name, mark.startTime])) };
+          })()`);
+          runs.push({view, cache, markerRequests:measurementRequests.length - requestStart, ...sample});
         }
-        await open('speed=ped,car&perf=1');
-        markerRequests.length = 0;
-        try {
-          await until('window.startup && Number.isFinite(startup.complete)', 'Visible stream timed out', 90000);
-        } catch (error) {
-          const browserState = await run(`({startup:window.startup, zoom:window.map?.getZoom(), settled:window.markerSettledToken,
-            active:window.markerLoadToken, rendered:Object.keys(window.circleMarkers ?? {}).length,
-            resources:performance.getEntriesByType('resource').map(entry => ({url:entry.name, end:entry.responseEnd})).slice(-20)})`);
-          throw new Error(JSON.stringify({cache, index, markerRequests, browserState}), {cause:error});
-        }
-        const sample = await run(`(() => {
-          const navigation = performance.getEntriesByType('navigation')[0];
-          const resources = performance.getEntriesByType('resource').filter(entry => entry.name.startsWith(location.origin));
-          const transfer = [navigation, ...resources];
-          return { ...startup, dns:navigation.domainLookupEnd-navigation.domainLookupStart,
-            tcp:(navigation.secureConnectionStart || navigation.connectEnd)-navigation.connectStart,
-            tls:navigation.secureConnectionStart ? navigation.connectEnd-navigation.secureConnectionStart : 0,
-            ttfb:navigation.responseStart, html:navigation.responseEnd,
-            protocol:navigation.nextHopProtocol, htmlBytes:navigation.encodedBodySize,
-            bytes:transfer.reduce((sum, entry) => sum + entry.transferSize, 0), requests:transfer.length,
-            phases:Object.fromEntries(performance.getEntriesByType('mark').map(mark => [mark.name, mark.startTime])) };
-        })()`);
-        runs.push({cache, ...sample});
       }
     }
     const statistics = {};
-    for (const cache of ['cold', 'warm']) {
-      const samples = runs.filter(run => run.cache === cache);
-      statistics[cache] = {};
-      for (const metric of ['interface', 'first', 'complete', 'htmlBytes', 'bytes', 'requests']) {
-        const sorted = samples.map(sample => sample[metric]).sort((a, b) => a - b);
-        const midpoint = Math.floor(sorted.length / 2);
-        const median = sorted.length % 2 ? sorted[midpoint] : (sorted[midpoint - 1] + sorted[midpoint]) / 2;
-        statistics[cache][metric] = {median, p95: sorted[Math.ceil(sorted.length * 0.95) - 1]};
+    for (const view of views) {
+      statistics[view] = {};
+      for (const cache of ['cold', 'warm']) {
+        const samples = runs.filter(run => run.cache === cache && run.view === view);
+        const metrics = statistics[view][cache] = {};
+        for (const metric of ['interface', 'first', 'complete', 'htmlBytes', 'bytes', 'requests', 'markerRequests', 'frameRate',
+          'longTaskMilliseconds', 'heapBytes']) {
+          const sorted = samples.map(sample => sample[metric]).filter(Number.isFinite).sort((a, b) => a - b);
+          if (!sorted.length) continue;
+          const midpoint = Math.floor(sorted.length / 2);
+          const median = sorted.length % 2 ? sorted[midpoint] : (sorted[midpoint - 1] + sorted[midpoint]) / 2;
+          metrics[metric] = {median, p95: sorted[Math.ceil(sorted.length * 0.95) - 1]};
+        }
       }
     }
     console.log(JSON.stringify({runs, statistics}));
@@ -252,12 +293,23 @@ try {
   const sharedCamera = await run(`new URLSearchParams(location.search).get('camera').split(',').map(Number)`);
   assert(Math.abs(sharedCamera[3] - 123) < 0.0001 && Math.abs(sharedCamera[4] + 47) < 0.0001 && Math.abs(sharedCamera[5] - 9) < 0.0001,
     'Camera URL did not capture heading, pitch and roll');
+  const sharedViewport = await run('spatialMapSession.viewport');
+  await run(`(() => {
+    setBaseLayer('Google Satellite');
+    saveForcedThemePreference('dark');
+    document.documentElement.dataset.theme = 'dark';
+    setLegendScheme('safecast', {skipReload:true});
+    saveDateRangeState([1700030001,1700030021]);
+    saveDateRangeMode('month');
+    updateUrl();
+  })()`);
   await run(`document.querySelector('#shortLinkDisplay').click()`);
   await until(`document.querySelector('#shortLinkDisplay').dataset.persisted === 'true'`, 'Camera short link was not persisted by the button');
   const shortLink = await run(`document.querySelector('#shortLinkDisplay').dataset.href`);
   assert(shortLink?.startsWith(origin + '/s/'), 'Button did not create a short URL');
   const previousNavigation = await run('performance.timeOrigin');
   await call('Storage.clearDataForOrigin', {origin, storageTypes:'all'});
+  await call('Emulation.setDeviceMetricsOverride', {width:860,height:820,deviceScaleFactor:1,mobile:false});
   await call('Page.navigate',{url:shortLink});
   await until(`performance.timeOrigin !== ${previousNavigation} && typeof spatialMapSession !== 'undefined' && !!spatialMapSession`,
     'Short link did not open a 3D scene in a fresh document');
@@ -267,6 +319,18 @@ try {
     assert(Math.abs(restoredCamera[index] - sharedCamera[index]) < tolerance,
       'Camera coordinate '+index+' changed after opening the short link');
   }
+  const restoredViewport = await run('spatialMapSession.viewport');
+  assert.equal(restoredViewport.zoom, sharedViewport.zoom, 'Short link changed the requested detail');
+  for (const boundary of ['minLat', 'minLon', 'maxLat', 'maxLon']) {
+    assert(Math.abs(restoredViewport.bounds[boundary] - sharedViewport.bounds[boundary]) < 0.00001,
+      'Short link changed the footprint on a different screen shape');
+  }
+  const restoredOptions = await run(`Object.fromEntries(new URLSearchParams(location.search))`);
+  for (const [option, expected] of Object.entries({
+    layer:'Google Satellite', theme:'dark', legend:'safecast', speed:'plane',
+    from:'1700030001', to:'1700030021', dateMode:'month'
+  })) assert.equal(restoredOptions[option], expected, 'Short link lost '+option);
+  await call('Emulation.clearDeviceMetricsOverride');
   await run(`document.querySelector('#mapViewModeButton').click()`);
   await until(`!spatialMapSession && !new URLSearchParams(location.search).has('camera')`, '2D URL retained the 3D camera');
   assert(await run(`document.querySelector('#sfPlane').checked`), 'Switching to 2D disabled the aircraft filter');
@@ -285,6 +349,99 @@ try {
   await until(`performance.timeOrigin !== ${flatNavigation} && typeof circleMarkers !== 'undefined' &&
     Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackID === 'plane')`, 'Explicit 2D aircraft link lost its track');
   assert.equal(await run('typeof Cesium'), 'undefined', 'Explicit 2D aircraft link loaded Cesium');
+  const seamCamera = '179.999,0.06,14000,0,-90,0';
+  const seamDate = '&from=1700030000&to=1700030003&dateMode=month';
+  const seamQuery = 'view=3d&speed=ped&theme=dark&camera='+seamCamera+seamDate;
+  const beforeCameraRequests = measurementRequests.length;
+  await open(seamQuery);
+  await until(`spatialMapSession?.viewport && markerSettledToken === markerLoadToken &&
+    Object.keys(circleMarkers).length === 2`, 'The antimeridian view did not load both sides');
+  const coldRequests = measurementRequests.slice(beforeCameraRequests);
+  assert.equal(coldRequests.length, 1, 'The direct link started a request before the Cesium camera was ready');
+  const coldBounds = coldRequests[0].searchParams;
+  assert(Number(coldBounds.get('minLon')) > Number(coldBounds.get('maxLon')), 'The stream did not cross the antimeridian');
+  assert.equal(coldBounds.get('dateTo'), '1700030003');
+  assert(await run(`Object.values(circleMarkers).every(marker => marker.date < 1700030004)`),
+    'The later cell winner hid a reading from the selected dates');
+  await until(`testGroundBillboards?.get('walking-east')?.heightReference === Cesium.HeightReference.CLAMP_TO_TERRAIN`,
+    'Ground marker was not clamped to terrain');
+  assert(await run(`testGroundBillboards.get('walking-east').width < 2 * Object.values(circleMarkers)[0].options.radius`),
+    '3D ground marker was not smaller than its 2D diameter');
+  const cachedSeam = await call('Runtime.evaluate', {expression:
+    `loadCachedMarkerRegions(parseMarkerStreamQueryParams(new URLSearchParams(${JSON.stringify(coldBounds.toString())}), 'ped'),
+      unwrapMarkerBounds(parseMarkerStreamQueryParams(new URLSearchParams(${JSON.stringify(coldBounds.toString())}), 'ped')), false)
+      .then(entries => entries.some(entry => entry.markers.length === 2))`, awaitPromise:true, returnByValue:true});
+  assert(cachedSeam.result?.value, 'IndexedDB did not store the completed stream');
+  const warmRequestStart = measurementRequests.length;
+  await open(seamQuery);
+  await until(`spatialMapSession?.viewport && markerSettledToken === markerLoadToken &&
+    Object.keys(circleMarkers).length === 2`, 'The warm viewport did not restore cached measurements');
+  assert.equal(measurementRequests.length, warmRequestStart, 'The warm viewport fetched already cached coverage');
+  const previousFootprint = await run('spatialMapSession.viewport');
+  const overlappingRequestStart = measurementRequests.length;
+  await run(`(() => {
+    const scene = testCesiumScene;
+    scene.camera.setView({destination: Cesium.Cartesian3.fromDegrees(-179.94, 0.06, 14000),
+      orientation: {heading: 0, pitch: -Math.PI / 2, roll: 0}});
+    scene.camera.moveEnd.raiseEvent();
+  })()`);
+  await until(`spatialMapSession.viewport.bounds.minLon !== ${previousFootprint.bounds.minLon} &&
+    markerRequestViewportKey === measurementRequestKey() && markerSettledToken === markerLoadToken`,
+    'The overlapping pan did not finish loading');
+  const panRequests = measurementRequests.slice(overlappingRequestStart);
+  assert.equal(panRequests.length, 1, 'The overlapping pan should request one missing strip');
+  const panBounds = panRequests[0].searchParams;
+  assert(Number(panBounds.get('minLon')) >= Number(coldBounds.get('maxLon')) - 1e-8,
+    'The overlapping pan requested already loaded measurements');
+
+  const staleCacheWrite = await call('Runtime.evaluate', {expression:
+    `(async () => {
+      const query = parseMarkerStreamQueryParams(new URLSearchParams(${JSON.stringify(coldBounds.toString())}), 'ped');
+      const [entry] = await loadCachedMarkerRegions(query, unwrapMarkerBounds(query), false);
+      entry.savedAt -= markerCacheFreshMilliseconds + 1000;
+      entry.markers.push({...entry.markers[0], id: -200, aggregateKey: 'removed-marker'});
+      entry.markerCount++;
+      await offlineCacheStorage.saveMarkerStream(entry);
+      return true;
+    })()`, awaitPromise:true, returnByValue:true});
+  assert(staleCacheWrite.result?.value, 'Could not prepare an expired cache viewport');
+  await call('Network.emulateNetworkConditions', {
+    offline:false, latency:500, downloadThroughput:2500000, uploadThroughput:2500000
+  });
+  const staleRequestStart = measurementRequests.length;
+  await open(seamQuery);
+  await until(`Object.values(circleMarkers).some(marker => marker.sourceMarker?.id === -200)`,
+    'Expired measurements were not displayed while the server refreshed them');
+  await until(`markerSettledToken === markerLoadToken && Object.keys(circleMarkers).length === 2 &&
+    Object.values(circleMarkers).every(marker => marker.sourceMarker?.id !== -200)`,
+    'The refresh left a removed cached measurement in the scene');
+  assert.equal(measurementRequests.length - staleRequestStart, 1, 'Expired viewport was not revalidated once');
+  await call('Network.emulateNetworkConditions', {
+    offline:false, latency:0, downloadThroughput:-1, uploadThroughput:-1
+  });
+
+  const views = await run(`(() => {
+    const scene = testCesiumScene;
+    const footprint = (lon, lat, height, heading, pitch) => {
+      scene.camera.setView({destination: Cesium.Cartesian3.fromDegrees(lon, lat, height),
+        orientation: {heading: Cesium.Math.toRadians(heading), pitch: Cesium.Math.toRadians(pitch), roll: 0}});
+      return spatialMapSession.view.cameraView();
+    };
+    return {
+      nadir: footprint(14.41, 49.41, 15000, 0, -89),
+      horizon: footprint(14.41, 49.41, 15000, 123, -3),
+      high: footprint(14.41, 49.41, 1000000, 0, -89),
+      pole: footprint(20, 89.95, 250000, 20, -89),
+      sky: footprint(14.41, 49.41, 15000, 0, 80)
+    };
+  })()`);
+  const footprintArea = view => (view.bounds.maxLat - view.bounds.minLat) * (view.bounds.maxLon - view.bounds.minLon);
+  assert(footprintArea(views.horizon) > 10 * footprintArea(views.nadir), 'Horizon-facing camera did not widen its queries');
+  assert(views.horizon.measurementZoom < views.nadir.measurementZoom &&
+    views.high.measurementZoom < views.nadir.measurementZoom, 'Camera footprint did not reduce detail with distance');
+  assert.equal(views.pole.bounds.maxLat, 90, 'The visible north pole was omitted');
+  assert.equal(views.pole.bounds.maxLon - views.pole.bounds.minLon, 360, 'Polar footprint omitted longitudes');
+  assert.equal(views.sky, null, 'A skyward camera should not query world measurements');
   assert(!errors.length && !failed.length, JSON.stringify({errors,failed}));
   console.log('Cesium full page: all filter combinations, 3D terrain, airborne and orbital-height primitives passed');
   }

@@ -134,3 +134,34 @@ func TestEventStreamPreservesEventsAndFinishesGzip(t *testing.T) {
 		t.Fatalf("SSE content changed: %q vs %q", plain, compressed)
 	}
 }
+
+func TestEventStreamBatchesAfterFirstMarker(t *testing.T) {
+	request := httptest.NewRequest(http.MethodGet, "/?batch=1", nil)
+	writer := httptest.NewRecorder()
+	stream, err := OpenEventStream(writer, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Stop()
+	if err := stream.SendMarker([]byte("{\"id\":1}")); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(writer.Body.String(), "data: {\"id\":1}\n\n") {
+		t.Fatal("first marker was not sent immediately")
+	}
+	for _, marker := range []string{"{\"id\":2}", "{\"id\":3}"} {
+		if err := stream.SendMarker([]byte(marker)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := stream.Send("done", "end"); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	want := "data: {\"id\":1}\n\nevent: markers\ndata: [{\"id\":2},{\"id\":3}]\n\nevent: done\ndata: end\n\n"
+	if got := writer.Body.String(); got != want {
+		t.Fatalf("stream = %q, want %q", got, want)
+	}
+}

@@ -119,6 +119,9 @@ func seedCesiumBrowserDatabase(t *testing.T, path string) {
 		{TrackID: "walking", Lat: 49.41, Lon: 14.41, Date: 1700030000, Speed: 2, DoseRate: .15},
 		{TrackID: "car", Lat: 49.412, Lon: 14.412, Date: 1700030010, Speed: 20, DoseRate: .25},
 		{TrackID: "plane", Lat: 49.414, Lon: 14.414, Date: 1700030020, Speed: 140, DoseRate: .5},
+		{TrackID: "walking-east", Lat: 0.06, Lon: 179.99, Date: 1700030001, Speed: 2, DoseRate: .21},
+		{TrackID: "walking-west", Lat: 0.07, Lon: -179.99, Date: 1700030002, Speed: 2, DoseRate: .24},
+		{TrackID: "walking-west-later", Lat: 0.07, Lon: -179.99, Date: 1700030010, Speed: 2, DoseRate: .9},
 	}
 	var markers []database.Marker
 	for zoom := range 21 {

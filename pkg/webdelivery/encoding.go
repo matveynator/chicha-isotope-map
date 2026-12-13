@@ -95,6 +95,8 @@ type EventStream struct {
 	pendingMarkers int
 	pendingBytes   int
 	firstSent      bool
+	batchMarkers   bool
+	markerBatch    []byte
 }
 
 func OpenEventStream(writer http.ResponseWriter, request *http.Request) (*EventStream, error) {
@@ -107,7 +109,10 @@ func OpenEventStream(writer http.ResponseWriter, request *http.Request) (*EventS
 	writer.Header().Set("Content-Type", "text/event-stream")
 	writer.Header().Set("Cache-Control", "no-cache")
 	writer.Header().Set("X-Accel-Buffering", "no")
-	stream := &EventStream{writer: writer, controller: http.NewResponseController(writer)}
+	stream := &EventStream{
+		writer: writer, controller: http.NewResponseController(writer),
+		batchMarkers: request.URL.Query().Get("batch") == "1",
+	}
 	if encoding == "gzip" {
 		writer.Header().Set("Content-Encoding", "gzip")
 		stream.compressed, _ = gzip.NewWriterLevel(writer, gzip.BestSpeed)
@@ -138,6 +143,23 @@ func (stream *EventStream) endWrite() {
 func (stream *EventStream) Send(event, payload string) error {
 	stream.beginWrite()
 	defer stream.endWrite()
+	if err := stream.writeMarkerBatch(); err != nil {
+		return err
+	}
+	return stream.writeEvent(event, payload)
+}
+
+func (stream *EventStream) writeMarkerBatch() error {
+	if len(stream.markerBatch) == 0 {
+		return nil
+	}
+	stream.markerBatch = append(stream.markerBatch, ']')
+	err := stream.writeEvent("markers", string(stream.markerBatch))
+	stream.markerBatch = stream.markerBatch[:0]
+	return err
+}
+
+func (stream *EventStream) writeEvent(event, payload string) error {
 	var destination io.Writer = stream.writer
 	if stream.compressed != nil {
 		destination = stream.compressed
@@ -156,6 +178,9 @@ func (stream *EventStream) Flush() error {
 	stream.pendingBytes = 0
 	stream.beginWrite()
 	defer stream.endWrite()
+	if err := stream.writeMarkerBatch(); err != nil {
+		return err
+	}
 	if stream.compressed != nil {
 		if err := stream.compressed.Flush(); err != nil {
 			return err
@@ -167,6 +192,9 @@ func (stream *EventStream) Flush() error {
 func (stream *EventStream) Finish() error {
 	stream.beginWrite()
 	defer stream.endWrite()
+	if err := stream.writeMarkerBatch(); err != nil {
+		return err
+	}
 	if stream.compressed != nil {
 		if err := stream.compressed.Close(); err != nil {
 			return err
@@ -178,7 +206,14 @@ func (stream *EventStream) Finish() error {
 // SendMarker flushes the first marker immediately and caps each later batch
 // independently of how quickly SQL produces the next page.
 func (stream *EventStream) SendMarker(payload []byte) error {
-	if err := stream.Send("", string(payload)); err != nil {
+	if stream.batchMarkers && stream.firstSent {
+		separator := byte(',')
+		if len(stream.markerBatch) == 0 {
+			separator = '['
+		}
+		stream.markerBatch = append(stream.markerBatch, separator)
+		stream.markerBatch = append(stream.markerBatch, payload...)
+	} else if err := stream.Send("", string(payload)); err != nil {
 		return err
 	}
 	stream.pendingMarkers++
