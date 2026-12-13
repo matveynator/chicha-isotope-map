@@ -255,3 +255,25 @@ Should this work serve to safeguard even a single living being, its purpose shal
 [Environmental radiation analysis](docs/environment.md)
 
 Terrain elevation is downloaded automatically. Select one model with `-dem`: `srtm90` (default, ~12–20 GB), `srtm30` (~70–380 GB), `copernicus30` (~600 GB), or `aster30` (~320–380 GB; NASA Earthdata token required). See the environmental documentation for coverage, vertical reference and service setup.
+
+
+## Built-in Go profiler
+
+Run Pelora with the usual arguments and add **--profiler**. The map displays a
+Profiler link beside the cache counters (and in mobile controls). Open it in a
+separate tab, record for 30, 60, 180 (default) or 300 seconds, and reproduce the
+slow map in another tab. Copy the report for AI or download the ZIP of Go
+profiles. No external Go toolchain or Graphviz is needed on the server.
+
+The dashboard is protected with HTTP Basic authentication: username **profiler**,
+password printed to the server log on startup, or set the password with the
+PELORA_PROFILER_PASSWORD environment variable. Use HTTPS or direct loopback
+HTTP via an SSH tunnel. The link is public when enabled; the recordings are not.
+Only the latest capture is kept in process memory for 10 minutes. CPU, heap,
+allocations, goroutines, block and mutex samples, optional five-second runtime
+trace, SQL pool counters, runtime snapshots and per-route wall-clock statistics
+are included. Block and mutex sampling adds overhead while recording. Browser
+startup/resource and long-task timings from other tabs on the same origin are
+combined locally in the copied report; the browser portion is not uploaded.
+No raw request URLs, query parameters, database credentials or marker locations
+are collected by the HTTP timing instrumentation. Disable the flag after testing.

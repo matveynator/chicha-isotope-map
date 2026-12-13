@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pelora profiler</title>
+<style>
+:root{color-scheme:light dark;font:15px system-ui,sans-serif}
+body{max-width:1100px;margin:2rem auto;padding:0 1rem}
+h1{font-size:1.55rem;margin-bottom:.3rem}
+p{line-height:1.5;max-width:78ch}
+.controls{display:flex;flex-wrap:wrap;align-items:center;gap:.7rem;margin:1.2rem 0}
+button,select,a.download{font:inherit;padding:.5rem .85rem;border:1px solid #888;border-radius:.45rem;background:transparent;color:inherit;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+progress{width:100%;height:1rem}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid #8886;border-radius:.5rem;padding:1rem;max-height:65vh;overflow:auto;font:12px/1.5 ui-monospace,monospace}
+#status{font-weight:600}a{color:inherit}small{opacity:.8}
+</style>
+<h1>Pelora Performance Profiler</h1>
+<p>Record the Go process while reproducing slow map operations in another tab. CPU, memory, wait stacks and HTTP wall time are sampled. Browser diagnostics are combined locally with the report.</p>
+<div class="controls"><label>Duration <select id="duration"><option value="30">30 seconds</option><option value="60">60 seconds</option><option value="180" selected>3 minutes</option><option value="300">5 minutes</option></select></label>
+<label><input id="trace" type="checkbox"> Include 5-second runtime trace</label>
+<button id="record">Record profile</button><a href="/" target="_blank" rel="noopener">Open map</a></div>
+<progress id="progress" value="0" max="180"></progress><p id="status" role="status">Connecting…</p>
+<div class="controls"><button id="copy" disabled>Copy full report for AI</button><button id="download" disabled>Download profiling archive</button><button id="text" disabled>Download report with browser data</button></div>
+<small>Only the most recent recording is retained for 10 minutes. Do not share reports containing private source paths. Browser transfer sizes may be unavailable for cross-origin resources.</small>
+<pre id="report" tabindex="0">No report yet.</pre>
+<script>
+const $=id=>document.getElementById(id);
+let report='', lastStarted='', running=false, captureStart=0, captureEnd=0;
+const browser=new Map();
+const channel=typeof BroadcastChannel==='undefined'?null:new BroadcastChannel('pelora-profiler-v1');
+if(channel)channel.onmessage=event=>{
+  const data=event.data;
+  if(data?.type!=='browser'||typeof data.pageID!=='string'||!Number.isFinite(data.timeOrigin)||!captureStart)return;
+  if(data.timeOrigin<captureStart-1000||captureEnd&&data.timeOrigin>captureEnd)return;
+  if(browser.size>=20&&!browser.has(data.pageID))return;
+  browser.set(data.pageID,data);
+  if(report)show();
+};
+function combined(){
+  return report+'\n\n## Browser diagnostics (milliseconds; each page measured from navigation start)\n'+
+    (browser.size?JSON.stringify([...browser.values()],null,2):'No correlated browser navigation captured. Open or reload a map tab during recording.');
+}
+function show(){$('report').textContent=combined();}
+function enable(ready){for(const id of ['copy','download','text'])$(id).disabled=!ready;}
+async function refresh(){
+  try{
+    const response=await fetch('/profiler/state',{cache:'no-store'});
+    if(!response.ok)throw Error('HTTP '+response.status);
+    const s=await response.json();
+    $('record').disabled=s.Busy;
+    if(s.Busy){
+      if(lastStarted!==s.Started){browser.clear();captureStart=Date.parse(s.Started);captureEnd=0;lastStarted=s.Started;report='';enable(false);}
+      running=true;channel?.postMessage({type:'snapshot'});
+      const elapsed=Math.max(0,Math.floor((Date.now()-Date.parse(s.Started))/1000));
+      $('progress').max=s.Seconds;$('progress').value=Math.min(elapsed,s.Seconds);
+      $('status').textContent='Recording… '+Math.min(elapsed,s.Seconds)+' / '+s.Seconds+' seconds';
+    }else if(s.Ready){
+      if(running||!report||lastStarted!==s.Started){
+        running=false;captureStart=Date.parse(s.Started);captureEnd=Date.now();lastStarted=s.Started;
+        channel?.postMessage({type:'snapshot'});
+        const response=await fetch('/profiler/report',{cache:'no-store'});
+        if(!response.ok)throw Error('Report unavailable');
+        report=await response.text();show();enable(true);
+      }
+      $('progress').value=$('progress').max;
+      $('status').textContent=s.Error?'Recording finished with error: '+s.Error:'Recording complete';
+    }else{$('status').textContent=s.Error||'Ready to record';$('progress').value=0;enable(false);report='';$('report').textContent='No report yet.';}
+  }catch(e){$('status').textContent=e.message;}
+}
+$('record').onclick=async()=>{
+  $('record').disabled=true;
+  try{
+    const response=await fetch('/profiler/record',{method:'POST',headers:{'Content-Type':'application/json','X-Pelora-Profiler':'1'},body:JSON.stringify({Seconds:Number($('duration').value),Trace:$('trace').checked})});
+    if(!response.ok)throw Error('Cannot start recording: HTTP '+response.status);
+    await refresh();
+  }catch(e){$('status').textContent=e.message;$('record').disabled=false;}
+};
+$('copy').onclick=async()=>{try{await navigator.clipboard.writeText(combined());$('status').textContent='Report copied';}catch(e){$('status').textContent='Clipboard unavailable; select the report or download it.';}};
+$('download').onclick=()=>{location.href='/profiler/archive';};
+$('text').onclick=()=>{const url=URL.createObjectURL(new Blob([combined()],{type:'text/markdown'}));const a=document.createElement('a');a.href=url;a.download='pelora-profile-with-browser.md';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
+(async function poll(){await refresh();setTimeout(poll,1000);})();
+</script>
+</html>

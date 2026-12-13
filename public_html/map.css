@@ -4684,3 +4684,18 @@ body, html {
   border-color: var(--map-ui-accent);
   box-shadow: 0 0 0 2px var(--map-ui-accent-soft), var(--map-ui-shadow);
 }
+
+
+/* The optional profiler sits to the left of the cache counters. */
+#mapCacheStatus:has(.profiler-link) { display:inline-flex; align-items:center; gap:5px; }
+.profiler-link, .profiler-mobile-link {
+  display:inline-flex; align-items:center; justify-content:center;
+  text-decoration:none; color:var(--map-ui-text); background:var(--map-ui-surface-strong);
+  border:1px solid var(--map-ui-border); border-radius:6px; padding:4px 6px;
+  font-size:var(--font-size-xs); white-space:nowrap; flex-shrink:0;
+}
+.profiler-link:hover, .profiler-mobile-link:hover { color:var(--map-ui-accent-strong); }
+.profiler-mobile-link { display:none; }
+@media (max-width:767px) {
+  #mobileControlDock .profiler-mobile-link { display:inline-flex; }
+}

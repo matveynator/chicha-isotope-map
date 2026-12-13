@@ -63,6 +63,7 @@ import (
 	"github.com/matveynator/chicha-isotope-map/pkg/importhttp"
 	"github.com/matveynator/chicha-isotope-map/pkg/jsonarchive"
 	"github.com/matveynator/chicha-isotope-map/pkg/logger"
+	"github.com/matveynator/chicha-isotope-map/pkg/profiler"
 	"github.com/matveynator/chicha-isotope-map/pkg/qrlogoext"
 	"github.com/matveynator/chicha-isotope-map/pkg/radeximport"
 	safecastrealtime "github.com/matveynator/chicha-isotope-map/pkg/safecast-realtime"
@@ -109,6 +110,7 @@ var dbPath = flag.String("db-path", "", "Filesystem path for chai/sqlite databas
 var dbConn = flag.String("db-conn", "", "Connection URI for network databases.\n  PostgreSQL: postgres://user:pass@host:5432/<database>?sslmode=verify-full\n  ClickHouse: clickhouse://user:pass@host:9000/<database>?secure=true")
 var port = flag.Int("port", 8765, "Port for running the HTTP server when not using -domain.")
 var version = flag.Bool("version", false, "Show the application version")
+var profilerEnabled = flag.Bool("profiler", false, "Enable the password-protected web performance profiler")
 var defaultLat = flag.Float64("default-lat", 44.08832, "Default map latitude")
 var defaultLon = flag.Float64("default-lon", 42.97577, "Default map longitude")
 var defaultZoom = flag.Int("default-zoom", 11, "Default map zoom")
@@ -187,7 +189,7 @@ const (
 )
 
 var cliUsageSections = []usageSection{
-	{Key: cliSectionGeneral, Flags: []string{"version", "domain", "port", "desktop", "install", "uninstall", "setup"}},
+	{Key: cliSectionGeneral, Flags: []string{"version", "domain", "port", "desktop", "install", "uninstall", "setup", "profiler"}},
 	{Key: cliSectionDatabase, Flags: []string{"db-type", "db-path", "db-conn"}},
 	{Key: cliSectionAppearance, Flags: []string{"default-lat", "default-lon", "default-zoom", "default-layer", "osm-vector-light-style-url", "osm-vector-dark-style-url", "auto-locate-default", "support-email", "logo-path", "logo-link"}},
 	{Key: cliSectionPlugins, Flags: []string{"safecast-realtime", "safecast-realtime-default", "dem"}},
@@ -7381,6 +7383,7 @@ func mapHandler(w http.ResponseWriter, r *http.Request) {
 		Version             string
 		DisplayDomain       string
 		AssetBase           string
+		ProfilerEnabled     bool
 		PreloadGlobe        bool
 		Lang                string
 		DefaultLat          float64
@@ -7409,6 +7412,7 @@ func mapHandler(w http.ResponseWriter, r *http.Request) {
 		Version:             displayVersion,
 		DisplayDomain:       displayDomain,
 		AssetBase:           embeddedWebAssets.Base(),
+		ProfilerEnabled:     *profilerEnabled,
 		PreloadGlobe:        strings.EqualFold(r.URL.Query().Get("view"), "3d"),
 		Lang:                lang,
 		DefaultLat:          *defaultLat,
@@ -10095,6 +10099,17 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 	}
 	if analyticsService != nil {
 		rootHandler = analyticsService.Middleware(rootHandler)
+	}
+	if *profilerEnabled {
+		diagnostics, err := profiler.New(resolveDisplayVersion(), *dbType, db.DB)
+		if err != nil {
+			log.Fatalf("profiler: %v", err)
+		}
+		defer diagnostics.Close()
+		http.Handle("/profiler/", diagnostics)
+		rootHandler = diagnostics.Observe(rootHandler)
+	} else {
+		http.HandleFunc("/profiler/", http.NotFound)
 	}
 	rootHandler = withServerHeader(rootHandler)
 

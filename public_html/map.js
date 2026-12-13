@@ -627,7 +627,45 @@ function buildRealtimeIcon(marker, zoomLevel, nowSec) {
  * should be displayed according to current speed-filter state.
  * In single-track view there is no filtering — show everything.
  */
-const measureMapStartup = new URLSearchParams(location.search).get('perf') === '1';
+const measureMapStartup = window.peloraProfilerEnabled || new URLSearchParams(location.search).get('perf') === '1';
+
+let profilerChannel = null;
+if (window.peloraProfilerEnabled && typeof BroadcastChannel !== 'undefined') {
+  profilerChannel = new BroadcastChannel('pelora-profiler-v1');
+  const pageID = Math.random().toString(36).slice(2);
+  let longTasks = 0, longTaskMS = 0;
+  let observer;
+  try {
+    observer = new PerformanceObserver(list => {
+      for (const entry of list.getEntries()) { longTasks++; longTaskMS += entry.duration; }
+    });
+    observer.observe({type: 'longtask', buffered: true});
+  } catch (_) { /* Optional browser metric. */ }
+  function sendProfilerSnapshot() {
+    const nav = performance.getEntriesByType('navigation')[0];
+    const resources = {};
+    for (const entry of performance.getEntriesByType('resource')) {
+      const kind = entry.initiatorType || 'other';
+      const stat = resources[kind] ||= {count:0, transferBytes:0, totalMS:0, maxMS:0};
+      stat.count++; stat.transferBytes += entry.transferSize || 0;
+      stat.totalMS += entry.duration; stat.maxMS = Math.max(stat.maxMS, entry.duration);
+    }
+    const marks = Object.fromEntries(performance.getEntriesByType('mark')
+      .filter(entry => mapStartupMarks.has(entry.name)).map(entry => [entry.name, Math.round(entry.startTime)]));
+    profilerChannel.postMessage({type:'browser', pageID, timeOrigin:performance.timeOrigin, marks, resources,
+      navigation: nav ? {dnsMS:nav.domainLookupEnd-nav.domainLookupStart, tcpMS:nav.connectEnd-nav.connectStart,
+        tlsMS:nav.secureConnectionStart ? nav.connectEnd-nav.secureConnectionStart : null,
+        ttfbMS:nav.responseStart-nav.requestStart, responseMS:nav.responseEnd-nav.responseStart,
+        domInteractiveMS:nav.domInteractive} : null,
+      longTasks, longTaskMS:Math.round(longTaskMS)});
+  }
+  profilerChannel.onmessage = event => { if (event.data?.type === 'snapshot') sendProfilerSnapshot(); };
+  window.addEventListener('pagehide', sendProfilerSnapshot);
+  window.addEventListener('load', sendProfilerSnapshot, {once:true});
+  // Startup milestones are sent immediately; no URLs, coordinates or credentials leave this browser.
+  window.peloraProfilerSnapshot = sendProfilerSnapshot;
+}
+
 const mapStartupMarks = new Set();
 let firstMarkerFramePending = false;
 
@@ -635,6 +673,7 @@ function markMapStartup(name) {
   if (!measureMapStartup || mapStartupMarks.has(name)) return;
   mapStartupMarks.add(name);
   performance.mark(name);
+  window.peloraProfilerSnapshot?.();
 }
 
 function markFirstMarkerFrame() {
@@ -2053,6 +2092,7 @@ async function renderOfflineCacheStatus() {
   const firstLine = `<span class="cache-connectivity-dot ${isInternetOnlineNow() ? 'online' : 'offline'}" aria-hidden="true"></span>${onlineCode} ${modeCode} O${formatCompactBytes(stats.tiles.osm)} G${formatCompactBytes(stats.tiles.google)}`;
   const secondLine = `D${Number(stats.tileDownloads) || 0} H${Number(stats.tileHits) || 0}/${Number(stats.tileMisses) || 0} P${Number(stats.markerPoints) || 0} S${formatCompactBytes(effectiveTotal)}/${quotaBytes > 0 ? formatCompactBytes(quotaBytes) : 'U'}`;
   mapCacheStatusNode.innerHTML =
+    (window.peloraProfilerEnabled ? '<a class="profiler-link" href="/profiler/" target="_blank" rel="noopener">Profiler</a>' : '') +
     `<div class="cache-status-lines">` +
     `<div class="cache-inline-line">${firstLine}</div>` +
     `<div class="cache-inline-line">${secondLine}</div>` +
