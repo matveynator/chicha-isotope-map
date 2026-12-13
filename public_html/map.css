@@ -4668,3 +4668,15 @@ body, html {
           box-shadow: 0 12px 28px rgba(0, 0, 0, 0.35);
           font-size: var(--font-size-base);
         }
+
+/* Reuse the circular map control sizing and show the selected mode in its ring. */
+.map-view-mode-btn {
+  border-radius: 50%;
+  aspect-ratio: 1;
+  font-weight: 700;
+}
+
+.map-view-mode-btn[aria-pressed='true'] {
+  border-color: var(--map-ui-accent);
+  box-shadow: 0 0 0 2px var(--map-ui-accent-soft), var(--map-ui-shadow);
+}

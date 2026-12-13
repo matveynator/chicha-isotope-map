@@ -8697,11 +8697,11 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 
 	var firstSent time.Duration
 	sendMarker := func(marker database.Marker) error {
-		if trackID != "" && q.Get("spatial") == "1" {
-			attachEllipsoidHeight(&marker, geoid)
-		}
 		if trackID != "" && marker.TrackID == trackID && marker.Speed >= 0 {
 			marker.TrackType = trackStatus.Transport(marker.Speed)
+		}
+		if trackID != "" && (q.Get("spatial") == "1" || (q.Get("spatialHeight") == "1" && marker.TrackType == "plane")) {
+			attachEllipsoidHeight(&marker, geoid)
 		}
 		encoded, err := json.Marshal(marker)
 		if err != nil {

@@ -1202,6 +1202,21 @@ function initializeBaseLayerToggleButton() {
   }
 }
 
+// Keep the camera payload independent of the Leaflet viewport, which remains
+// available to select the initial measurements while Cesium loads.
+function parseSharedCamera(rawCamera) {
+  if (!rawCamera || rawCamera.length > 200) return null;
+  const coordinates = rawCamera.split(',');
+  if (coordinates.length !== 6 || coordinates.some(coordinate => coordinate.trim() === '')) return null;
+  const camera = coordinates.map(Number);
+  const [longitude, latitude, height, heading, pitch, roll] = camera;
+  if (!camera.every(Number.isFinite) || Math.abs(longitude) > 180 || Math.abs(latitude) > 90 ||
+      height < -10000 || height > 1e9 || Math.abs(heading) > 360 || Math.abs(pitch) > 90 || Math.abs(roll) > 360) {
+    return null;
+  }
+  return camera;
+}
+
 // Build the full map state query so every share link mirrors the UI.
 function buildMapStateParams() {
   const params = new URLSearchParams();
@@ -1232,6 +1247,11 @@ function buildMapStateParams() {
   const speedParam = serializeSpeedFilterState(speedState);
   if (speedParam) {
     params.set('speed', speedParam);
+  }
+  params.set('view', spatialMapWanted ? '3d' : '2d');
+  if (spatialMapWanted) {
+    const camera = pendingSharedCamera || spatialMapSession?.view.cameraState();
+    if (camera && camera.every(Number.isFinite)) params.set('camera', camera.join(','));
   }
 
   const dateRange = loadCustomDateRangeState();
@@ -2156,7 +2176,9 @@ function loadOSMVectorAssets() {
 let spatialMapSession = null;
 let spatialMapGeneration = 0;
 let spatialMapWanted = false;
+let mapViewModeExplicit = false;
 let spatialInitialLayer = null;
+let pendingSharedCamera = null;
 let pendingInitialBaseLayer = null;
 let initialMeasurementsPending = true;
 
@@ -2260,17 +2282,18 @@ function stopSpatialMap() {
 
 function spatialMapFailed(error) {
   console.error('Cesium map:', error);
-  stopSpatialMap();
-  const airplane = document.getElementById('sfPlane');
-  if (airplane?.checked) airplane.click();
-  else spatialMapWanted = false;
+  mapViewModeExplicit = true;
+  syncSpatialMap(false);
+  updateUrl();
 }
 
 function syncSpatialMap(enabled) {
   if (enabled === spatialMapWanted || !spatialImagery) return;
   spatialMapWanted = enabled;
+  document.getElementById('mapViewModeButton')?.setAttribute('aria-pressed', String(enabled));
   const generation = ++spatialMapGeneration;
   if (!enabled) {
+    pendingSharedCamera = null;
     stopSpatialMap();
     return;
   }
@@ -2308,11 +2331,15 @@ function syncSpatialMap(enabled) {
         measurementsLoading: function() { return initialMeasurementsPending; },
         markerFrame: function() { markMapStartup('cesium-marker-frame'); },
         moved: function(camera) {
-          const center = map.getCenter();
-          const point = L.latLng(camera.lat, camera.lon);
-          if (map.getZoom() !== camera.zoom || map.distance(center, point) > 156543 / Math.pow(2, camera.zoom)) {
-            flatSetView.call(map, point, camera.zoom, {animate: false});
+          if (camera) {
+            const center = map.getCenter();
+            const point = L.latLng(camera.lat, camera.lon);
+            if (map.getZoom() !== camera.zoom || map.distance(center, point) > 156543 / Math.pow(2, camera.zoom)) {
+              flatSetView.call(map, point, camera.zoom, {animate: false});
+              return;
+            }
           }
+          updateUrl();
         }
       });
     } catch (error) {
@@ -2331,7 +2358,13 @@ function syncSpatialMap(enabled) {
       return result;
     };
     setBaseLayer(layer);
-    view.setView(map.getCenter(), map.getZoom());
+    if (pendingSharedCamera) {
+      view.restoreCamera(pendingSharedCamera);
+      pendingSharedCamera = null;
+    } else {
+      view.setView(map.getCenter(), map.getZoom());
+    }
+    updateUrl();
     transferMarkerGraphics();
     syncMarkerLayerVisibility(loadSpeedFilterState());
     if (doseMarkerCanvasRenderer && map.hasLayer(doseMarkerCanvasRenderer)) {
@@ -4375,7 +4408,10 @@ document.addEventListener('DOMContentLoaded', function () {
     ? `https://api.mapbox.com/styles/v1/mapbox/satellite-v9/tiles/256/{z}/{x}/{y}@2x?access_token=${mapboxToken}`
     : '';
 
-  const initialTransport = parseSpeedFilterParam(urlParams.get('speed') || (urlParams.get('airborne') === '1' ? 'plane' : '')) || loadSpeedFilterState();
+  const requestedViewMode = urlParams.get('view');
+  mapViewModeExplicit = requestedViewMode === '2d' || requestedViewMode === '3d';
+  const legacyTransport = parseSpeedFilterParam(urlParams.get('speed') || (urlParams.get('airborne') === '1' ? 'plane' : ''));
+  const initialSpatialView = mapViewModeExplicit ? requestedViewMode === '3d' : Boolean(legacyTransport?.plane);
   spatialImagery = {
     'OpenStreetMap': {url: osmRasterTileURL, maximumLevel: 18, attribution: osmAttributionHTML},
     'Google Satellite': {url: googleSat, maximumLevel: 20, attribution: '© Google'}
@@ -4415,7 +4451,10 @@ document.addEventListener('DOMContentLoaded', function () {
     startLayer = mapboxSatellite;
   }
 
-  if (initialTransport.plane) spatialInitialLayer = startLayerName;
+  if (initialSpatialView) {
+    spatialInitialLayer = startLayerName;
+    pendingSharedCamera = parseSharedCamera(urlParams.get('camera'));
+  }
 
   map = L.map('map', {
     center: [defaultCfg.lat, defaultCfg.lon],
@@ -4515,7 +4554,7 @@ document.addEventListener('DOMContentLoaded', function () {
   initializeMobileControlDock();
   cancelDebouncedMarkerUpdate();
   updateMarkers(false);
-  syncSpatialMap(loadSpeedFilterState().plane);
+  syncSpatialMap(initialSpatialView);
   initializeDesktopAdminUI();
   createPlaybackCalendarControl();
   requestAnimationFrame(function() { markMapStartup('map-interface'); });
@@ -4598,7 +4637,6 @@ document.addEventListener('DOMContentLoaded', function () {
             state.car   = div.querySelector('#sfCar').checked;
             state.ped   = div.querySelector('#sfPed').checked;
             saveSpeedFilterState(state);   // remember choice
-            syncSpatialMap(state.plane);
             if (shouldOnlyToggleLive(prevState, state)) {
               updateLiveLayerOnly(state);  // refresh only realtime markers
             } else {
@@ -6961,6 +6999,7 @@ function updateMarkers(forceReload, retainTrackPreview){
   if (currentTrackID) {
     params.trackID = currentTrackID; // focus on a single track when set
     if (loadSpeedFilterState().plane) params.spatial = 1;
+    params.spatialHeight = 1;
     params.realtime = 0;
     if (!trackViewInitialFitDone) params.initialTrack = 1;
     if (!shouldLimitTrackViewToViewport() || trackViewInitialViewportFallbackPending) {
@@ -7081,6 +7120,7 @@ function updateMarkers(forceReload, retainTrackPreview){
     let marker;
     try { marker = JSON.parse(e.data); } catch { return; }
     if (!shouldDisplayBySpeed(marker.speed)) return;
+    if (!mapViewModeExplicit && !spatialMapWanted && marker.trackType === 'plane') syncSpatialMap(true);
     markMapStartup('marker-received');
     trackViewMarkers.push(marker);
     enqueueMarker(marker);
@@ -8109,7 +8149,7 @@ function viewTrack(trackID, focusPoint) {
   isTrackView    = true;
 
   const params = buildMapStateParams();
-  ['minLat', 'minLon', 'maxLat', 'maxLon', 'zoom', 'from', 'to', 'dateMode', 'speed'].forEach(function(paramName) {
+  ['minLat', 'minLon', 'maxLat', 'maxLon', 'zoom', 'from', 'to', 'dateMode', 'speed', 'view', 'camera'].forEach(function(paramName) {
     params.delete(paramName);
   });
   params.delete('play');
@@ -9422,6 +9462,11 @@ function bindDesktopExternalLinkRouting() {
 function initializeUIElements() {
   bindDesktopExternalLinkRouting();
   bindQrModalControls();
+  document.getElementById('mapViewModeButton')?.addEventListener('click', function() {
+    mapViewModeExplicit = true;
+    syncSpatialMap(!spatialMapWanted);
+    updateUrl();
+  });
   var locateButton = document.getElementById('locateButton');
   if (locateButton) {
     locateButton.addEventListener('click', function () {

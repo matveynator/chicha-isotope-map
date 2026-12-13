@@ -119,6 +119,27 @@ function createPeloraCesiumScene(container, options) {
     scene.requestRender();
   }
 
+  function cameraState() {
+    const camera = scene.camera;
+    const position = camera.positionCartographic;
+    return [CesiumAPI.Math.toDegrees(position.longitude), CesiumAPI.Math.toDegrees(position.latitude), position.height,
+      CesiumAPI.Math.toDegrees(camera.heading), CesiumAPI.Math.toDegrees(camera.pitch), CesiumAPI.Math.toDegrees(camera.roll)];
+  }
+
+  function restoreCamera(state) {
+    const [longitude, latitude, height, heading, pitch, roll] = state;
+    scene.camera.setView({
+      destination: CesiumAPI.Cartesian3.fromDegrees(longitude, latitude, height),
+      orientation: {
+        heading: CesiumAPI.Math.toRadians(heading),
+        pitch: CesiumAPI.Math.toRadians(pitch),
+        roll: CesiumAPI.Math.toRadians(roll)
+      },
+      endTransform: CesiumAPI.Matrix4.IDENTITY
+    });
+    scene.requestRender();
+  }
+
   function cameraView() {
     const bounds = scene.camera.computeViewRectangle();
     const ray = scene.camera.getPickRay(new CesiumAPI.Cartesian2(scene.canvas.clientWidth / 2, scene.canvas.clientHeight / 2));
@@ -263,8 +284,7 @@ function createPeloraCesiumScene(container, options) {
     }
   });
   const stopCamera = scene.camera.moveEnd.addEventListener(function() {
-    const view = cameraView();
-    if (view) options.moved(view);
+    options.moved(cameraView());
   });
   const stopRenderError = scene.renderError.addEventListener(function(sceneWithError, error) {
     queueMicrotask(function() {
@@ -282,7 +302,7 @@ function createPeloraCesiumScene(container, options) {
       if (!popup.hidden) popup.hidden = true;
       scene.requestRender();
     },
-    add: schedule, remove, restyle, setImagery, setView, cameraView,
+    add: schedule, remove, restyle, setImagery, setView, cameraView, cameraState, restoreCamera,
     zoomBy: function(delta) {
       const view = cameraView();
       if (view) setView({lat: view.lat, lng: view.lon}, view.zoom + delta);

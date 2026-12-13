@@ -21,6 +21,24 @@ Chromium on macOS, six cold and six warm navigations per build, direct loopback 
 
 Server CPU time across the browser run was 140.43 s on the baseline and 140.11 s after the change. RSS at completion was 156 MiB and 168 MiB respectively. The local medians for complete visible rendering increased by 0.19 s cold and 0.10 s warm. Treat the regional profiles as separate results.
 
+## Linux network profiles
+
+The GitHub Actions smoke run at `5a02471` used three cold and three warm navigations per binary with the smaller fixture. These cold medians compare `main` and the optimized build. Values describe simulated networks and exclude production DNS, TLS and external imagery. [Workflow and raw samples](https://github.com/matveynator/chicha-isotope-map/actions/runs/49055510128)
+
+| Profile | Interface | First marker | Visible markers complete | Origin transfer |
+| --- | ---: | ---: | ---: | ---: |
+| 1 ms / 1 Gbit/s | 0.13 → 0.16 s | 1.39 → 0.82 s | 3.59 → 2.94 s | 4.56 → 1.54 MB |
+| 30 ms / 100 Mbit/s | 0.42 → 0.22 s | 1.73 → 0.78 s | 4.05 → 3.14 s | 4.54 → 1.53 MB |
+| 60 ms / 50 Mbit/s | 0.43 → 0.42 s | 1.02 → 1.15 s | 3.10 → 2.82 s | 4.54 → 1.53 MB |
+| 250 ms / 20 Mbit/s | 2.07 → 1.32 s | 2.74 → 1.89 s | 6.06 → 4.16 s | 3.78 → 1.53 MB |
+| 350 ms / 20 Mbit/s | 2.28 → 1.79 s | 4.11 → 3.24 s | 7.80 → 5.82 s | 4.51 → 1.54 MB |
+| 350 ms / 2 Mbit/s | 4.88 → 2.23 s | 10.23 → 4.72 s | 22.72 → 7.46 s | 4.49 → 0.57 MB |
+| 350 ms / 5 Mbit/s / 0.1% loss | 2.61 → 1.97 s | 5.18 → 3.44 s | 12.11 → 5.51 s | 4.50 → 0.57 MB |
+| 350 ms / 5 Mbit/s / 0.5% loss | 4.32 → 2.26 s | 6.05 → 3.58 s | 18.27 → 6.24 s | 4.51 → 0.57 MB |
+| 350 ms / 5 Mbit/s / 1% loss | 6.46 → 2.68 s | 7.82 → 4.03 s | 21.33 → 8.03 s | 3.75 → 0.57 MB |
+
+At 350 ms and 20 Mbit/s, the cold p95 samples were 2.77 → 2.53 s for the interface, 4.43 → 3.28 s for the first marker, and 8.97 → 6.09 s for visible completion. Warm medians were 2.18 → 0.75 s, 3.13 → 1.53 s, and 6.11 → 3.98 s. With three samples these p95 values are maxima. Server CPU time was 6 s for each run at the precision reported by `ps`. RSS at completion increased from about 68 MiB to 112 MiB.
+
 ## Transport comparison
 
 Run `CGO_ENABLED=0 go -C scripts/transportbench run .`. This compares 4,000 independently decoded synthetic aviation records over real loopback TCP connections, with 25 runs per transport. Byte counts include HTTP or WebSocket framing through the terminal event. Socket reads are client read calls and depend on kernel coalescing. The benchmark excludes SQL, rendering and TLS.

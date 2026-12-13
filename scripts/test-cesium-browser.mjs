@@ -144,29 +144,30 @@ try {
     }
     console.log(JSON.stringify({runs, statistics}));
   } else {
-  await open('speed=ped,car');
+  await open('speed=ped,car&view=2d');
   await until('Object.keys(circleMarkers).length > 0','No ground measurements');
   assert.equal(await run('typeof Cesium'), 'undefined', '2D loaded Cesium');
   const cesiumCredit = '.leaflet-control-attribution a[href*="cesium.com"]';
   assert.equal(await run(`document.querySelector(${JSON.stringify(cesiumCredit)}) === null`),true);
   assert.equal(await run('performance.getEntriesByType("resource").some(r=>r.name.includes("/api/cesium-terrain/"))'),false);
+  await run(`document.querySelector('#sfPlane').click()`);
+  await until(`Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackType === 'plane')`, '2D did not load aircraft');
+  assert.equal(await run('typeof Cesium'), 'undefined', 'Aircraft filter enabled 3D');
+  await run(`document.querySelector('#mapViewModeButton').click()`);
+  await until('window.testCesiumScene && !testCesiumScene.isDestroyed()', '3D button did not open Cesium');
+  await run('window.firstScene=spatialMapSession');
   const combinations = [3,7,5,4,6,2,0,1];
   for (const mask of combinations) {
     await run(`[["#sfPed",1],["#sfCar",2],["#sfPlane",4]].forEach(([selector,bit])=>{
       const checkbox=document.querySelector(selector);
-      if(checkbox.checked!==Boolean(${mask}&bit)) checkbox.click();
+      if (checkbox.checked!==Boolean(${mask}&bit)) checkbox.click();
     })`);
-    await until(`Boolean(spatialMapSession)===Boolean(${mask}&4) &&
-      Boolean(document.querySelector(".cesium-widget canvas"))===Boolean(${mask}&4)`,'Wrong scene for filter mask '+mask);
-    if (mask & 4) {
-      await until('window.testCesiumScene && !testCesiumScene.isDestroyed()','Cesium failed to render');
-      if(mask===7) await run('window.firstScene=spatialMapSession');
-      assert(await run('spatialMapSession===firstScene'),'Ground filter recreated Cesium');
-      assert.equal(await run('document.querySelectorAll(".leaflet-tile-pane img,.leaflet-overlay-pane canvas").length'),0);
-      assert.equal(await run('map._handlers.filter(handler=>handler.enabled()).length'),0);
-    }
+    assert(await run('spatialMapSession===firstScene'),'Transport filter changed the 3D mode');
+    assert.equal(await run('document.querySelectorAll(".leaflet-tile-pane img,.leaflet-overlay-pane canvas").length'),0);
+    assert.equal(await run('map._handlers.filter(handler=>handler.enabled()).length'),0);
   }
-  assert.equal(await run(`document.querySelector(${JSON.stringify(cesiumCredit)}) === null`),true);
+  await run(`document.querySelector('#mapViewModeButton').click()`);
+  await until(`!spatialMapSession && document.querySelector(${JSON.stringify(cesiumCredit)}) === null`, '3D button did not restore Leaflet');
   await open('speed=plane');
   await until(`window.testCesiumScene && !testCesiumScene.isDestroyed() &&
     Object.values(circleMarkers).some(m=>Number.isFinite(m.sourceMarker?.ellipsoidHeight))`,
@@ -212,6 +213,51 @@ try {
     })()`, awaitPromise:true,returnByValue:true});
     assert(picked.result?.value, 'Failed to render and pick ECEF position at '+height+' m');
   }
+  await run(`(() => {
+    const scene = testCesiumScene;
+    scene.camera.setView({
+      destination: Cesium.Cartesian3.fromDegrees(14.41, 49.41, 12000),
+      orientation: {heading: Cesium.Math.toRadians(123), pitch: Cesium.Math.toRadians(-47), roll: Cesium.Math.toRadians(9)}
+    });
+    scene.camera.moveEnd.raiseEvent();
+  })()`);
+  await until(`new URLSearchParams(location.search).has('camera')`, 'Camera did not reach the URL');
+  const sharedCamera = await run(`new URLSearchParams(location.search).get('camera').split(',').map(Number)`);
+  assert(Math.abs(sharedCamera[3] - 123) < 0.0001 && Math.abs(sharedCamera[4] + 47) < 0.0001 && Math.abs(sharedCamera[5] - 9) < 0.0001,
+    'Camera URL did not capture heading, pitch and roll');
+  const shortLink = await call('Runtime.evaluate', {
+    expression:'finalizeShortLink(buildCurrentShareURL())', awaitPromise:true, returnByValue:true
+  });
+  assert(shortLink.result?.value?.startsWith(origin + '/s/'), 'Camera short link was not persisted');
+  const previousNavigation = await run('performance.timeOrigin');
+  await call('Storage.clearDataForOrigin', {origin, storageTypes:'all'});
+  await call('Page.navigate',{url:shortLink.result.value});
+  await until(`performance.timeOrigin !== ${previousNavigation} && typeof spatialMapSession !== 'undefined' && !!spatialMapSession`,
+    'Short link did not open a 3D scene in a fresh document');
+  const restoredCamera = await run('spatialMapSession.view.cameraState()');
+  for (let index = 0; index < sharedCamera.length; index++) {
+    const tolerance = index === 2 ? 0.01 : 0.0001;
+    assert(Math.abs(restoredCamera[index] - sharedCamera[index]) < tolerance,
+      'Camera coordinate '+index+' changed after opening the short link');
+  }
+  await run(`document.querySelector('#mapViewModeButton').click()`);
+  await until(`!spatialMapSession && !new URLSearchParams(location.search).has('camera')`, '2D URL retained the 3D camera');
+  assert(await run(`document.querySelector('#sfPlane').checked`), 'Switching to 2D disabled the aircraft filter');
+  const trackNavigation = await run('performance.timeOrigin');
+  await call('Storage.clearDataForOrigin', {origin, storageTypes:'all'});
+  await call('Page.navigate', {url:origin+'/trackid/plane'});
+  await until(`performance.timeOrigin !== ${trackNavigation} && typeof spatialMapSession !== 'undefined' && !!spatialMapSession &&
+    Object.values(circleMarkers).some(marker => Number.isFinite(marker.sourceMarker?.ellipsoidHeight))`,
+    'A direct aircraft track did not open in 3D with its real height');
+  await run(`document.querySelector('#mapViewModeButton').click()`);
+  await until(`!spatialMapSession && new URLSearchParams(location.search).get('view') === '2d' &&
+    Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackID === 'plane')`, 'Switching the aircraft track to 2D lost its markers');
+  const flatTrack = await run('location.href');
+  const flatNavigation = await run('performance.timeOrigin');
+  await call('Page.navigate', {url:flatTrack});
+  await until(`performance.timeOrigin !== ${flatNavigation} && typeof circleMarkers !== 'undefined' &&
+    Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackID === 'plane')`, 'Explicit 2D aircraft link lost its track');
+  assert.equal(await run('typeof Cesium'), 'undefined', 'Explicit 2D aircraft link loaded Cesium');
   assert(!errors.length && !failed.length, JSON.stringify({errors,failed}));
   console.log('Cesium full page: all filter combinations, 3D terrain, airborne and orbital-height primitives passed');
   }
