@@ -122,12 +122,22 @@ func seedCesiumBrowserDatabase(t *testing.T, path string) {
 		{TrackID: "walking-east", Lat: 0.06, Lon: 179.99, Date: 1700030001, Speed: 2, DoseRate: .21},
 		{TrackID: "walking-west", Lat: 0.07, Lon: -179.99, Date: 1700030002, Speed: 2, DoseRate: .24},
 		{TrackID: "walking-west-later", Lat: 0.07, Lon: -179.99, Date: 1700030010, Speed: 2, DoseRate: .9},
+		{TrackID: "tilt-near", Lat: 49.70, Lon: 14.41, Date: 1700050001, Speed: 2, DoseRate: .2},
+		{TrackID: "tilt-distant", Lat: 50.55, Lon: 14.41, Date: 1700050002, Speed: 2, DoseRate: .95},
 	}
 	var markers []database.Marker
 	for zoom := range 21 {
 		for _, marker := range measurements {
 			marker.Zoom = zoom
 			markers = append(markers, marker)
+		}
+		if zoom >= 12 {
+			for point := range 5 {
+				markers = append(markers, database.Marker{
+					TrackID: "tilt-detail", Zoom: zoom, Lat: 49.475 + float64(point)*.002, Lon: 14.41,
+					Date: 1700050005 + int64(point), Speed: 2, DoseRate: .15 + float64(point)*.02,
+				})
+			}
 		}
 	}
 	if err := store.InsertMarkersBulk(t.Context(), nil, markers, store.Driver, 100, nil, database.WorkloadUserUpload); err != nil {

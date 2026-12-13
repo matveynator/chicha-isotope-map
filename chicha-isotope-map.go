@@ -7381,6 +7381,7 @@ func mapHandler(w http.ResponseWriter, r *http.Request) {
 		Version             string
 		DisplayDomain       string
 		AssetBase           string
+		PreloadGlobe        bool
 		Lang                string
 		DefaultLat          float64
 		DefaultLon          float64
@@ -7408,6 +7409,7 @@ func mapHandler(w http.ResponseWriter, r *http.Request) {
 		Version:             displayVersion,
 		DisplayDomain:       displayDomain,
 		AssetBase:           embeddedWebAssets.Base(),
+		PreloadGlobe:        strings.EqualFold(r.URL.Query().Get("view"), "3d"),
 		Lang:                lang,
 		DefaultLat:          *defaultLat,
 		DefaultLon:          *defaultLon,

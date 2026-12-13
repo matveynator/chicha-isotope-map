@@ -209,6 +209,8 @@ try {
   })()`), 'The layer control and transport filters should sit below the clickable short-link button');
   await until('Object.keys(circleMarkers).length > 0','No ground measurements');
   assert.equal(await run('typeof Cesium'), 'undefined', '2D loaded Cesium');
+  assert.equal(await run('performance.getEntriesByType("resource").some(r=>r.name.endsWith("/Cesium.js"))'),false,
+    '2D preloaded an unused Cesium bundle');
   const cesiumCredit = '.leaflet-control-attribution a[href*="cesium.com"]';
   assert.equal(await run(`document.querySelector(${JSON.stringify(cesiumCredit)}) === null`),true);
   assert.equal(await run('performance.getEntriesByType("resource").some(r=>r.name.includes("/api/cesium-terrain/"))'),false);
@@ -420,6 +422,27 @@ try {
     offline:false, latency:0, downloadThroughput:-1, uploadThroughput:-1
   });
 
+
+  const emptyCacheWrite = await call('Runtime.evaluate', {expression:
+    `(async () => {
+      const query = parseMarkerStreamQueryParams(new URLSearchParams(${JSON.stringify(coldBounds.toString())}), 'ped');
+      query.dateFrom = '1710030000';
+      query.dateTo = '1710030003';
+      query.visibleMinLat = '0.02';
+      await offlineCacheStorage.saveMarkerStream({
+        key:'regression-empty-window', scope:markerCacheScope(query), query,
+        markers:[], summary:null, byteSize:0, markerCount:0, savedAt:Date.now()
+      });
+      return true;
+    })()`, awaitPromise:true, returnByValue:true});
+  assert(emptyCacheWrite.result?.value, 'Could not prepare empty date-filtered cached coverage');
+  const emptyRequestStart = measurementRequests.length;
+  await open(seamQuery.replace('1700030000', '1710030000').replace('1700030003', '1710030003'));
+  await until(`spatialMapSession?.viewport && markerSettledToken === markerLoadToken && Object.keys(circleMarkers).length === 0`,
+    'The empty date-filtered viewport did not settle');
+  assert.equal(measurementRequests.length, emptyRequestStart, 'The empty snapshot should reuse its cached coverage');
+  assert.deepEqual(await run('loadDateRangeState()'), [1710030000,1710030003], 'An empty cached viewport cleared the date filter');
+
   const views = await run(`(() => {
     const scene = testCesiumScene;
     const footprint = (lon, lat, height, heading, pitch) => {
@@ -442,6 +465,37 @@ try {
   assert.equal(views.pole.bounds.maxLat, 90, 'The visible north pole was omitted');
   assert.equal(views.pole.bounds.maxLon - views.pole.bounds.minLon, 360, 'Polar footprint omitted longitudes');
   assert.equal(views.sky, null, 'A skyward camera should not query world measurements');
+  const tiltRequestStart = measurementRequests.length;
+  await open('view=3d&speed=ped&camera=14.41,49.41,8000,0,-3,0&from=1700050000&to=1700050010');
+  await until(`spatialMapSession?.viewport && markerSettledToken === markerLoadToken &&
+    Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackID === 'tilt-near')`,
+    'A shallow camera did not load a measurement 32 km ahead');
+  assert(await run(`Object.values(circleMarkers).every(marker => marker.sourceMarker?.trackID !== 'tilt-distant')`),
+    'A shallow camera loaded a measurement beyond 125 km');
+  const tiltRequests = measurementRequests.slice(tiltRequestStart);
+  const tiltZooms = tiltRequests.map(request => Number(request.searchParams.get('zoom')));
+  const tiltMaxLatitude = Math.max(...tiltRequests.map(request => Number(request.searchParams.get('maxLat'))));
+  assert(new Set(tiltZooms).size > 1 && tiltRequests.length <= 5, 'The shallow view did not split foreground and background');
+  assert(tiltZooms[0] > Math.min(...tiltZooms), 'The foreground request should start before the overview');
+  assert(tiltMaxLatitude >= 49.70 && tiltMaxLatitude < 50.10, 'The request did not bound the far edge');
+  await until(`testGroundBillboards?.get('tilt-near')?.distanceDisplayCondition?.far > 50000 &&
+    testGroundBillboards.get('tilt-near').distanceDisplayCondition.far < 80000`,
+    'The renderer did not apply the ground marker distance limit');
+
+
+  const approachingRequestsStart = measurementRequests.length;
+  await run(`(() => {
+    const scene = testCesiumScene;
+    scene.camera.setView({destination: Cesium.Cartesian3.fromDegrees(14.41,49.41,2200),
+      orientation: {heading: 0, pitch: Cesium.Math.toRadians(-12), roll: 0}});
+    scene.camera.moveEnd.raiseEvent();
+  })()`);
+  await until(`markerRequestViewportKey === measurementRequestKey() && markerSettledToken === markerLoadToken &&
+    Object.values(circleMarkers).filter(marker => marker.sourceMarker?.trackID === 'tilt-detail').length === 5`,
+    'Lowering the camera did not load the missing foreground samples');
+  const approachingZooms = measurementRequests.slice(approachingRequestsStart).map(request => Number(request.searchParams.get('zoom')));
+  assert(Math.max(...approachingZooms) > Math.max(...tiltZooms), 'Moving closer did not request a higher-detail marker layer');
+  console.log('Tilt viewport: '+tiltZooms.join(',')+' -> '+approachingZooms.join(',')+'; north edge '+tiltMaxLatitude+'°');
   assert(!errors.length && !failed.length, JSON.stringify({errors,failed}));
   console.log('Cesium full page: all filter combinations, 3D terrain, airborne and orbital-height primitives passed');
   }
