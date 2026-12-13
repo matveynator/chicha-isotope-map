@@ -73,7 +73,11 @@ try {
   }
   if (repeats) {
     await call('Page.addScriptToEvaluateOnNewDocument', {source:`
-      const startup = window.startup = {};
+      const startup = window.startup = {nativeOnline: navigator.onLine};
+      // A Linux namespace with only loopback looks offline to Chromium even
+      // while the fixture server is reachable. Keep the application online
+      // and leave all actual request delays to the kernel shaper.
+      Object.defineProperty(navigator, 'onLine', {get: () => true});
       addEventListener('DOMContentLoaded', function() { startup.interface = performance.now(); });
       const openEventSource = window.EventSource;
       window.EventSource = class extends openEventSource {

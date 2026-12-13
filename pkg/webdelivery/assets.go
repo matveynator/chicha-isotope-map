@@ -60,7 +60,7 @@ func ReadAssets(filesystem fs.FS) (*Assets, error) {
 		}
 		fingerprint := hex.EncodeToString(checksum.Sum(nil))
 		if name == cesiumSource {
-			name = "Cesium.js"
+			assets.checksums["Cesium.js"] = fingerprint
 		}
 		assets.checksums[name] = fingerprint
 		fmt.Fprintf(version, "%s\x00%s\n", name, fingerprint)
