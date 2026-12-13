@@ -7996,6 +7996,22 @@ func streamFilteredMarkersWebSocket(store *database.Database, connection *websoc
 
 // The filtered query and its event ordering are shared by both transports.
 func streamFilteredMarkers(boundary context.Context, store *database.Database, query url.Values, geoid markerGeoid, send func(environmentMessage) error, transfer *webdelivery.EventStream) {
+	started := time.Now()
+	var cardTiming chan database.MarkerCardTiming
+	firstSent := false
+	if profiler.Enabled(boundary) {
+		cardTiming = make(chan database.MarkerCardTiming, 1)
+		defer func() {
+			select {
+			case sample := <-cardTiming:
+				profiler.Stage(boundary, "filtered/sql-query", started, sample.Query)
+				profiler.Stage(boundary, "filtered/sql-first-row", started, sample.FirstRow)
+				profiler.Stage(boundary, "filtered/sql-first-page", started, sample.Page)
+				profiler.Stage(boundary, "filtered/cards", started, sample.Cards)
+			default:
+			}
+		}()
+	}
 	zoom := parseMarkerStreamZoom(query.Get("zoom"))
 	minLat, _ := strconv.ParseFloat(query.Get("minLat"), 64)
 	minLon, _ := strconv.ParseFloat(query.Get("minLon"), 64)
@@ -8025,7 +8041,7 @@ func streamFilteredMarkers(boundary context.Context, store *database.Database, q
 			layerZoom = 0
 		}
 		markers, failures = store.StreamMarkerCards(
-			boundary, "", layerZoom, database.Bounds{MinLat: minLat, MinLon: minLon, MaxLat: maxLat, MaxLon: maxLon}, ranges, aircraft)
+			boundary, "", layerZoom, database.Bounds{MinLat: minLat, MinLon: minLon, MaxLat: maxLat, MaxLon: maxLon}, ranges, aircraft, cardTiming)
 		markers, summaries = summarizeMarkerStream(boundary, markers, parseMarkerStreamVisibleBounds(query), dateFrom, dateTo)
 		if !detailedFlight {
 			markers = aggregateMarkerCells(boundary, markers, nil, zoom, spatial && aircraft == database.AircraftInclude)
@@ -8061,6 +8077,10 @@ func streamFilteredMarkers(boundary context.Context, store *database.Database, q
 			}
 			if err := send(environmentMessage{Event: "marker", Marker: &marker}); err != nil {
 				return
+			}
+			if cardTiming != nil && !firstSent {
+				firstSent = true
+				profiler.Stage(boundary, "filtered/first-send", started, time.Since(started))
 			}
 		}
 	}
@@ -8560,7 +8580,7 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 		}
 	}
 	var cardTiming chan database.MarkerCardTiming
-	if q.Get("perf") == "1" {
+	if q.Get("perf") == "1" || profiler.Enabled(r.Context()) {
 		cardTiming = make(chan database.MarkerCardTiming, 1)
 		w.Header().Add("Trailer", "Server-Timing")
 	}
@@ -8734,6 +8754,7 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 		}
 		if cardTiming != nil && firstSent == 0 {
 			firstSent = time.Since(started)
+			profiler.Stage(r.Context(), "markers/first-send", started, firstSent)
 		}
 		return nil
 	}
@@ -8781,6 +8802,10 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 		timing := fmt.Sprintf("first_marker_flush;dur=%.2f", float64(firstSent.Microseconds())/1000)
 		select {
 		case sample := <-cardTiming:
+			profiler.Stage(r.Context(), "markers/sql-query", started, sample.Query)
+			profiler.Stage(r.Context(), "markers/sql-first-row", started, sample.FirstRow)
+			profiler.Stage(r.Context(), "markers/sql-first-page", started, sample.Page)
+			profiler.Stage(r.Context(), "markers/cards", started, sample.Cards)
 			timing += fmt.Sprintf(", sql_query;dur=%.2f, sql_first_row;dur=%.2f, sql_first_page;dur=%.2f, marker_cards;dur=%.2f",
 				float64(sample.Query.Microseconds())/1000, float64(sample.FirstRow.Microseconds())/1000,
 				float64(sample.Page.Microseconds())/1000, float64(sample.Cards.Microseconds())/1000)

@@ -12,6 +12,7 @@ button:disabled{opacity:.5;cursor:default}
 progress{width:100%;height:1rem}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid #8886;border-radius:.5rem;padding:1rem;max-height:65vh;overflow:auto;font:12px/1.5 ui-monospace,monospace}
 #status{font-weight:600}a{color:inherit}small{opacity:.8}
+#hotspots{overflow:auto}#hotspots table{border-collapse:collapse;width:100%;font-size:13px}#hotspots td,#hotspots th{padding:5px;text-align:left;border-bottom:1px solid #8884}#hotspots td:first-child{overflow-wrap:anywhere;max-width:45vw}#hotspots meter{width:7rem}#hotspots h2{font-size:1.15rem}
 </style>
 <h1>Pelora Performance Profiler</h1>
 <p>Record the Go process while reproducing slow map operations in another tab. CPU, memory, wait stacks and HTTP wall time are sampled. Browser diagnostics are combined locally with the report.</p>
@@ -21,6 +22,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid #8886;border-ra
 <progress id="progress" value="0" max="180"></progress><p id="status" role="status">Connecting…</p>
 <div class="controls"><button id="copy" disabled>Copy full report for AI</button><button id="download" disabled>Download profiling archive</button><button id="text" disabled>Download report with browser data</button></div>
 <small>Only the most recent recording is retained for 10 minutes. Do not share reports containing private source paths. Browser transfer sizes may be unavailable for cross-origin resources.</small>
+<section id="hotspots" hidden><h2>CPU hotspots — top cumulative cost</h2><table><thead><tr><th>Function</th><th>Self</th><th>Inclusive</th><th>Share</th></tr></thead><tbody id="hotspotRows"></tbody></table></section>
 <pre id="report" tabindex="0">No report yet.</pre>
 <script>
 const $=id=>document.getElementById(id);
@@ -39,7 +41,25 @@ function combined(){
   return report+'\n\n## Browser diagnostics (milliseconds; each page measured from navigation start)\n'+
     (browser.size?JSON.stringify([...browser.values()],null,2):'No correlated browser navigation captured. Open or reload a map tab during recording.');
 }
-function show(){$('report').textContent=combined();}
+function show(){
+  $('report').textContent=combined();
+  const cpu=report.split('\n## cpu:')[1]?.split('\n## ')[0];
+  const rows=cpu?.split('Top self cost')[0].split('\n').filter(line=>line.startsWith('| ')&&!line.includes('Function |'))||[];
+  const table=$('hotspotRows');
+  table.replaceChildren();
+  for(const row of rows.slice(0,20)){
+    const parts=row.split('|').slice(1,-1).map(s=>s.trim());
+    if(parts.length<5||!Number.isFinite(Number(parts[3])))continue;
+    const tr=document.createElement('tr');
+    for(const text of parts.slice(0,3)){
+      const td=document.createElement('td');td.textContent=text;tr.append(td);
+    }
+    const td=document.createElement('td'),meter=document.createElement('meter');
+    meter.min=0;meter.max=100;meter.value=Math.max(0,Math.min(100,Number(parts[3])));
+    td.append(meter,document.createTextNode(' '+parts[3]+'%'));tr.append(td);table.append(tr);
+  }
+  $('hotspots').hidden=!table.rows.length;
+}
 function enable(ready){for(const id of ['copy','download','text'])$(id).disabled=!ready;}
 async function refresh(){
   try{
@@ -48,7 +68,7 @@ async function refresh(){
     const s=await response.json();
     $('record').disabled=s.Busy;
     if(s.Busy){
-      if(lastStarted!==s.Started){browser.clear();captureStart=Date.parse(s.Started);captureEnd=0;lastStarted=s.Started;report='';enable(false);}
+      if(lastStarted!==s.Started){browser.clear();captureStart=Date.parse(s.Started);captureEnd=0;lastStarted=s.Started;report='';$('hotspots').hidden=true;enable(false);}
       running=true;channel?.postMessage({type:'snapshot'});
       const elapsed=Math.max(0,Math.floor((Date.now()-Date.parse(s.Started))/1000));
       $('progress').max=s.Seconds;$('progress').value=Math.min(elapsed,s.Seconds);

@@ -21,6 +21,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
+	"runtime/metrics"
 	"runtime/pprof"
 	"runtime/trace"
 	"sort"
@@ -177,8 +178,26 @@ func (s *Service) Observe(next http.Handler) http.Handler {
 		defer func(){
 			select {case s.timings<-observation{route:route,start:start,elapsed:time.Since(start)}:default:}
 		}()
-		next.ServeHTTP(w,r)
+		ctx:=context.WithValue(r.Context(), serviceKey{},s)
+		pprof.Do(ctx,pprof.Labels("route",route),func(ctx context.Context){next.ServeHTTP(w,r.WithContext(ctx))})
 	})
+}
+type serviceKey struct{}
+
+// Enabled and Stage keep the diagnostic dependency request-scoped, without global state.
+func Enabled(ctx context.Context) bool {
+	_,ok:=ctx.Value(serviceKey{}).(*Service)
+	return ok
+}
+func Stage(ctx context.Context,name string,start time.Time,elapsed time.Duration){
+	s,ok:=ctx.Value(serviceKey{}).(*Service)
+	if !ok||elapsed<=0{return}
+	switch name{
+	case "markers/first-send","markers/sql-query","markers/sql-first-row","markers/sql-first-page","markers/cards",
+		"filtered/first-send","filtered/sql-query","filtered/sql-first-row","filtered/sql-first-page","filtered/cards":
+	default:return
+	}
+	select{case s.timings<-observation{route:"stage:"+name,start:start,elapsed:elapsed}:default:}
 }
 func routeName(path string)string{
 	switch path {
@@ -194,7 +213,7 @@ func formatRoutes(routes map[string]*routeStats)string{
 	for n:=range routes{names=append(names,n)}
 	sort.Slice(names,func(i,j int)bool{return routes[names[i]].total>routes[names[j]].total})
 	var b strings.Builder
-	b.WriteString("\n## HTTP handler wall time (completed requests, bounded best-effort samples)\nIncludes network/DB waits; long-lived streams still active at the end are excluded. Percentiles are histogram upper bounds.\n\n| Route | Calls | Total ms | Mean ms | Max ms | p50 | p95 | p99 |\n|---|---:|---:|---:|---:|---|---|---|\n")
+	b.WriteString("\n## HTTP handler wall time (completed requests, bounded best-effort samples) and marker stages\nIncludes network/DB waits; long-lived streams still active at the end are excluded. Percentiles are histogram upper bounds.\n\n| Route | Calls | Total ms | Mean ms | Max ms | p50 | p95 | p99 |\n|---|---:|---:|---:|---:|---|---|---|\n")
 	for _,n:=range names{
 		st:=routes[n]
 		fmt.Fprintf(&b,"| %s | %d | %.2f | %.2f | %.2f | %s | %s | %s |\n",n,st.count,ms(st.total),ms(st.total)/float64(st.count),ms(st.maximum),percentile(st,50),percentile(st,95),percentile(st,99))
@@ -264,8 +283,8 @@ func (s *Service) ServeHTTP(w http.ResponseWriter,r *http.Request){
 func (s *Service) respond(w http.ResponseWriter,r *http.Request,c command){
 	st,err:=s.exchange(r.Context(),c)
 	if err!=nil{http.Error(w,"Profiler unavailable",503);return}
-	if c.action=="record" && st.Error!=""{w.WriteHeader(http.StatusConflict)}
 	w.Header().Set("Content-Type","application/json")
+	if c.action=="record" && st.Error!=""{w.WriteHeader(http.StatusConflict)}
 	_ = json.NewEncoder(w).Encode(struct{Busy,Ready bool;Started time.Time;Seconds int;Error string}{st.Busy,st.Report!=nil,st.Started,st.Seconds,st.Error})
 }
 
@@ -300,6 +319,29 @@ func (s *Service) runtimeSnapshot()string{
 	if s.db!=nil{v:=s.db.Stats();db=fmt.Sprintf("open=%d in_use=%d idle=%d wait_count=%d cumulative_wait_ms=%.2f",v.OpenConnections,v.InUse,v.Idle,v.WaitCount,ms(v.WaitDuration))}
 	return fmt.Sprintf("goroutines=%d heap_bytes=%d total_alloc_bytes=%d gc_count=%d gc_pause_total_ms=%.2f db_pool: %s",runtime.NumGoroutine(),m.HeapAlloc,m.TotalAlloc,m.NumGC,ms(time.Duration(m.PauseTotalNs)),db)
 }
+// Scheduler histogram deltas describe runnable goroutine delay during this capture.
+func schedulerCounts() ([]uint64,[]float64) {
+	s:=[]metrics.Sample{{Name:"/sched/latencies:seconds"}}
+	metrics.Read(s)
+	if s[0].Value.Kind()!=metrics.KindFloat64Histogram{return nil,nil}
+	h:=s[0].Value.Float64Histogram()
+	return append([]uint64(nil),h.Counts...),append([]float64(nil),h.Buckets...)
+}
+func schedulerSummary(before []uint64)string{
+	after,buckets:=schedulerCounts()
+	if len(before)!=len(after)||len(buckets)!=len(after)+1{return "Scheduler histogram unavailable\n"}
+	var total uint64
+	for i,n:=range after{if n>=before[i]{after[i]=n-before[i]}else{after[i]=0};total+=after[i]}
+	var b strings.Builder
+	fmt.Fprintf(&b,"Scheduler runnable latency: %d samples",total)
+	if total>0{
+		for _,p:=range []uint64{50,95,99}{
+			var seen uint64
+			for i,n:=range after{seen+=n;if seen>=(total*p+99)/100{fmt.Fprintf(&b," p%d<=%.3f ms",p,buckets[i+1]*1000);break}}
+		}
+	}
+	return b.String()+"\n"
+}
 func (s *Service) capture(start time.Time,duration time.Duration,tracing bool)*record{
 	r:=&record{Started:start,Files:make(map[string][]byte)}
 	var b strings.Builder
@@ -308,6 +350,7 @@ func (s *Service) capture(start time.Time,duration time.Duration,tracing bool)*r
 	fmt.Fprintf(&b,"\n## Runtime snapshots (DB wait and GC counters are cumulative)\nBefore: %s\n",s.runtimeSnapshot())
 	before:=make(map[string][]byte)
 	for _,name:=range []string{"allocs","block","mutex"}{if data,err:=snapshot(name);err==nil{before[name]=data}}
+	schedulerBefore,_:=schedulerCounts()
 	var cpu,traceBuf limitedBuffer
 	if err:=pprof.StartCPUProfile(&cpu);err!=nil{r.Error=err.Error();r.Text=b.String()+"\nCPU profile failed: "+r.Error;r.Finished=time.Now();return r}
 	// Pelora has no other block profiler; restore the normal disabled rate.
@@ -338,6 +381,7 @@ recording:
 	runtime.SetMutexProfileFraction(oldMutex)
 	r.Finished=time.Now()
 	fmt.Fprintf(&b,"After: %s\nActual seconds: %.2f\n",s.runtimeSnapshot(),r.Finished.Sub(start).Seconds())
+	b.WriteString(schedulerSummary(schedulerBefore))
 	if !cpu.exceeded && cpu.Len()>0{r.Files["cpu.pprof"]=cpu.Bytes()}else{b.WriteString("CPU profile exceeded limit or was empty.\n")}
 	if tracing && !traceBuf.exceeded && traceBuf.Len()>0{r.Files["runtime.trace"]=traceBuf.Bytes()}
 	if tracing && traceBuf.exceeded{b.WriteString("Trace exceeded size limit; omitted.\n")}

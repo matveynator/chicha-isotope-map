@@ -277,3 +277,5 @@ startup/resource and long-task timings from other tabs on the same origin are
 combined locally in the copied report; the browser portion is not uploaded.
 No raw request URLs, query parameters, database credentials or marker locations
 are collected by the HTTP timing instrumentation. Disable the flag after testing.
+
+The report also measures first marker submission, first SQL row/page and marker-card processing where the existing card query exposes timings. Scheduler latency is sampled with runtime/metrics; CPU hotspots are shown in a compact table. First marker submission is a server-side milestone, not proof of client rendering.
