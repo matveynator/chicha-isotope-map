@@ -416,7 +416,7 @@ body, html {
           opacity: 0.92;
           z-index: 1200;
           cursor: pointer;
-          display: none;
+          display: inline-flex;
           user-select: none;
           white-space: nowrap;
           overflow: hidden;
@@ -453,8 +453,8 @@ body, html {
           background-image: url('new-icons/night/link.png');
         }
 
-        #shortLinkDisplay:hover,
-        #shortLinkDisplay:focus {
+        #shortLinkDisplay[data-href]:hover,
+        #shortLinkDisplay[data-href]:focus {
           width: min(var(--short-link-url-width, 260px), calc(100vw - var(--map-mobile-left-stack-left, var(--map-left-stack-left, 10px)) - 12px));
           max-width: min(var(--short-link-url-width, 260px), calc(100vw - var(--map-mobile-left-stack-left, var(--map-left-stack-left, 10px)) - 12px));
           color: var(--map-ui-text);
@@ -2569,7 +2569,6 @@ body, html {
 
         #shortLinkDisplay {
           min-height: var(--map-ui-icon-size);
-          display: none;
           align-items: center;
           color: transparent;
           opacity: 0.92;

@@ -144,7 +144,14 @@ try {
     }
     console.log(JSON.stringify({runs, statistics}));
   } else {
+  await call('Page.addScriptToEvaluateOnNewDocument', {
+    source: 'Object.defineProperty(Document.prototype, "hasFocus", {value: () => false});'
+  });
   await open('speed=ped,car&view=2d');
+  assert(await run(`(() => {
+    const button = document.querySelector('#shortLinkDisplay');
+    return button instanceof HTMLButtonElement && button.getClientRects().length > 0 && !button.dataset.href;
+  })()`), 'Short-link button should be visible before any preview');
   await until('Object.keys(circleMarkers).length > 0','No ground measurements');
   assert.equal(await run('typeof Cesium'), 'undefined', '2D loaded Cesium');
   const cesiumCredit = '.leaflet-control-attribution a[href*="cesium.com"]';
@@ -231,13 +238,13 @@ try {
   const sharedCamera = await run(`new URLSearchParams(location.search).get('camera').split(',').map(Number)`);
   assert(Math.abs(sharedCamera[3] - 123) < 0.0001 && Math.abs(sharedCamera[4] + 47) < 0.0001 && Math.abs(sharedCamera[5] - 9) < 0.0001,
     'Camera URL did not capture heading, pitch and roll');
-  const shortLink = await call('Runtime.evaluate', {
-    expression:'finalizeShortLink(buildCurrentShareURL())', awaitPromise:true, returnByValue:true
-  });
-  assert(shortLink.result?.value?.startsWith(origin + '/s/'), 'Camera short link was not persisted');
+  await run(`document.querySelector('#shortLinkDisplay').click()`);
+  await until(`document.querySelector('#shortLinkDisplay').dataset.persisted === 'true'`, 'Camera short link was not persisted by the button');
+  const shortLink = await run(`document.querySelector('#shortLinkDisplay').dataset.href`);
+  assert(shortLink?.startsWith(origin + '/s/'), 'Button did not create a short URL');
   const previousNavigation = await run('performance.timeOrigin');
   await call('Storage.clearDataForOrigin', {origin, storageTypes:'all'});
-  await call('Page.navigate',{url:shortLink.result.value});
+  await call('Page.navigate',{url:shortLink});
   await until(`performance.timeOrigin !== ${previousNavigation} && typeof spatialMapSession !== 'undefined' && !!spatialMapSession`,
     'Short link did not open a 3D scene in a fresh document');
   const restoredCamera = await run('spatialMapSession.view.cameraState()');

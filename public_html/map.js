@@ -8349,7 +8349,7 @@ function requestShortLink(fullURL) {
       }
       if (pendingShortLinkFull === fullURL) {
         pendingShortLinkFull = '';
-        hideShortLink();
+        resetShortLinkPreview();
       }
       if (controller === shortLinkAbort) {
         shortLinkAbort = null;
@@ -8366,14 +8366,13 @@ function applyShortLink(details) {
   const storedFlag = !!details.stored;
   const stored = storedFlag ? 'true' : 'false';
   if (!shortURL || !target) {
-    hideShortLink();
+    resetShortLinkPreview();
     return;
   }
   if (shortLinkCopiedTimer) {
     clearTimeout(shortLinkCopiedTimer);
     shortLinkCopiedTimer = null;
   }
-  shortLinkBox.style.display = 'inline-flex';
   shortLinkBox.classList.remove('copied');
   setShortLinkLabel(shortURL);
   shortLinkBox.dataset.href = shortURL;
@@ -8423,7 +8422,7 @@ function applyShortLinkMeasuredWidth(cssPropertyName, labelText) {
   shortLinkBox.style.setProperty(cssPropertyName, (measuredWidth + iconSpace + rightInset) + 'px');
 }
 
-function hideShortLink() {
+function resetShortLinkPreview() {
   if (!shortLinkBox) return;
   if (window.__hideShortLinkHint) {
     window.__hideShortLinkHint();
@@ -8432,8 +8431,8 @@ function hideShortLink() {
     clearTimeout(shortLinkCopiedTimer);
     shortLinkCopiedTimer = null;
   }
-  shortLinkBox.style.display = 'none';
   shortLinkBox.classList.remove('copied');
+  setShortLinkLabel('');
   delete shortLinkBox.dataset.href;
   delete shortLinkBox.dataset.code;
   delete shortLinkBox.dataset.target;
@@ -9523,12 +9522,6 @@ function initializeUIElements() {
     shortLinkBox.addEventListener('blur', () => {
       if (shortLinkBox.classList.contains('copied')) {
         resetShortLinkCopiedState();
-      }
-    });
-    shortLinkBox.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault();
-        copyShortLinkToClipboard();
       }
     });
   }
