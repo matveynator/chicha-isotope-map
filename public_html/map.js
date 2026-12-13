@@ -6447,6 +6447,8 @@ function startMarkerLayerStream(layerName, params, viewKey, handlers, refreshCac
     }
     if (closed) return;
     const newerCoverage = [];
+    let firstCachedMarker = true;
+    if (cached.length) markMapStartup('marker-cache-hit');
     for (const entry of cached) {
       const fresh = !online || (!refreshCache && Date.now() - entry.savedAt < markerCacheFreshMilliseconds);
       const coverage = unwrapMarkerBounds(entry.query);
@@ -6456,6 +6458,13 @@ function startMarkerLayerStream(layerName, params, viewKey, handlers, refreshCac
             newerCoverage.some(bounds => boundsContainPoint(bounds, marker.lat, marker.lon))) continue;
         if (!fresh) provisional.set(markerRenderKey(marker), marker);
         handlers.onMarker(marker, !fresh, false);
+        if (firstCachedMarker && !document.hidden) {
+          firstCachedMarker = false;
+          // Let the first marker reach the screen before replaying a dense
+          // cached track on the main thread.
+          await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
+          if (closed) return;
+        }
       }
       newerCoverage.push(coverage);
       const visibleBounds = unwrapMarkerBounds({
@@ -6468,7 +6477,6 @@ function startMarkerLayerStream(layerName, params, viewKey, handlers, refreshCac
         query[field] === entry.query[field]) && markerCoverageIntersections(requestBounds, visibleBounds).length) summaries.push(entry.summary);
     }
     if (cached.length) {
-      markMapStartup('marker-cache-hit');
       latestCacheTrafficMode = 'cache';
       renderOfflineCacheStatus();
     }
