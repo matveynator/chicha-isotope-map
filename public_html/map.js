@@ -147,13 +147,24 @@ function trackMarkerTouchTolerance() {
   return window.matchMedia('(pointer: coarse), (max-width: 767px)').matches ? 16 : 0;
 }
 
+const DoseMarkerCanvas = L.Canvas.extend({
+  _redraw: function() {
+    // A redraw queued by a 2D marker can arrive after the 3D switch detaches its canvas.
+    if (!this._ctx) {
+      this._redrawRequest = null;
+      return;
+    }
+    L.Canvas.prototype._redraw.call(this);
+  }
+});
+
 function getDoseMarkerRenderer() {
   if (!map || !L || typeof L.canvas !== 'function') {
     return null;
   }
   if (!doseMarkerCanvasRenderer) {
     // Canvas renderer avoids thousands of SVG DOM nodes and keeps panning smooth on phones.
-    doseMarkerCanvasRenderer = L.canvas({ padding: 0.25, tolerance: trackMarkerTouchTolerance() });
+    doseMarkerCanvasRenderer = new DoseMarkerCanvas({ padding: 0.25, tolerance: trackMarkerTouchTolerance() });
   }
   return doseMarkerCanvasRenderer;
 }
@@ -2246,6 +2257,8 @@ function transferMarkerGraphics() {
     replacement.markerKey = markerKey;
     replacement.layerGroupName = previous.layerGroupName;
     replacement.sourceMarker = measurement;
+    replacement.doseRate = measurement.doseRate;
+    replacement.date = measurement.date;
     replacement.markerLat = measurement.lat;
     replacement.markerLon = measurement.lon;
     replacement.date = previous.date;

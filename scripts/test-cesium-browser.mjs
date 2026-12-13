@@ -153,8 +153,14 @@ try {
   await run(`document.querySelector('#sfPlane').click()`);
   await until(`Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackType === 'plane')`, '2D did not load aircraft');
   assert.equal(await run('typeof Cesium'), 'undefined', 'Aircraft filter enabled 3D');
+  await run('window.pending2DRedraw = doseMarkerCanvasRenderer._redraw.bind(doseMarkerCanvasRenderer)');
   await run(`document.querySelector('#mapViewModeButton').click()`);
   await until('window.testCesiumScene && !testCesiumScene.isDestroyed()', '3D button did not open Cesium');
+  assert(await run(`(() => {
+    try { window.pending2DRedraw(); return true; } catch { return false; }
+  })()`), 'A queued Leaflet redraw ran against a detached canvas');
+  assert(await run(`Object.values(circleMarkers).every(marker => marker.date === marker.sourceMarker?.date && marker.doseRate === marker.sourceMarker?.doseRate)`),
+    'Switching renderers lost marker dates or radiation values');
   await run('window.firstScene=spatialMapSession');
   const combinations = [3,7,5,4,6,2,0,1];
   for (const mask of combinations) {
