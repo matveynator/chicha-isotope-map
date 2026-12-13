@@ -20,7 +20,8 @@ function createPeloraCesiumScene(container, options) {
   }
   terrain.requestTileGeometry = function(x, y, level) {
     if (level < 7) return Promise.resolve(geometry(new Float32Array(65 * 65), level));
-    if (requestsInFlight >= 4) return undefined;
+    const concurrency = options.measurementsLoading?.() ? 1 : 4;
+    if (requestsInFlight >= concurrency) return undefined;
     requestsInFlight++;
     return fetch('/api/cesium-terrain/' + level + '/' + x + '/' + y, {signal: abort.signal})
       .then(async function(response) {
@@ -65,6 +66,12 @@ function createPeloraCesiumScene(container, options) {
     showRenderLoopErrors: false, msaaSamples: 1
   });
   const scene = widget.scene;
+  const removeFirstRenderListener = scene.postRender.addEventListener(function() {
+    if (primitiveByMarker.size) {
+      options.markerFrame?.();
+      removeFirstRenderListener();
+    }
+  });
   scene.globe.depthTestAgainstTerrain = true;
   const latestBatches = new Map();
   const batchesByLayer = new Map();
@@ -109,6 +116,27 @@ function createPeloraCesiumScene(container, options) {
     scene.camera.lookAt(target, new CesiumAPI.HeadingPitchRange(scene.camera.heading || 0,
       -CesiumAPI.Math.toRadians(50), Math.max(50, rangeForZoom(zoom))));
     scene.camera.lookAtTransform(CesiumAPI.Matrix4.IDENTITY);
+    scene.requestRender();
+  }
+
+  function cameraState() {
+    const camera = scene.camera;
+    const position = camera.positionCartographic;
+    return [CesiumAPI.Math.toDegrees(position.longitude), CesiumAPI.Math.toDegrees(position.latitude), position.height,
+      CesiumAPI.Math.toDegrees(camera.heading), CesiumAPI.Math.toDegrees(camera.pitch), CesiumAPI.Math.toDegrees(camera.roll)];
+  }
+
+  function restoreCamera(state) {
+    const [longitude, latitude, height, heading, pitch, roll] = state;
+    scene.camera.setView({
+      destination: CesiumAPI.Cartesian3.fromDegrees(longitude, latitude, height),
+      orientation: {
+        heading: CesiumAPI.Math.toRadians(heading),
+        pitch: CesiumAPI.Math.toRadians(pitch),
+        roll: CesiumAPI.Math.toRadians(roll)
+      },
+      endTransform: CesiumAPI.Matrix4.IDENTITY
+    });
     scene.requestRender();
   }
 
@@ -256,8 +284,7 @@ function createPeloraCesiumScene(container, options) {
     }
   });
   const stopCamera = scene.camera.moveEnd.addEventListener(function() {
-    const view = cameraView();
-    if (view) options.moved(view);
+    options.moved(cameraView());
   });
   const stopRenderError = scene.renderError.addEventListener(function(sceneWithError, error) {
     queueMicrotask(function() {
@@ -275,7 +302,7 @@ function createPeloraCesiumScene(container, options) {
       if (!popup.hidden) popup.hidden = true;
       scene.requestRender();
     },
-    add: schedule, remove, restyle, setImagery, setView, cameraView,
+    add: schedule, remove, restyle, setImagery, setView, cameraView, cameraState, restoreCamera,
     zoomBy: function(delta) {
       const view = cameraView();
       if (view) setView({lat: view.lat, lng: view.lon}, view.zoom + delta);

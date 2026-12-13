@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -112,9 +113,8 @@ func TestMapHandlerRendersConfiguredOSMVectorStylesWithoutCARTO(t *testing.T) {
 	for _, expected := range []string{
 		`light: "https://maps.example/light.json"`,
 		`dark: "https://maps.example/dark.json"`,
-		`new L.OSMBaseLayer`,
-		`/static/maplibre-gl.js`,
-		`/static/leaflet-maplibre-gl.js`,
+		embeddedWebAssets.Base() + "map.js",
+		embeddedWebAssets.Base() + "map.css",
 	} {
 		if !strings.Contains(responseBody, expected) {
 			t.Fatalf("rendered map does not contain %q", expected)
@@ -1113,6 +1113,24 @@ func TestTrackPlaybackReleasesConnectionBeforeSendingPage(t *testing.T) {
 	}
 }
 
+type stalledMarkerWriter struct {
+	*httptest.ResponseRecorder
+	flushes      int
+	stalled      chan<- struct{}
+	disconnected <-chan struct{}
+}
+
+func (writer *stalledMarkerWriter) FlushError() error {
+	writer.flushes++
+	if writer.flushes == 2 {
+		close(writer.stalled)
+		<-writer.disconnected
+		return io.ErrClosedPipe
+	}
+	writer.ResponseRecorder.Flush()
+	return nil
+}
+
 func TestConcurrentInitialTrackStreamsReleaseDatabaseConnections(t *testing.T) {
 	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "initial-map.db")}
 	store, err := database.NewDatabase(config)
@@ -1152,6 +1170,54 @@ func TestConcurrentInitialTrackStreamsReleaseDatabaseConnections(t *testing.T) {
 		if bounds < 0 || marker <= bounds || !strings.Contains(body, "event: done\ndata: end") {
 			t.Errorf("incomplete or unordered initial stream: %q", body)
 		}
+	}
+	url := "/stream_markers?trackID=track&initialTrack=1&zoom=10&minLat=44&maxLat=46&minLon=9&maxLon=11&realtime=0&perf=1"
+	uncompressed, compressed := httptest.NewRecorder(), httptest.NewRecorder()
+	streamMarkersHandler(uncompressed, httptest.NewRequest(http.MethodGet, url, nil), nil)
+	gzipRequest := httptest.NewRequest(http.MethodGet, url, nil)
+	gzipRequest.Header.Set("Accept-Encoding", "gzip")
+	streamMarkersHandler(compressed, gzipRequest, nil)
+	reader, err := gzip.NewReader(compressed.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	decoded, err := io.ReadAll(reader)
+	if err != nil || !bytes.Equal(decoded, uncompressed.Body.Bytes()) {
+		t.Fatalf("decoded database stream changed: %q, %v", decoded, err)
+	}
+	if timing := compressed.Result().Trailer.Get("Server-Timing"); !strings.Contains(timing, "sql_first_row") {
+		t.Fatalf("missing SQL timing from the stream trailer: %q", timing)
+	}
+
+	stalled := make(chan struct{})
+	networkClosed := make(chan struct{})
+	released := make(chan struct{})
+	defer func() {
+		if networkClosed != nil {
+			close(networkClosed)
+			<-released
+		}
+	}()
+	slow := &stalledMarkerWriter{ResponseRecorder: httptest.NewRecorder(), stalled: stalled, disconnected: networkClosed}
+	request := httptest.NewRequest(http.MethodGet, "/stream_markers?trackID=track&zoom=10&minLat=44&maxLat=46&minLon=9&maxLon=11&realtime=0", nil)
+	request.Header.Set("Accept-Encoding", "gzip")
+	go func() { defer close(released); streamMarkersHandler(slow, request.WithContext(boundary), nil) }()
+	select {
+	case <-stalled:
+	case <-boundary.Done():
+		t.Fatal("first marker did not reach the simulated stalled socket")
+	}
+	if _, found, err := store.MarkerTrackBounds(boundary, "track", 12); err != nil || !found {
+		t.Fatalf("slow socket retained the only database connection: %v", err)
+	}
+	// A failed flush must return from the handler instead of waiting for more rows.
+	close(networkClosed)
+	networkClosed = nil
+	select {
+	case <-released:
+	case <-boundary.Done():
+		t.Fatal("failed flush left the handler running")
 	}
 }
 

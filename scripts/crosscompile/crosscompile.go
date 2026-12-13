@@ -61,6 +61,13 @@ func main() {
 		log.Fatalf("Error finding main Go file: %v", err)
 	}
 
+	precompress := exec.Command("go", "run", "./scripts/precompress")
+	precompress.Dir = filepath.Dir(goSourceFile)
+	precompress.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if output, err := precompress.CombinedOutput(); err != nil {
+		log.Fatalf("Precompress web assets: %v: %s", err, output)
+	}
+
 	// Extract the base name of the source file
 	baseName := filepath.Base(goSourceFile)
 	executionFile := strings.TrimSuffix(baseName, filepath.Ext(baseName))

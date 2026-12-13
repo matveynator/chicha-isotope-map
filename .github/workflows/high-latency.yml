@@ -1,0 +1,57 @@
+name: High latency comparison
+
+on:
+  workflow_dispatch:
+    inputs:
+      repeats:
+        description: Cold and warm samples per binary
+        default: '25'
+        type: string
+  pull_request:
+    paths:
+      - '.github/workflows/high-latency.yml'
+      - 'scripts/benchmark-high-latency.sh'
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [lan, europe, moscow, japan, australia, mobile, unstable-01, unstable-05, unstable-1]
+        include:
+          - {profile: lan, rtt: 1, rate: 1gbit, loss: 0}
+          - {profile: europe, rtt: 30, rate: 100mbit, loss: 0}
+          - {profile: moscow, rtt: 60, rate: 50mbit, loss: 0}
+          - {profile: japan, rtt: 250, rate: 20mbit, loss: 0}
+          - {profile: australia, rtt: 350, rate: 20mbit, loss: 0}
+          - {profile: mobile, rtt: 350, rate: 2mbit, loss: 0}
+          - {profile: unstable-01, rtt: 350, rate: 5mbit, loss: 0.1}
+          - {profile: unstable-05, rtt: 350, rate: 5mbit, loss: 0.5}
+          - {profile: unstable-1, rtt: 350, rate: 5mbit, loss: 1}
+    env:
+      PELORA_BENCH_REPEATS: ${{ inputs.repeats || '3' }}
+      PELORA_BENCH_TRACKS: ${{ github.event_name == 'pull_request' && '12' || '40' }}
+      PELORA_RTT_MS: ${{ matrix.rtt }}
+      PELORA_RATE: ${{ matrix.rate }}
+      PELORA_LOSS: ${{ matrix.loss }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: '1.26.12'
+      - name: Measure both revisions
+        run: |
+          set -o pipefail
+          scripts/benchmark-high-latency.sh | tee "$RUNNER_TEMP/${{ matrix.profile }}.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: latency-${{ matrix.profile }}
+          path: ${{ runner.temp }}/${{ matrix.profile }}.log

@@ -70,6 +70,7 @@ import (
 	"github.com/matveynator/chicha-isotope-map/pkg/setupwizard"
 	"github.com/matveynator/chicha-isotope-map/pkg/spectrum"
 	"github.com/matveynator/chicha-isotope-map/pkg/tracksync"
+	"github.com/matveynator/chicha-isotope-map/pkg/webdelivery"
 )
 
 // content bundles the UI and the license texts so single-file binaries still
@@ -78,10 +79,29 @@ import (
 // proverb by avoiding extra runtime file IO.
 //
 //go:embed public_html/* LICENSE LICENSE.CC0 LICENSE.MAPLIBRE LICENSE.MAPLIBRE-LEAFLET
-//go:embed public_html/translations/*.json
+//go:embed public_html/translations/*.json all:public_html/precompressed
 var content embed.FS
 
-var doseData database.Data
+var embeddedWebAssets = loadWebAssets()
+
+func loadWebAssets() *webdelivery.Assets {
+	filesystem, err := fs.Sub(content, "public_html")
+	if err != nil {
+		panic(err)
+	}
+	assets, err := webdelivery.ReadAssets(filesystem)
+	if err != nil {
+		panic(err)
+	}
+	return assets
+}
+
+var preparedMapTemplate = template.Must(template.New("map.html").Funcs(template.FuncMap{
+	"translate": lookupTranslation,
+	"translateDomain": func(language, displayDomain, key string) string {
+		return strings.ReplaceAll(lookupTranslation(language, key), "[[domain]]", displayDomain)
+	},
+}).ParseFS(content, "public_html/map.html"))
 
 var domain = flag.String("domain", "", "Serve HTTPS on 80/443 via Let's Encrypt when a domain is provided.")
 var dbType = flag.String("db-type", "sqlite", "Database driver: chai, sqlite, pgx (PostgreSQL), or clickhouse")
@@ -1351,7 +1371,7 @@ func withServerHeader(h http.Handler) http.Handler {
 		w.Header().Set("Server", "chicha-isotope-map/"+CompileVersion)
 
 		if r.Method == http.MethodHead && r.URL.Path == "/" {
-			w.WriteHeader(http.StatusOK)
+			mapHandler(w, r)
 			return
 		}
 		h.ServeHTTP(w, r)
@@ -1457,6 +1477,7 @@ func serveWithDomain(domain string, handler http.Handler, httpListener, httpsLis
 		Handler:           handler,
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
 	}).ServeTLS(httpsListener, "", ""); err != nil {
 		handleServerError(err, log.Printf)
 	}
@@ -2103,6 +2124,7 @@ func loadRawMarkersForZoomRebuild(ctx context.Context, db *database.Database, db
 // Транслейт
 // =====================
 var translations map[string]map[string]string
+var preparedMapTranslations map[string]template.JS
 
 func loadTranslations(fs embed.FS, dirname string) {
 	entries, err := fs.ReadDir(dirname)
@@ -2125,6 +2147,14 @@ func loadTranslations(fs embed.FS, dirname string) {
 		}
 		lang := strings.TrimSuffix(entry.Name(), path.Ext(entry.Name()))
 		translations[lang] = dictionary
+	}
+	preparedMapTranslations = make(map[string]template.JS, len(translations))
+	for language := range translations {
+		encoded, err := marshalTemplateJS(translationsForLanguage(language))
+		if err != nil {
+			log.Fatalf("Encode map translations: %v", err)
+		}
+		preparedMapTranslations[language] = encoded
 	}
 }
 
@@ -7320,6 +7350,7 @@ func geoIPLookup(ctx context.Context, ip string) (float64, float64, error) {
 }
 
 func mapHandler(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	lang := getPreferredLanguage(r)
 	displayVersion := resolveDisplayVersion()
 	metaGenerator := buildMetaGenerator(lang, displayVersion, chichaGitHubURL, translations)
@@ -7332,35 +7363,14 @@ func mapHandler(w http.ResponseWriter, r *http.Request) {
 		resolvedDefaultLayer = "OpenStreetMap"
 	}
 
-	// Готовим шаблон
-	tmpl := template.Must(template.New("map.html").Funcs(template.FuncMap{
-		"translate": func(key string) string {
-			if val, ok := translations[lang][key]; ok {
-				return val
-			}
-			return translations["en"][key]
-		},
-		"translateDomain": func(key string) string {
-			return strings.ReplaceAll(lookupTranslation(lang, key), "[[domain]]", displayDomain)
-		},
-	}).ParseFS(content, "public_html/map.html"))
-
-	translationsJSON, err := marshalTemplateJS(translationsForLanguage(lang))
-	if err != nil {
-		log.Printf("map handler: marshal translations failed: %v", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-
-	markers := doseData.Markers
-	if markers == nil {
-		markers = []database.Marker{}
-	}
-	markersJSON, err := marshalTemplateJS(markers)
-	if err != nil {
-		log.Printf("map handler: marshal markers failed: %v", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
+	translationsJSON := preparedMapTranslations[lang]
+	if translationsJSON == "" {
+		var err error
+		translationsJSON, err = marshalTemplateJS(translationsForLanguage(lang))
+		if err != nil {
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+			return
+		}
 	}
 
 	// Данные для шаблона
@@ -7369,7 +7379,8 @@ func mapHandler(w http.ResponseWriter, r *http.Request) {
 
 	data := struct {
 		Version             string
-		Translations        map[string]map[string]string
+		DisplayDomain       string
+		AssetBase           string
 		Lang                string
 		DefaultLat          float64
 		DefaultLon          float64
@@ -7383,7 +7394,6 @@ func mapHandler(w http.ResponseWriter, r *http.Request) {
 		RealtimeDefault     bool
 		SupportEmail        string
 		TranslationsJSON    template.JS
-		MarkersJSON         template.JS
 		CurrentURL          string
 		DefaultSocialImage  string
 		MetaGenerator       string
@@ -7396,7 +7406,8 @@ func mapHandler(w http.ResponseWriter, r *http.Request) {
 		ChichaGitHubURL     string
 	}{
 		Version:             displayVersion,
-		Translations:        translationsForLanguage(lang),
+		DisplayDomain:       displayDomain,
+		AssetBase:           embeddedWebAssets.Base(),
 		Lang:                lang,
 		DefaultLat:          *defaultLat,
 		DefaultLon:          *defaultLon,
@@ -7411,7 +7422,6 @@ func mapHandler(w http.ResponseWriter, r *http.Request) {
 		RealtimeDefault:     *safecastRealtimeEnabled && *safecastRealtimeDefault,
 		SupportEmail:        strings.TrimSpace(*supportEmail),
 		TranslationsJSON:    translationsJSON,
-		MarkersJSON:         markersJSON,
 		CurrentURL:          resolveCurrentURL(r),
 		DefaultSocialImage:  defaultSocialImage,
 		MetaGenerator:       metaGenerator,
@@ -7426,14 +7436,18 @@ func mapHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Рендерим в буфер, чтобы не дублировать WriteHeader
 	var buf bytes.Buffer
-	if err := tmpl.Execute(&buf, data); err != nil {
+	if err := preparedMapTemplate.Execute(&buf, data); err != nil {
 		log.Printf("Error executing template: %v", err)
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
 
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if _, err := buf.WriteTo(w); err != nil {
+	if r.URL.Query().Get("perf") == "1" {
+		w.Header().Set("Server-Timing", fmt.Sprintf("html;dur=%.2f", float64(time.Since(started).Microseconds())/1000))
+	}
+	w.Header().Set("Cache-Control", "private, no-cache")
+	w.Header().Add("Vary", "Accept-Language")
+	if err := webdelivery.WriteText(w, r, "text/html; charset=utf-8", buf.Bytes()); err != nil {
 		if isClientDisconnect(err) {
 			log.Printf("client disconnected while writing response")
 		} else {
@@ -7554,35 +7568,6 @@ func geoIPHandler(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewEncoder(w).Encode(map[string]float64{"lat": lat, "lon": lon}); err != nil {
 		log.Printf("geoip response encode failed: %v", err)
 	}
-}
-
-// Serve the precompressed library from the executable. Browsers fetch it only
-// when aviation is enabled, and identity encoding remains available to clients.
-func cesiumLibraryHandler(writer http.ResponseWriter, request *http.Request) {
-	asset, err := content.Open("public_html/cesium/Cesium.js.gz")
-	if err != nil {
-		http.NotFound(writer, request)
-		return
-	}
-	defer asset.Close()
-	writer.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-	writer.Header().Set("Vary", "Accept-Encoding")
-	writer.Header().Set("Cache-Control", "public, max-age=86400")
-	for _, encoding := range strings.Split(request.Header.Get("Accept-Encoding"), ",") {
-		if strings.TrimSpace(encoding) == "gzip" {
-			writer.Header().Set("Content-Encoding", "gzip")
-			_, _ = io.Copy(writer, asset)
-			return
-		}
-	}
-	plain, err := gzip.NewReader(asset)
-	if err != nil {
-		http.Error(writer, "cannot read CesiumJS", http.StatusInternalServerError)
-		return
-	}
-	defer plain.Close()
-	// The embedded distribution is smaller than this limit, including its license banner.
-	_, _ = io.CopyN(writer, plain, 8<<20)
 }
 
 // licenseHandler serves the embedded license documents even in offline mode.
@@ -7712,18 +7697,6 @@ func validateShortRedirectTarget(r *http.Request, target string) (string, bool) 
 // trackHandler — страница одного трека.
 // Теперь НЕ загружает маркеры в HTML: JS сам запросит нужный зум.
 func trackHandler(w http.ResponseWriter, r *http.Request) {
-	lang := getPreferredLanguage(r)
-	displayVersion := resolveDisplayVersion()
-	metaGenerator := buildMetaGenerator(lang, displayVersion, chichaGitHubURL, translations)
-	displayDomain := resolveDisplayDomain(r)
-	// Mapbox requires a token, so fall back when the default layer cannot load.
-	resolvedDefaultLayer := strings.TrimSpace(*defaultLayer)
-	resolvedMapboxToken := strings.TrimSpace(*mapboxToken)
-	if strings.EqualFold(resolvedDefaultLayer, "Mapbox Satellite") && resolvedMapboxToken == "" {
-		log.Printf("track handler: default layer is Mapbox Satellite but no mapbox-token provided, falling back to OpenStreetMap")
-		resolvedDefaultLayer = "OpenStreetMap"
-	}
-
 	// /trackid/<ID>
 	parts := strings.Split(r.URL.Path, "/")
 	if len(parts) < 3 {
@@ -7737,113 +7710,7 @@ func trackHandler(w http.ResponseWriter, r *http.Request) {
 		Detail:  encodeActivityDetail(map[string]any{"track_id": trackID}),
 	})
 
-	// --- шаблон ----------------------------------------------------------------
-	tmpl := template.Must(template.New("map.html").Funcs(template.FuncMap{
-		"translate": func(key string) string {
-			if v, ok := translations[lang][key]; ok {
-				return v
-			}
-			return translations["en"][key]
-		},
-		"translateDomain": func(key string) string {
-			return strings.ReplaceAll(lookupTranslation(lang, key), "[[domain]]", displayDomain)
-		},
-	}).ParseFS(content, "public_html/map.html"))
-
-	translationsJSON, err := marshalTemplateJS(translationsForLanguage(lang))
-	if err != nil {
-		log.Printf("track handler: marshal translations failed: %v", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-
-	emptyMarkers := []database.Marker{}
-	markersJSON, err := marshalTemplateJS(emptyMarkers)
-	if err != nil {
-		log.Printf("track handler: marshal markers failed: %v", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-
-	// Default social preview stays stable so crawlers have a reliable fallback.
-	defaultSocialImage := activeLogoConfig.ImageURL
-
-	// отдаём пустой срез маркеров
-	data := struct {
-		Version             string
-		Translations        map[string]map[string]string
-		Lang                string
-		DefaultLat          float64
-		DefaultLon          float64
-		DefaultZoom         int
-		DefaultLayer        string
-		MapboxToken         string
-		OSMVectorLightStyle string
-		OSMVectorDarkStyle  string
-		AutoLocateDefault   bool
-		RealtimeAvailable   bool
-		RealtimeDefault     bool
-		SupportEmail        string
-		TranslationsJSON    template.JS
-		MarkersJSON         template.JS
-		CurrentURL          string
-		DefaultSocialImage  string
-		MetaGenerator       string
-		CanonicalURL        string
-		LogoImageURL        string
-		LogoLink            string
-		ShowGithubTooltip   bool
-		DesktopWebView      bool
-		DesktopNativeUpload bool
-		ChichaGitHubURL     string
-	}{
-		Version:             displayVersion,
-		Translations:        translationsForLanguage(lang),
-		Lang:                lang,
-		DefaultLat:          *defaultLat,
-		DefaultLon:          *defaultLon,
-		DefaultZoom:         *defaultZoom,
-		DefaultLayer:        resolvedDefaultLayer,
-		MapboxToken:         resolvedMapboxToken,
-		OSMVectorLightStyle: strings.TrimSpace(*osmVectorLightStyleURL),
-		OSMVectorDarkStyle:  strings.TrimSpace(*osmVectorDarkStyleURL),
-		AutoLocateDefault:   *autoLocateDefault,
-		RealtimeAvailable:   *safecastRealtimeEnabled,
-		// Keep the default toggle false unless realtime is active so the UI stays consistent.
-		RealtimeDefault:     *safecastRealtimeEnabled && *safecastRealtimeDefault,
-		SupportEmail:        strings.TrimSpace(*supportEmail),
-		TranslationsJSON:    translationsJSON,
-		MarkersJSON:         markersJSON,
-		CurrentURL:          resolveCurrentURL(r),
-		DefaultSocialImage:  defaultSocialImage,
-		MetaGenerator:       metaGenerator,
-		CanonicalURL:        resolveCanonicalURL(r),
-		LogoImageURL:        activeLogoConfig.ImageURL,
-		LogoLink:            activeLogoConfig.LinkURL,
-		ShowGithubTooltip:   activeLogoConfig.ShowGithubLinkTooltip,
-		DesktopWebView:      *desktopMode,
-		DesktopNativeUpload: *desktopMode && runtime.GOOS == "darwin",
-		ChichaGitHubURL:     chichaGitHubURL,
-	}
-
-	var buf bytes.Buffer
-	if err := tmpl.Execute(&buf, data); err != nil {
-		log.Printf("template: %v", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if _, err := buf.WriteTo(w); err != nil {
-		if isClientDisconnect(err) {
-			log.Printf("client disconnected while writing response")
-		} else {
-			log.Printf("write resp: %v", err)
-		}
-	}
-
-	// Ради отладки: показываем, что HTML отдали без тяжёлых данных
-	log.Printf("track page rendered")
+	mapHandler(w, r)
 }
 
 // qrPngHandler generates a QR code image for a given URL.
@@ -8115,7 +7982,14 @@ func streamFilteredMarkersWebSocket(store *database.Database, connection *websoc
 	}()
 	go cancelOnSessionClose(session, boundary.Done(), cancel)
 
-	query := request.URL.Query()
+	streamFilteredMarkers(boundary, store, request.URL.Query(), geoid, func(message environmentMessage) error {
+		_ = connection.SetWriteDeadline(time.Now().Add(45 * time.Second))
+		return websocket.JSON.Send(connection, message)
+	}, nil)
+}
+
+// The filtered query and its event ordering are shared by both transports.
+func streamFilteredMarkers(boundary context.Context, store *database.Database, query url.Values, geoid markerGeoid, send func(environmentMessage) error, transfer *webdelivery.EventStream) {
 	zoom := parseMarkerStreamZoom(query.Get("zoom"))
 	minLat, _ := strconv.ParseFloat(query.Get("minLat"), 64)
 	minLon, _ := strconv.ParseFloat(query.Get("minLon"), 64)
@@ -8125,7 +7999,7 @@ func streamFilteredMarkersWebSocket(store *database.Database, connection *websoc
 	dateTo, _ := strconv.ParseInt(query.Get("dateTo"), 10, 64)
 	ranges, aircraft := markerSpeedSelection(query.Get("speeds"))
 	if len(ranges) == 0 {
-		_ = websocket.JSON.Send(connection, environmentMessage{Event: "done"})
+		_ = send(environmentMessage{Event: "done"})
 		return
 	}
 
@@ -8150,7 +8024,15 @@ func streamFilteredMarkersWebSocket(store *database.Database, connection *websoc
 		}
 	}
 	for markers != nil || failures != nil {
+		var flushDue <-chan time.Time
+		if transfer != nil {
+			flushDue = transfer.FlushDue()
+		}
 		select {
+		case <-flushDue:
+			if transfer.Flush() != nil {
+				return
+			}
 		case <-boundary.Done():
 			return
 		case failure, open := <-failures:
@@ -8158,7 +8040,7 @@ func streamFilteredMarkersWebSocket(store *database.Database, connection *websoc
 				failures = nil
 			} else if failure != nil {
 				log.Printf("stream filtered markers: %v", failure)
-				_ = websocket.JSON.Send(connection, environmentMessage{Event: "error", Error: "marker lookup failed"})
+				_ = send(environmentMessage{Event: "error", Error: "marker lookup failed"})
 				return
 			}
 		case marker, open := <-markers:
@@ -8166,23 +8048,60 @@ func streamFilteredMarkersWebSocket(store *database.Database, connection *websoc
 				markers = nil
 				continue
 			}
-			_ = connection.SetWriteDeadline(time.Now().Add(45 * time.Second))
 			if spatial {
 				attachEllipsoidHeight(&marker, geoid)
 			}
-			if err := websocket.JSON.Send(connection, environmentMessage{Event: "marker", Marker: &marker}); err != nil {
+			if err := send(environmentMessage{Event: "marker", Marker: &marker}); err != nil {
 				return
 			}
 		}
 	}
 	if summaries != nil {
 		if summary, open := <-summaries; open {
-			if err := websocket.JSON.Send(connection, environmentMessage{Event: "meta", Summary: &summary}); err != nil {
+			if err := send(environmentMessage{Event: "meta", Summary: &summary}); err != nil {
 				return
 			}
 		}
 	}
-	_ = websocket.JSON.Send(connection, environmentMessage{Event: "done"})
+	_ = send(environmentMessage{Event: "done"})
+}
+
+func filteredMarkersSSE(store *database.Database, geoid markerGeoid) http.HandlerFunc {
+	return func(writer http.ResponseWriter, request *http.Request) {
+		transfer, err := webdelivery.OpenEventStream(writer, request)
+		if err != nil || transfer == nil {
+			return
+		}
+		defer transfer.Stop()
+		boundary, cancel := context.WithCancel(request.Context())
+		defer cancel()
+		streamFilteredMarkers(boundary, store, request.URL.Query(), geoid, func(message environmentMessage) error {
+			switch message.Event {
+			case "marker":
+				encoded, err := json.Marshal(message.Marker)
+				if err != nil {
+					return err
+				}
+				return transfer.SendMarker(encoded)
+			case "meta":
+				encoded, err := json.Marshal(message.Summary)
+				if err != nil {
+					return err
+				}
+				return transfer.Send("meta", string(encoded))
+			case "error", "done":
+				completion := "end"
+				if message.Event == "error" {
+					completion = message.Error
+				}
+				if err := transfer.Send("done", completion); err != nil {
+					return err
+				}
+				return transfer.Finish()
+			}
+			return nil
+		}, transfer)
+	}
 }
 
 func hydrateMapEnvironment(ctx context.Context, markers []database.Marker) error {
@@ -8282,8 +8201,12 @@ func getMarkersHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	logMapQueryActivity(r, trackID, zoom, minLat, minLon, maxLat, maxLon, q.Get("speeds"), dateFrom, dateTo, markers)
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(markers)
+	var payload bytes.Buffer
+	if err := json.NewEncoder(&payload).Encode(markers); err != nil {
+		http.Error(w, "Cannot encode markers", http.StatusInternalServerError)
+		return
+	}
+	_ = webdelivery.WriteText(w, r, "application/json", payload.Bytes())
 }
 
 // ========
@@ -8609,26 +8532,46 @@ func mapMarkerStreamZoom(zoom int) int {
 // streamMarkersHandler streams markers via Server-Sent Events.
 // Map views are aggregated for responsiveness while track views preserve order.
 func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGeoid) {
-	if airborneMatches(r.URL.Query()) {
-		zoom := parseMarkerStreamZoom(r.URL.Query().Get("zoom"))
-		markers, err := airborneMarkers(db, r, zoom, false)
+	started := time.Now()
+	q := r.URL.Query()
+	var airborne []database.Marker
+	if airborneMatches(q) && r.Method != http.MethodHead {
+		var err error
+		airborne, err = airborneMarkers(db, r, parseMarkerStreamZoom(q.Get("zoom")), false)
 		if err != nil {
 			http.Error(w, "Airborne marker lookup failed", http.StatusInternalServerError)
 			return
 		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		for _, marker := range markers {
-			encoded, err := json.Marshal(marker)
-			if err != nil {
+	}
+	var cardTiming chan database.MarkerCardTiming
+	if q.Get("perf") == "1" {
+		cardTiming = make(chan database.MarkerCardTiming, 1)
+		w.Header().Add("Trailer", "Server-Timing")
+	}
+	transfer, err := webdelivery.OpenEventStream(w, r)
+	if err != nil || transfer == nil {
+		return
+	}
+	defer transfer.Stop()
+	finish := func(message string) {
+		if transfer.Send("done", message) == nil {
+			_ = transfer.Finish()
+		}
+	}
+	if airborneMatches(q) {
+		for _, marker := range airborne {
+			if r.Context().Err() != nil {
 				return
 			}
-			fmt.Fprintf(w, "data: %s\n\n", encoded)
+			encoded, err := json.Marshal(marker)
+			if err != nil || transfer.SendMarker(encoded) != nil {
+				return
+			}
 		}
-		fmt.Fprint(w, "event: done\ndata: end\n\n")
+		finish("end")
 		return
 	}
 
-	q := r.URL.Query()
 	zoom := parseMarkerStreamZoom(q.Get("zoom"))
 	minLat, _ := strconv.ParseFloat(q.Get("minLat"), 64)
 	minLon, _ := strconv.ParseFloat(q.Get("minLon"), 64)
@@ -8654,15 +8597,15 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 	// ----- speed filter ----------------------------------------------------
 	sr, aircraft := markerSpeedSelection(q.Get("speeds"))
 	if len(sr) == 0 && q.Get("speeds") != "" {
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, "event: done\ndata: end\n\n")
+		finish("end")
 		return
 	}
 
 	logStreamActivity(r, "marker_stream", zoom, minLat, minLon, maxLat, maxLon, q.Get("speeds"), 0, 0)
 
 	// Choose streaming source: either entire map or a single track.
-	ctx := r.Context()
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
 	mapStreamZoom := mapMarkerStreamZoom(zoom)
 	trackStreamZoom := zoom
 	if trackID != "" {
@@ -8682,15 +8625,6 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 		}
 	}
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("X-Accel-Buffering", "no")
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
-		return
-	}
-
 	if trackID != "" && parseBool(q.Get("initialTrack")) {
 		bounds, found, err := db.MarkerTrackBounds(ctx, trackID, 0)
 		if !found && err == nil {
@@ -8701,10 +8635,11 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 		}
 		if found {
 			encoded, _ := json.Marshal(bounds)
-			fmt.Fprintf(w, "event: bounds\ndata: %s\n\n", encoded)
+			if transfer.Send("bounds", string(encoded)) != nil || transfer.Flush() != nil {
+				return
+			}
 		}
 	}
-	flusher.Flush()
 
 	// Resolve one track's transport before opening its marker cursor.
 	// Ordinary map streams already identify their transport through the layer.
@@ -8732,7 +8667,7 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 			}
 		}
 		baseSrc, errCh = db.StreamMarkerCards(ctx, trackID, streamZoom,
-			database.Bounds{MinLat: minLat, MinLon: minLon, MaxLat: maxLat, MaxLon: maxLon}, sr, aircraft)
+			database.Bounds{MinLat: minLat, MinLon: minLon, MaxLat: maxLat, MaxLon: maxLon}, sr, aircraft, cardTiming)
 	}
 
 	var realtime <-chan []database.Marker
@@ -8760,41 +8695,23 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 		}
 	}
 
-	// Keep the first point immediate and amortize subsequent network writes without changing SSE events.
-	const flushInterval = 16 * time.Millisecond
-	timer := time.NewTimer(flushInterval)
-	timer.Stop()
-	defer timer.Stop()
-	var flushDue <-chan time.Time
-	var pending int
-	var firstSent bool
-	flush := func() {
-		timer.Stop()
-		flushDue = nil
-		pending = 0
-		flusher.Flush()
-	}
+	var firstSent time.Duration
 	sendMarker := func(marker database.Marker) error {
-		if trackID != "" && q.Get("spatial") == "1" {
-			attachEllipsoidHeight(&marker, geoid)
-		}
 		if trackID != "" && marker.TrackID == trackID && marker.Speed >= 0 {
 			marker.TrackType = trackStatus.Transport(marker.Speed)
+		}
+		if trackID != "" && (q.Get("spatial") == "1" || (q.Get("spatialHeight") == "1" && marker.TrackType == "plane")) {
+			attachEllipsoidHeight(&marker, geoid)
 		}
 		encoded, err := json.Marshal(marker)
 		if err != nil {
 			return err
 		}
-		if _, err := fmt.Fprintf(w, "data: %s\n\n", encoded); err != nil {
+		if err := transfer.SendMarker(encoded); err != nil {
 			return err
 		}
-		pending++
-		if !firstSent || pending >= 32 {
-			firstSent = true
-			flush()
-		} else if flushDue == nil {
-			timer.Reset(flushInterval)
-			flushDue = timer.C
+		if cardTiming != nil && firstSent == 0 {
+			firstSent = time.Since(started)
 		}
 		return nil
 	}
@@ -8803,8 +8720,10 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 		select {
 		case <-ctx.Done():
 			return
-		case <-flushDue:
-			flush()
+		case <-transfer.FlushDue():
+			if transfer.Flush() != nil {
+				return
+			}
 		case markers := <-realtime:
 			realtime = nil
 			for _, marker := range markers {
@@ -8815,8 +8734,7 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 		case err, ok := <-errCh:
 			errCh = nil
 			if ok && err != nil {
-				fmt.Fprintf(w, "event: done\ndata: %v\n\n", err)
-				flush()
+				finish(err.Error())
 				return
 			}
 		case marker, ok := <-streamSrc:
@@ -8832,12 +8750,23 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 	if summaryCh != nil {
 		if summary, ok := <-summaryCh; ok {
 			encoded, _ := json.Marshal(summary)
-			fmt.Fprintf(w, "event: meta\ndata: %s\n\n", encoded)
+			if transfer.Send("meta", string(encoded)) != nil {
+				return
+			}
 		}
 	}
-	fmt.Fprint(w, "event: done\ndata: end\n\n")
-	flush()
-
+	if cardTiming != nil {
+		timing := fmt.Sprintf("first_marker_flush;dur=%.2f", float64(firstSent.Microseconds())/1000)
+		select {
+		case sample := <-cardTiming:
+			timing += fmt.Sprintf(", sql_query;dur=%.2f, sql_first_row;dur=%.2f, sql_first_page;dur=%.2f, marker_cards;dur=%.2f",
+				float64(sample.Query.Microseconds())/1000, float64(sample.FirstRow.Microseconds())/1000,
+				float64(sample.Page.Microseconds())/1000, float64(sample.Cards.Microseconds())/1000)
+		default:
+		}
+		w.Header().Set("Server-Timing", timing)
+	}
+	finish("end")
 }
 
 // realtimePoint holds a single measurement for realtime history charts.
@@ -10050,14 +9979,7 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 	apiDocsArchiveFrequency = archiveFrequency.HumanInterval()
 
 	// 4. Маршруты и статика
-	staticFS, err := fs.Sub(content, "public_html")
-	if err != nil {
-		log.Fatalf("static fs: %v", err)
-	}
-
-	http.HandleFunc("/static/Cesium.js", cesiumLibraryHandler)
-	http.Handle("/static/", http.StripPrefix("/static/",
-		http.FileServer(http.FS(staticFS))))
+	http.Handle("/static/", embeddedWebAssets)
 	if customLogoAsset != nil {
 		// Only register the custom logo handler when an override was loaded.
 		http.HandleFunc("/custom-logo", customLogoHandler)
@@ -10127,6 +10049,7 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 	}()
 
 	http.Handle("/ws/environment", websocketEnvironmentHandler(db, geoid))
+	http.Handle("/stream_filtered_markers", filteredMarkersSSE(db, geoid))
 	http.HandleFunc("/get_markers", getMarkersHandler)
 	http.HandleFunc("/stream_playback", streamPlaybackHandler)
 	http.HandleFunc("/stream_markers", func(writer http.ResponseWriter, request *http.Request) {

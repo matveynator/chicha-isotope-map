@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -22,13 +23,21 @@ func TestCesiumBrowser(t *testing.T) {
 		t.Skip("set CHICHA_BROWSER_BINARY to the server binary for Chromium integration")
 	}
 	workDir := t.TempDir()
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	host := os.Getenv("PELORA_BENCH_HOST")
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	listener, err := net.Listen("tcp4", host+":0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	port := listener.Addr().(*net.TCPAddr).Port
 	_ = listener.Close()
-	seedCesiumBrowserDatabase(t, filepath.Join(workDir, fmt.Sprintf("database-%d.sqlite", port)))
+	databasePath := filepath.Join(workDir, fmt.Sprintf("database-%d.sqlite", port))
+	seedCesiumBrowserDatabase(t, databasePath)
+	if os.Getenv("PELORA_BENCH_REPEATS") != "" {
+		seedHighLatencyBrowserDatabase(t, databasePath)
+	}
 	writeCesiumBrowserDEM(t, filepath.Join(workDir, "dem", "srtm90"))
 
 	server := exec.CommandContext(t.Context(), binaryPath, fmt.Sprintf("-port=%d", port),
@@ -51,10 +60,17 @@ func TestCesiumBrowser(t *testing.T) {
 		if t.Failed() {
 			output, _ := os.ReadFile(logPath)
 			t.Log(string(output))
+			if os.Getenv("PELORA_BENCH_REPEATS") != "" {
+				usage, err := exec.CommandContext(t.Context(), "ps", "-o", "rss=,time=", "-p", fmt.Sprint(server.Process.Pid)).Output()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Logf("Server RSS KiB and cumulative CPU time: %s", usage)
+			}
 		}
 	}()
 
-	address := fmt.Sprintf("http://127.0.0.1:%d", port)
+	address := fmt.Sprintf("http://%s:%d", host, port)
 	client := &http.Client{Timeout: time.Second}
 	ready := false
 	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); {
@@ -77,6 +93,14 @@ func TestCesiumBrowser(t *testing.T) {
 		t.Fatalf("full page browser regression: %v\n%s", err, output)
 	}
 	t.Log(string(output))
+	if os.Getenv("PELORA_BENCH_REPEATS") != "" {
+		usage, err := exec.CommandContext(t.Context(), "ps", "-o", "rss=,time=", "-p", fmt.Sprint(server.Process.Pid)).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("Server RSS KiB and cumulative CPU time: %s", usage)
+	}
+
 }
 
 func seedCesiumBrowserDatabase(t *testing.T, path string) {
@@ -112,6 +136,40 @@ func seedCesiumBrowserDatabase(t *testing.T, path string) {
 	}
 	if err := store.SetMaintenanceState(t.Context(), store.Driver, markerZoomRebuildMaintenanceTask, "done", "test fixture"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func seedHighLatencyBrowserDatabase(t *testing.T, path string) {
+	t.Helper()
+	store, err := database.NewDatabase(database.Config{DBType: "sqlite", DBPath: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	trackCount := 40
+	if configured := os.Getenv("PELORA_BENCH_TRACKS"); configured != "" {
+		count, err := strconv.Atoi(configured)
+		if err != nil || count < 3 || count > 40 {
+			t.Fatalf("invalid PELORA_BENCH_TRACKS %q", configured)
+		}
+		trackCount = count
+	}
+	for track := range trackCount {
+		speed := []float64{2, 20, 140}[track%3]
+		trackID := fmt.Sprintf("benchmark-%02d", track)
+		points := make([]database.Marker, 0, 3600)
+		for point := range 1200 {
+			marker := database.Marker{TrackID: trackID, DeviceName: "Benchmark detector", Date: 1700030000 + int64(track*1200+point),
+				Lat: 49.376 + float64(point%48)*.0014, Lon: 14.393 + float64(track-trackCount/2)*.002 + float64(point/48)*.0014,
+				Speed: speed, DoseRate: .05 + float64(point%127)/200, CountRate: float64(300 + point%90)}
+			for _, zoom := range []int{0, 13, 14} {
+				marker.Zoom = zoom
+				points = append(points, marker)
+			}
+		}
+		if err := store.InsertMarkersBulk(t.Context(), nil, points, store.Driver, 256, nil, database.WorkloadArchive); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

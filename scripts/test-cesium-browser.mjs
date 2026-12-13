@@ -5,26 +5,36 @@ import {join} from 'node:path';
 import assert from 'node:assert/strict';
 const delay = ms => new Promise(resolve => setTimeout(resolve,ms));
 const dir = await mkdtemp(join(tmpdir(),'pelora-cesium-cdp-'));
-const chrome = spawn(process.env.CHROME_BIN || 'google-chrome',
-  ['--headless','--no-sandbox','--disable-dev-shm-usage','--enable-unsafe-swiftshader','--use-angle=swiftshader','--remote-debugging-port=0','--window-size=960,720','--user-data-dir='+dir,'about:blank'],{stdio:'ignore'});
+const browserCandidates = [process.env.CHROME_BIN, 'google-chrome', 'chromium', 'chromium-browser'].filter(Boolean);
+const browser = browserCandidates[0];
+let chromeStderr = '';
+const chrome = spawn(browser,
+  ['--headless','--no-sandbox','--disable-dev-shm-usage','--enable-unsafe-swiftshader','--use-angle=swiftshader','--disable-backgrounding-occluded-windows','--disable-renderer-backgrounding','--disable-background-timer-throttling','--remote-debugging-port=0','--window-size=960,720','--user-data-dir='+dir,'about:blank'],{stdio:['ignore','ignore','pipe']});
+chrome.stderr?.on('data', chunk => { chromeStderr = (chromeStderr + chunk).slice(-8000); });
+chrome.on('error', error => { chromeStderr = (chromeStderr + '\n' + error.message).slice(-8000); });
 let socket;
 try {
   let port;
-  for(let i=0;i<120&&!port;i++){
+  for(let i=0;i<300&&!port&&chrome.exitCode===null;i++){
     try {port=(await readFile(join(dir,'DevToolsActivePort'),'utf8')).split('\n')[0]} catch {await delay(100)}
   }
-  assert(port,'Chrome CDP not available');
+  assert(port, `Chrome CDP not available (exitCode=${chrome.exitCode ?? 'running'}): ${chromeStderr.trim()}`);
   const pages=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json();
   socket=new WebSocket(pages.find(page=>page.type==='page').webSocketDebuggerUrl);
   await new Promise((resolve,reject)=>{socket.onopen=resolve;socket.onerror=reject;});
   let sequence=0;
   const waiting=new Map(), errors=[], failed=[];
+  const markerRequests = [];
   socket.onmessage=function(event){
     const reply=JSON.parse(event.data), resolve=waiting.get(reply.id);
     if(resolve){waiting.delete(reply.id);resolve(reply.result||reply.error);}
     if(reply.method==='Runtime.exceptionThrown') errors.push(reply.params.exceptionDetails.exception?.description);
     if(reply.method==='Runtime.consoleAPICalled' && reply.params.type==='error') errors.push(reply.params.args.map(a=>a.description||a.value).join(' '));
-    if(reply.method==='Network.responseReceived' && reply.params.response.status>=400 && reply.params.response.url.includes('127.0.0.1'))failed.push(reply.params.response.url+': '+reply.params.response.status);
+    if (reply.method === 'Network.responseReceived') {
+      const response = reply.params.response;
+      if (response.status >= 400 && response.url.includes('127.0.0.')) failed.push(response.url + ': ' + response.status);
+      if (response.url.includes('/stream_markers')) markerRequests.push({url:response.url, status:response.status});
+    }
   };
   const call=(method,params={})=>new Promise(resolve=>{const id=++sequence;waiting.set(id,resolve);socket.send(JSON.stringify({id,method,params}));});
   const run=async expression=>{
@@ -40,9 +50,10 @@ try {
   await call('Network.enable');
   await call('Page.enable');
   await call('Network.setBlockedURLs',{urls:['https://*']});
+  const repeats = Number(process.env.PELORA_BENCH_REPEATS || 0);
   await call('Page.addScriptToEvaluateOnNewDocument',{source:`
     document.addEventListener('load', function(event) {
-      if (!event.target.src?.includes('/static/Cesium.js')) return;
+      if (!event.target.src?.endsWith('/Cesium.js')) return;
       const render = Cesium.Scene.prototype.render;
       Cesium.Scene.prototype.render = function(time) {
         window.testCesiumScene = this;
@@ -65,29 +76,125 @@ try {
     await call('Page.navigate',{url:origin+'/?'+query+bounds});
     await until(`performance.timeOrigin !== ${previousOrigin} && document.querySelector("#sfPlane") !== null`,'Map controls missing');
   }
-  await open('speed=ped,car');
+  if (repeats) {
+    await call('Page.addScriptToEvaluateOnNewDocument', {source:`
+      const startup = window.startup = {nativeOnline: navigator.onLine};
+      // A Linux namespace with only loopback looks offline to Chromium even
+      // while the fixture server is reachable. Keep the application online
+      // and leave all actual request delays to the kernel shaper.
+      Object.defineProperty(navigator, 'onLine', {get: () => true});
+      addEventListener('DOMContentLoaded', function() { startup.interface = performance.now(); });
+      const openEventSource = window.EventSource;
+      window.EventSource = class extends openEventSource {
+        constructor(...args) {
+          super(...args);
+          this.addEventListener('open', () => { startup.sse ??= performance.now(); }, {once: true});
+          this.addEventListener('message', () => { startup.received ??= performance.now(); }, {once: true});
+        }
+      };
+      function measureFrame() {
+        if (typeof circleMarkers !== 'undefined' && Object.keys(circleMarkers).length) {
+          startup.first ??= performance.now();
+          if (typeof markerSettledToken !== 'undefined' && markerSettledToken === markerLoadToken) {
+            startup.complete = performance.now();
+            return;
+          }
+        }
+        requestAnimationFrame(measureFrame);
+      }
+      requestAnimationFrame(measureFrame);
+    `});
+    const runs = [];
+    for (let index = 0; index < repeats; index++) {
+      for (const cache of ['cold', 'warm']) {
+        if (cache === 'cold') {
+          await call('Network.clearBrowserCache');
+          await call('Storage.clearDataForOrigin', {origin, storageTypes:'all'});
+        }
+        await open('speed=ped,car&perf=1');
+        markerRequests.length = 0;
+        try {
+          await until('window.startup && Number.isFinite(startup.complete)', 'Visible stream timed out', 90000);
+        } catch (error) {
+          const browserState = await run(`({startup:window.startup, zoom:window.map?.getZoom(), settled:window.markerSettledToken,
+            active:window.markerLoadToken, rendered:Object.keys(window.circleMarkers ?? {}).length,
+            resources:performance.getEntriesByType('resource').map(entry => ({url:entry.name, end:entry.responseEnd})).slice(-20)})`);
+          throw new Error(JSON.stringify({cache, index, markerRequests, browserState}), {cause:error});
+        }
+        const sample = await run(`(() => {
+          const navigation = performance.getEntriesByType('navigation')[0];
+          const resources = performance.getEntriesByType('resource').filter(entry => entry.name.startsWith(location.origin));
+          const transfer = [navigation, ...resources];
+          return { ...startup, dns:navigation.domainLookupEnd-navigation.domainLookupStart,
+            tcp:(navigation.secureConnectionStart || navigation.connectEnd)-navigation.connectStart,
+            tls:navigation.secureConnectionStart ? navigation.connectEnd-navigation.secureConnectionStart : 0,
+            ttfb:navigation.responseStart, html:navigation.responseEnd,
+            protocol:navigation.nextHopProtocol, htmlBytes:navigation.encodedBodySize,
+            bytes:transfer.reduce((sum, entry) => sum + entry.transferSize, 0), requests:transfer.length,
+            phases:Object.fromEntries(performance.getEntriesByType('mark').map(mark => [mark.name, mark.startTime])) };
+        })()`);
+        runs.push({cache, ...sample});
+      }
+    }
+    const statistics = {};
+    for (const cache of ['cold', 'warm']) {
+      const samples = runs.filter(run => run.cache === cache);
+      statistics[cache] = {};
+      for (const metric of ['interface', 'first', 'complete', 'htmlBytes', 'bytes', 'requests']) {
+        const sorted = samples.map(sample => sample[metric]).sort((a, b) => a - b);
+        const midpoint = Math.floor(sorted.length / 2);
+        const median = sorted.length % 2 ? sorted[midpoint] : (sorted[midpoint - 1] + sorted[midpoint]) / 2;
+        statistics[cache][metric] = {median, p95: sorted[Math.ceil(sorted.length * 0.95) - 1]};
+      }
+    }
+    console.log(JSON.stringify({runs, statistics}));
+  } else {
+  await call('Page.addScriptToEvaluateOnNewDocument', {
+    source: 'Object.defineProperty(Document.prototype, "hasFocus", {value: () => false});'
+  });
+  await open('speed=ped,car&view=2d');
+  assert(await run(`(() => {
+    const button = document.querySelector('#shortLinkDisplay');
+    return button instanceof HTMLButtonElement && button.getClientRects().length > 0 && !button.dataset.href;
+  })()`), 'Short-link button should be visible before any preview');
+  assert(await run(`(() => {
+    const shortLink = document.querySelector('#shortLinkDisplay');
+    const layerControl = document.querySelector('.leaflet-control-layers-toggle');
+    const filters = document.querySelector('.speed-filter-control');
+    const shortBounds = shortLink.getBoundingClientRect();
+    const layerBounds = layerControl.getBoundingClientRect();
+    const center = document.elementFromPoint(shortBounds.left + shortBounds.width / 2, shortBounds.top + shortBounds.height / 2);
+    return shortBounds.bottom <= layerBounds.top && layerBounds.bottom <= filters.getBoundingClientRect().top && shortLink.contains(center);
+  })()`), 'The layer control and transport filters should sit below the clickable short-link button');
   await until('Object.keys(circleMarkers).length > 0','No ground measurements');
   assert.equal(await run('typeof Cesium'), 'undefined', '2D loaded Cesium');
   const cesiumCredit = '.leaflet-control-attribution a[href*="cesium.com"]';
   assert.equal(await run(`document.querySelector(${JSON.stringify(cesiumCredit)}) === null`),true);
   assert.equal(await run('performance.getEntriesByType("resource").some(r=>r.name.includes("/api/cesium-terrain/"))'),false);
+  await run(`document.querySelector('#sfPlane').click()`);
+  await until(`Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackType === 'plane')`, '2D did not load aircraft');
+  assert.equal(await run('typeof Cesium'), 'undefined', 'Aircraft filter enabled 3D');
+  await run('window.pending2DRedraw = doseMarkerCanvasRenderer._redraw.bind(doseMarkerCanvasRenderer)');
+  await run(`document.querySelector('#mapViewModeButton').click()`);
+  await until('window.testCesiumScene && !testCesiumScene.isDestroyed()', '3D button did not open Cesium');
+  assert(await run(`(() => {
+    try { window.pending2DRedraw(); return true; } catch { return false; }
+  })()`), 'A queued Leaflet redraw ran against a detached canvas');
+  assert(await run(`Object.values(circleMarkers).every(marker => marker.date === marker.sourceMarker?.date && marker.doseRate === marker.sourceMarker?.doseRate)`),
+    'Switching renderers lost marker dates or radiation values');
+  await run('window.firstScene=spatialMapSession');
   const combinations = [3,7,5,4,6,2,0,1];
   for (const mask of combinations) {
     await run(`[["#sfPed",1],["#sfCar",2],["#sfPlane",4]].forEach(([selector,bit])=>{
       const checkbox=document.querySelector(selector);
-      if(checkbox.checked!==Boolean(${mask}&bit)) checkbox.click();
+      if (checkbox.checked!==Boolean(${mask}&bit)) checkbox.click();
     })`);
-    await until(`Boolean(spatialMapSession)===Boolean(${mask}&4) &&
-      Boolean(document.querySelector(".cesium-widget canvas"))===Boolean(${mask}&4)`,'Wrong scene for filter mask '+mask);
-    if (mask & 4) {
-      await until('window.testCesiumScene && !testCesiumScene.isDestroyed()','Cesium failed to render');
-      if(mask===7) await run('window.firstScene=spatialMapSession');
-      assert(await run('spatialMapSession===firstScene'),'Ground filter recreated Cesium');
-      assert.equal(await run('document.querySelectorAll(".leaflet-tile-pane img,.leaflet-overlay-pane canvas").length'),0);
-      assert.equal(await run('map._handlers.filter(handler=>handler.enabled()).length'),0);
-    }
+    assert(await run('spatialMapSession===firstScene'),'Transport filter changed the 3D mode');
+    assert.equal(await run('document.querySelectorAll(".leaflet-tile-pane img,.leaflet-overlay-pane canvas").length'),0);
+    assert.equal(await run('map._handlers.filter(handler=>handler.enabled()).length'),0);
   }
-  assert.equal(await run(`document.querySelector(${JSON.stringify(cesiumCredit)}) === null`),true);
+  await run(`document.querySelector('#mapViewModeButton').click()`);
+  await until(`!spatialMapSession && document.querySelector(${JSON.stringify(cesiumCredit)}) === null`, '3D button did not restore Leaflet');
   await open('speed=plane');
   await until(`window.testCesiumScene && !testCesiumScene.isDestroyed() &&
     Object.values(circleMarkers).some(m=>Number.isFinite(m.sourceMarker?.ellipsoidHeight))`,
@@ -133,8 +240,54 @@ try {
     })()`, awaitPromise:true,returnByValue:true});
     assert(picked.result?.value, 'Failed to render and pick ECEF position at '+height+' m');
   }
+  await run(`(() => {
+    const scene = testCesiumScene;
+    scene.camera.setView({
+      destination: Cesium.Cartesian3.fromDegrees(14.41, 49.41, 12000),
+      orientation: {heading: Cesium.Math.toRadians(123), pitch: Cesium.Math.toRadians(-47), roll: Cesium.Math.toRadians(9)}
+    });
+    scene.camera.moveEnd.raiseEvent();
+  })()`);
+  await until(`new URLSearchParams(location.search).has('camera')`, 'Camera did not reach the URL');
+  const sharedCamera = await run(`new URLSearchParams(location.search).get('camera').split(',').map(Number)`);
+  assert(Math.abs(sharedCamera[3] - 123) < 0.0001 && Math.abs(sharedCamera[4] + 47) < 0.0001 && Math.abs(sharedCamera[5] - 9) < 0.0001,
+    'Camera URL did not capture heading, pitch and roll');
+  await run(`document.querySelector('#shortLinkDisplay').click()`);
+  await until(`document.querySelector('#shortLinkDisplay').dataset.persisted === 'true'`, 'Camera short link was not persisted by the button');
+  const shortLink = await run(`document.querySelector('#shortLinkDisplay').dataset.href`);
+  assert(shortLink?.startsWith(origin + '/s/'), 'Button did not create a short URL');
+  const previousNavigation = await run('performance.timeOrigin');
+  await call('Storage.clearDataForOrigin', {origin, storageTypes:'all'});
+  await call('Page.navigate',{url:shortLink});
+  await until(`performance.timeOrigin !== ${previousNavigation} && typeof spatialMapSession !== 'undefined' && !!spatialMapSession`,
+    'Short link did not open a 3D scene in a fresh document');
+  const restoredCamera = await run('spatialMapSession.view.cameraState()');
+  for (let index = 0; index < sharedCamera.length; index++) {
+    const tolerance = index === 2 ? 0.01 : 0.0001;
+    assert(Math.abs(restoredCamera[index] - sharedCamera[index]) < tolerance,
+      'Camera coordinate '+index+' changed after opening the short link');
+  }
+  await run(`document.querySelector('#mapViewModeButton').click()`);
+  await until(`!spatialMapSession && !new URLSearchParams(location.search).has('camera')`, '2D URL retained the 3D camera');
+  assert(await run(`document.querySelector('#sfPlane').checked`), 'Switching to 2D disabled the aircraft filter');
+  const trackNavigation = await run('performance.timeOrigin');
+  await call('Storage.clearDataForOrigin', {origin, storageTypes:'all'});
+  await call('Page.navigate', {url:origin+'/trackid/plane'});
+  await until(`performance.timeOrigin !== ${trackNavigation} && typeof spatialMapSession !== 'undefined' && !!spatialMapSession &&
+    Object.values(circleMarkers).some(marker => Number.isFinite(marker.sourceMarker?.ellipsoidHeight))`,
+    'A direct aircraft track did not open in 3D with its real height');
+  await run(`document.querySelector('#mapViewModeButton').click()`);
+  await until(`!spatialMapSession && new URLSearchParams(location.search).get('view') === '2d' &&
+    Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackID === 'plane')`, 'Switching the aircraft track to 2D lost its markers');
+  const flatTrack = await run('location.href');
+  const flatNavigation = await run('performance.timeOrigin');
+  await call('Page.navigate', {url:flatTrack});
+  await until(`performance.timeOrigin !== ${flatNavigation} && typeof circleMarkers !== 'undefined' &&
+    Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackID === 'plane')`, 'Explicit 2D aircraft link lost its track');
+  assert.equal(await run('typeof Cesium'), 'undefined', 'Explicit 2D aircraft link loaded Cesium');
   assert(!errors.length && !failed.length, JSON.stringify({errors,failed}));
   console.log('Cesium full page: all filter combinations, 3D terrain, airborne and orbital-height primitives passed');
+  }
 } finally {
   if(socket)socket.close();
   chrome.kill();
