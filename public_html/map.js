@@ -2185,6 +2185,7 @@ function loadOSMVectorAssets() {
 // The Leaflet control host supplies existing controls and viewport geometry.
 // Only the active renderer owns tiles, marker graphics and pointer gestures.
 let spatialMapSession = null;
+let spatialMarkerBounds = null;
 let spatialMapGeneration = 0;
 let spatialMapWanted = false;
 let mapViewModeExplicit = false;
@@ -2281,6 +2282,7 @@ function stopSpatialMap() {
   }
   if (session.layer) map.attributionControl.removeAttribution(spatialImagery[session.layer].attribution);
   spatialMapSession = null;
+  spatialMarkerBounds = null;
   updateMapAttributionPrefix();
   session.view.destroy();
   session.surface.remove();
@@ -2344,15 +2346,17 @@ function syncSpatialMap(enabled) {
         measurementsLoading: function() { return initialMeasurementsPending; },
         markerFrame: function() { markMapStartup('cesium-marker-frame'); },
         moved: function(camera) {
+          if (camera?.bounds) spatialMarkerBounds = camera.bounds;
           if (camera) {
             const center = map.getCenter();
             const point = L.latLng(camera.lat, camera.lon);
             if (map.getZoom() !== camera.zoom || map.distance(center, point) > 156543 / Math.pow(2, camera.zoom)) {
               flatSetView.call(map, point, camera.zoom, {animate: false});
-              return;
+            } else {
+              updateUrl();
             }
           }
-          updateUrl();
+          if (buildMarkerViewKey() !== markerViewKey) updateMarkers(false);
         }
       });
     } catch (error) {
@@ -2377,9 +2381,11 @@ function syncSpatialMap(enabled) {
     } else {
       view.setView(map.getCenter(), map.getZoom());
     }
+    spatialMarkerBounds = view.cameraView()?.bounds || null;
     updateUrl();
     transferMarkerGraphics();
     syncMarkerLayerVisibility(loadSpeedFilterState());
+    updateMarkers(false);
     if (doseMarkerCanvasRenderer && map.hasLayer(doseMarkerCanvasRenderer)) {
       map.removeLayer(doseMarkerCanvasRenderer);
       doseMarkerCanvasRenderer = null;
@@ -5888,16 +5894,28 @@ function buildMarkerViewKey() {
   if (!map) {
     return '';
   }
-  const bounds = map.getBounds();
+  const bounds = getMarkerViewportBounds();
+  if (!bounds) return '';
   const zoom = map.getZoom();
   // Round to fixed precision so minor float drift doesn't thrash reloads.
   return [
     zoom,
-    bounds.getSouthWest().lat.toFixed(5),
-    bounds.getSouthWest().lng.toFixed(5),
-    bounds.getNorthEast().lat.toFixed(5),
-    bounds.getNorthEast().lng.toFixed(5),
+    bounds.minLat.toFixed(5),
+    bounds.minLon.toFixed(5),
+    bounds.maxLat.toFixed(5),
+    bounds.maxLon.toFixed(5),
   ].join('|');
+}
+
+function getMarkerViewportBounds() {
+  if (!map) return null;
+  return spatialMapSession
+    ? spatialMarkerBounds
+    : captureBoundsSnapshot(map.getBounds());
+}
+
+function getMarkerPrefetchBounds(viewportBounds) {
+  return expandBoundsSnapshot(viewportBounds, spatialMapSession ? 0.05 : 0.5);
 }
 
 function captureBoundsSnapshot(bounds) {
@@ -6463,14 +6481,19 @@ function updateLiveLayerOnly(state, options) {
     }
     closeMarkerLayerStream(markerLiveLayerName);
     clearMarkerLayerGroup(markerLiveLayerName);
-    const bounds = map.getBounds();
-    const prefetchBounds = expandBoundsSnapshot(captureBoundsSnapshot(bounds), 0.5);
+    const viewportBounds = getMarkerViewportBounds();
+    const prefetchBounds = getMarkerPrefetchBounds(viewportBounds);
+    const requestBounds = spatialMapSession ? viewportBounds : prefetchBounds;
+    if (!requestBounds) {
+      if (manageLoadingOverlay && loadingEl) loadingEl.style.display = 'none';
+      return;
+    }
     const params = new URLSearchParams({
       zoom: map.getZoom(),
-      minLat: prefetchBounds.minLat,
-      minLon: prefetchBounds.minLon,
-      maxLat: prefetchBounds.maxLat,
-      maxLon: prefetchBounds.maxLon,
+      minLat: requestBounds.minLat,
+      minLon: requestBounds.minLon,
+      maxLat: requestBounds.maxLat,
+      maxLon: requestBounds.maxLon,
       realtime: '1',
       liveOnly: '1',
     });
@@ -6543,9 +6566,13 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
   const liveChanged = liveFilterChanged(prevState, state);
   const viewKey = buildMarkerViewKey();
   const viewChanged = viewKey && viewKey !== markerViewKey;
-  const bounds = map.getBounds();
-  const viewportBounds = captureBoundsSnapshot(bounds);
-  const prefetchBounds = expandBoundsSnapshot(viewportBounds, 0.5);
+  const viewportBounds = getMarkerViewportBounds();
+  if (!viewportBounds) {
+    markerSettledToken = loadToken;
+    if (loadingEl) loadingEl.style.display = 'none';
+    return;
+  }
+  const prefetchBounds = getMarkerPrefetchBounds(viewportBounds);
   const previousViewport = markerViewportState;
   const anyBaseEnabled = markerLayerNames.some(function(name) {
     return markerLayerEnabled(name, state);
@@ -6587,7 +6614,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
   let prefetchRunning = false;
   let prefetchFailed = false;
   const prefetchRequests = [];
-  const prioritizeViewport = shouldReload && !canUseIncrementalReload;
+  const prioritizeViewport = shouldReload && (!canUseIncrementalReload || spatialMapSession);
   const peripheralRegions = prioritizeViewport ? buildIncrementalBoundsRegions(viewportBounds, prefetchBounds) : [];
 
   function isActiveLoad() {
@@ -6999,8 +7026,8 @@ function updateMarkers(forceReload, retainTrackPreview){
   if (markerStreamSource) markerStreamSource.close();
 
   const zoom   = map.getZoom();
-  const bounds = map.getBounds();
-  const prefetchBounds = expandBoundsSnapshot(captureBoundsSnapshot(bounds), 0.5);
+  const bounds = getMarkerViewportBounds();
+  const prefetchBounds = spatialMapSession ? bounds : getMarkerPrefetchBounds(bounds);
 
   const params = {
     zoom  : zoom,

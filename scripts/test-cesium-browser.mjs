@@ -33,7 +33,9 @@ try {
     if (reply.method === 'Network.responseReceived') {
       const response = reply.params.response;
       if (response.status >= 400 && response.url.includes('127.0.0.')) failed.push(response.url + ': ' + response.status);
-      if (response.url.includes('/stream_markers')) markerRequests.push({url:response.url, status:response.status});
+      if (response.url.includes('/stream_markers') || response.url.includes('/stream_filtered_markers')) {
+        markerRequests.push({url:response.url, status:response.status});
+      }
     }
   };
   const call=(method,params={})=>new Promise(resolve=>{const id=++sequence;waiting.set(id,resolve);socket.send(JSON.stringify({id,method,params}));});
@@ -45,6 +47,18 @@ try {
     const ends=Date.now()+timeout;
     do {const result=await run(expression);if(result)return result;await delay(40);} while(Date.now()<ends);
     throw new Error(message+'; '+JSON.stringify({errors,failed}));
+  }
+  async function markerRequestFor(endpoint, startIndex = 0) {
+    const ends = Date.now() + 14000;
+    while (Date.now() < ends) {
+      const request = markerRequests.slice(startIndex).find(entry => {
+        const url = new URL(entry.url);
+        return url.pathname === endpoint && url.searchParams.get('liveOnly') !== '1';
+      });
+      if (request) return request;
+      await delay(40);
+    }
+    throw new Error('No request for ' + endpoint + '; ' + JSON.stringify(markerRequests));
   }
   await call('Runtime.enable');
   await call('Network.enable');
@@ -175,8 +189,85 @@ try {
   await until(`Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackType === 'plane')`, '2D did not load aircraft');
   assert.equal(await run('typeof Cesium'), 'undefined', 'Aircraft filter enabled 3D');
   await run('window.pending2DRedraw = doseMarkerCanvasRenderer._redraw.bind(doseMarkerCanvasRenderer)');
+  markerRequests.length = 0;
   await run(`document.querySelector('#mapViewModeButton').click()`);
   await until('window.testCesiumScene && !testCesiumScene.isDestroyed()', '3D button did not open Cesium');
+  const cameraBounds = await run(`(() => {
+    const bounds = testCesiumScene.camera.computeViewRectangle();
+    return {
+      minLat: Cesium.Math.toDegrees(bounds.south),
+      minLon: Cesium.Math.toDegrees(bounds.west),
+      maxLat: Cesium.Math.toDegrees(bounds.north),
+      maxLon: Cesium.Math.toDegrees(bounds.east)
+    };
+  })()`);
+  const leafletBounds = await run(`(() => {
+    const bounds = map.getBounds();
+    return {
+      minLat: bounds.getSouthWest().lat,
+      minLon: bounds.getSouthWest().lng,
+      maxLat: bounds.getNorthEast().lat,
+      maxLon: bounds.getNorthEast().lng
+    };
+  })()`);
+  for (const endpoint of ['/stream_markers', '/stream_filtered_markers']) {
+    const request = await markerRequestFor(endpoint);
+    const params = new URL(request.url).searchParams;
+    const requestBounds = {};
+    for (const key of ['minLat', 'minLon', 'maxLat', 'maxLon']) {
+      const minKey = key.startsWith('min') ? 'min' : 'max';
+      const axis = key.endsWith('Lat') ? 'Lat' : 'Lon';
+      const actual = Number(params.get(key));
+      requestBounds[key] = actual;
+      assert(minKey === 'min'
+        ? actual >= cameraBounds['min' + axis] - 0.00001 && actual <= cameraBounds['max' + axis] + 0.00001
+        : actual <= cameraBounds['max' + axis] + 0.00001 && actual >= cameraBounds['min' + axis] - 0.00001,
+      endpoint + ' requested markers outside the Cesium view for ' + key);
+      const visibleKey = 'visible' + minKey + axis;
+      if (params.has(visibleKey)) {
+        assert(Math.abs(Number(params.get(visibleKey)) - cameraBounds[key]) < 0.00001,
+          endpoint + ' did not report Cesium visible bounds for ' + key);
+      }
+    }
+    assert(['minLat', 'minLon', 'maxLat', 'maxLon'].some(key =>
+      Math.abs(requestBounds[key] - leafletBounds[key]) > 0.00001),
+    endpoint + ' still used hidden Leaflet bounds');
+  }
+  const previousRequestCount = markerRequests.length;
+  await run(`(() => {
+    testCesiumScene.camera.setView({
+      destination: Cesium.Cartesian3.fromDegrees(14.55, 49.41, 25000),
+      orientation: {heading: 0, pitch: Cesium.Math.toRadians(-50), roll: 0}
+    });
+    testCesiumScene.camera.moveEnd.raiseEvent();
+  })()`);
+  const movedBounds = await run(`(() => {
+    const bounds = testCesiumScene.camera.computeViewRectangle();
+    return {
+      minLat: Cesium.Math.toDegrees(bounds.south),
+      minLon: Cesium.Math.toDegrees(bounds.west),
+      maxLat: Cesium.Math.toDegrees(bounds.north),
+      maxLon: Cesium.Math.toDegrees(bounds.east)
+    };
+  })()`);
+  for (const endpoint of ['/stream_markers', '/stream_filtered_markers']) {
+    const movedRequest = await markerRequestFor(endpoint, previousRequestCount);
+    const movedParams = new URL(movedRequest.url).searchParams;
+    for (const key of ['minLat', 'minLon', 'maxLat', 'maxLon']) {
+      const minKey = key.startsWith('min') ? 'min' : 'max';
+      const axis = key.endsWith('Lat') ? 'Lat' : 'Lon';
+      const actual = Number(movedParams.get(key));
+      assert(minKey === 'min'
+        ? actual >= movedBounds['min' + axis] - 0.00001 && actual <= movedBounds['max' + axis] + 0.00001
+        : actual <= movedBounds['max' + axis] + 0.00001 && actual >= movedBounds['min' + axis] - 0.00001,
+      endpoint + ' camera moveEnd requested markers outside the Cesium view for ' + key);
+      const visibleKey = 'visible' + minKey + axis;
+      if (movedParams.has(visibleKey)) {
+        assert(Math.abs(Number(movedParams.get(visibleKey)) - movedBounds[key]) < 0.00001,
+          endpoint + ' camera moveEnd did not report Cesium visible bounds for ' + key);
+      }
+    }
+  }
   assert(await run(`(() => {
     try { window.pending2DRedraw(); return true; } catch { return false; }
   })()`), 'A queued Leaflet redraw ran against a detached canvas');

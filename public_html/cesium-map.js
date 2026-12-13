@@ -142,13 +142,25 @@ function createPeloraCesiumScene(container, options) {
 
   function cameraView() {
     const bounds = scene.camera.computeViewRectangle();
+    if (!bounds) return null;
     const ray = scene.camera.getPickRay(new CesiumAPI.Cartesian2(scene.canvas.clientWidth / 2, scene.canvas.clientHeight / 2));
     const surface = ray && scene.globe.pick(ray, scene);
-    const center = surface && tilingScheme.ellipsoid.cartesianToCartographic(surface);
-    if (!bounds || !center) return null;
-    const distance = CesiumAPI.Cartesian3.distance(surface, scene.camera.positionWC);
+    const center = surface
+      ? tilingScheme.ellipsoid.cartesianToCartographic(surface)
+      : new CesiumAPI.Cartographic((bounds.west + bounds.east) / 2, (bounds.south + bounds.north) / 2);
+    const distance = surface
+      ? CesiumAPI.Cartesian3.distance(surface, scene.camera.positionWC)
+      : scene.camera.positionCartographic.height;
     const zoom = Math.round(Math.log2(rangeForZoom(0) / distance));
-    return {lat: CesiumAPI.Math.toDegrees(center.latitude), lon: CesiumAPI.Math.toDegrees(center.longitude),
+    return {
+      bounds: {
+        minLat: CesiumAPI.Math.toDegrees(bounds.south),
+        minLon: CesiumAPI.Math.toDegrees(bounds.west),
+        maxLat: CesiumAPI.Math.toDegrees(bounds.north),
+        maxLon: CesiumAPI.Math.toDegrees(bounds.east)
+      },
+      lat: CesiumAPI.Math.toDegrees(center.latitude),
+      lon: CesiumAPI.Math.toDegrees(center.longitude),
       zoom: Math.min(20, Math.max(1, zoom))};
   }
 
