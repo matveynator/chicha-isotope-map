@@ -95,7 +95,7 @@ func (db *Database) StreamMarkerCards(ctx context.Context, track string, zoom in
 		defer close(failures)
 		next := newPlaceholderGenerator(db.Driver)
 		var where strings.Builder
-		where.WriteString("zoom = " + next() + " AND lat BETWEEN " + next() + " AND " + next() + " AND lon BETWEEN " + next() + " AND " + next())
+		where.WriteString("zoom = " + next() + " AND lat BETWEEN " + next() + " AND " + next() + " AND " + markerLongitudePredicate(next(), next(), bounds.MinLon > bounds.MaxLon))
 		args := []any{zoom, bounds.MinLat, bounds.MaxLat, bounds.MinLon, bounds.MaxLon}
 		if track != "" {
 			where.WriteString(" AND trackID = " + next())

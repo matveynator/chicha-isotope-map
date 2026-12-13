@@ -2539,21 +2539,12 @@ ON CONFLICT(device_id,measured_at) DO NOTHING`,
 // GetLatestRealtimeByBounds returns the newest reading per device within bounds.
 // We keep SQL portable and filter duplicates in Go, following "Clear is better than clever".
 func (db *Database) GetLatestRealtimeByBounds(ctx context.Context, minLat, minLon, maxLat, maxLon float64, dbType string) ([]Marker, error) {
-	var query string
-	switch strings.ToLower(dbType) {
-	case "pgx":
-		query = `
+	query := formatSQL(`
 SELECT id,device_id,transport,device_name,tube,country,value,unit,lat,lon,measured_at,extra
 FROM realtime_measurements
-WHERE lat BETWEEN $1 AND $2 AND lon BETWEEN $3 AND $4
-ORDER BY device_id,fetched_at DESC;`
-	default:
-		query = `
-SELECT id,device_id,transport,device_name,tube,country,value,unit,lat,lon,measured_at,extra
-FROM realtime_measurements
-WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?
-ORDER BY device_id,fetched_at DESC;`
-	}
+WHERE lat BETWEEN %s AND %s AND %s
+ORDER BY device_id,fetched_at DESC;`, placeholder(dbType, 1), placeholder(dbType, 2),
+		markerLongitudePredicate(placeholder(dbType, 3), placeholder(dbType, 4), minLon > maxLon))
 
 	var out []Marker
 	if ctx == nil {
@@ -3045,7 +3036,7 @@ func (db *Database) StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 		sb.WriteString(" AND lat BETWEEN " + placeholder(dbType, len(args)+1) + " AND " + placeholder(dbType, len(args)+2))
 		args = append(args, minLat, maxLat)
 
-		sb.WriteString(" AND lon BETWEEN " + placeholder(dbType, len(args)+1) + " AND " + placeholder(dbType, len(args)+2))
+		sb.WriteString(" AND " + markerLongitudePredicate(placeholder(dbType, len(args)+1), placeholder(dbType, len(args)+2), minLon > maxLon))
 		args = append(args, minLon, maxLon)
 
 		// ---- optional date filters ------------------------------------------

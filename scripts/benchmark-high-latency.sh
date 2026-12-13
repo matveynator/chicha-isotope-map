@@ -13,11 +13,12 @@ trap 'rm -rf "$workdir"' EXIT
 mkdir "$workdir/main"
 git archive "$baseline" | tar -xf - -C "$workdir/main"
 export CGO_ENABLED=0
-(cd "$workdir/main" && go build -o "$workdir/baseline" .)
+(cd "$workdir/main" && go run ./scripts/precompress && go build -o "$workdir/baseline" .)
 go run ./scripts/precompress
 go build -o "$workdir/optimized" .
 go test -c -o "$workdir/browser.test" .
 export PELORA_BENCH_REPEATS="$repeats"
+export PELORA_BENCH_VIEW="${PELORA_BENCH_VIEW:-both}"
 printf 'Baseline %s\n' "$(git rev-parse "$baseline")"
 
 for variant in baseline optimized; do
@@ -28,7 +29,7 @@ for variant in baseline optimized; do
   else
     # Each packet crosses lo once. A request and its response cross it in
     # opposite directions, so add half of the profile RTT per crossing.
-    sudo --preserve-env=CHICHA_BROWSER_BINARY,PELORA_BENCH_REPEATS,PELORA_BENCH_TRACKS,CHROME_BIN \
+    sudo --preserve-env=CHICHA_BROWSER_BINARY,PELORA_BENCH_REPEATS,PELORA_BENCH_TRACKS,PELORA_BENCH_VIEW,CHROME_BIN \
       unshare --net -- bash -c '
         set -euo pipefail
         ip link set lo mtu 1500 up

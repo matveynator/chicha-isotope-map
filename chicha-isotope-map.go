@@ -7381,6 +7381,7 @@ func mapHandler(w http.ResponseWriter, r *http.Request) {
 		Version             string
 		DisplayDomain       string
 		AssetBase           string
+		PreloadGlobe        bool
 		Lang                string
 		DefaultLat          float64
 		DefaultLon          float64
@@ -7408,6 +7409,7 @@ func mapHandler(w http.ResponseWriter, r *http.Request) {
 		Version:             displayVersion,
 		DisplayDomain:       displayDomain,
 		AssetBase:           embeddedWebAssets.Base(),
+		PreloadGlobe:        strings.EqualFold(r.URL.Query().Get("view"), "3d"),
 		Lang:                lang,
 		DefaultLat:          *defaultLat,
 		DefaultLon:          *defaultLon,
@@ -8012,13 +8014,15 @@ func streamFilteredMarkers(boundary context.Context, store *database.Database, q
 			boundary, zoom, minLat, minLon, maxLat, maxLon, dateFrom, dateTo, ranges, store.Driver, aircraft)
 	} else {
 		layerZoom := zoom
-		detailedFlight := spatial && aircraft == database.AircraftInclude && zoom >= 15
+		resolution := query.Get("resolution")
+		detailedFlight := resolution == "raw" ||
+			(resolution == "" && spatial && aircraft == database.AircraftInclude && zoom >= 15)
 		if detailedFlight {
 			layerZoom = 0
 		}
 		markers, failures = store.StreamMarkerCards(
 			boundary, "", layerZoom, database.Bounds{MinLat: minLat, MinLon: minLon, MaxLat: maxLat, MaxLon: maxLon}, ranges, aircraft)
-		markers, summaries = summarizeMarkerStream(boundary, markers, parseMarkerStreamVisibleBounds(query))
+		markers, summaries = summarizeMarkerStream(boundary, markers, parseMarkerStreamVisibleBounds(query), dateFrom, dateTo)
 		if !detailedFlight {
 			markers = aggregateMarkerCells(boundary, markers, nil, zoom, spatial && aircraft == database.AircraftInclude)
 		}
@@ -8331,10 +8335,13 @@ func markerInsideVisibleBounds(m database.Marker, visibleBounds *markerStreamVis
 		return false
 	}
 	bounds := visibleBounds.bounds
-	return m.Lat >= bounds.MinLat &&
-		m.Lat <= bounds.MaxLat &&
-		m.Lon >= bounds.MinLon &&
-		m.Lon <= bounds.MaxLon
+	if m.Lat < bounds.MinLat || m.Lat > bounds.MaxLat {
+		return false
+	}
+	if bounds.MinLon > bounds.MaxLon {
+		return m.Lon >= bounds.MinLon || m.Lon <= bounds.MaxLon
+	}
+	return m.Lon >= bounds.MinLon && m.Lon <= bounds.MaxLon
 }
 
 func parseMarkerStreamVisibleBounds(values url.Values) *markerStreamVisibleBounds {
@@ -8345,7 +8352,7 @@ func parseMarkerStreamVisibleBounds(values url.Values) *markerStreamVisibleBound
 	if errMinLat != nil || errMinLon != nil || errMaxLat != nil || errMaxLon != nil {
 		return nil
 	}
-	if minLat > maxLat || minLon > maxLon {
+	if minLat > maxLat || math.IsNaN(minLat+maxLat+minLon+maxLon) {
 		return nil
 	}
 	return &markerStreamVisibleBounds{
@@ -8362,7 +8369,7 @@ func parseMarkerStreamVisibleBounds(values url.Values) *markerStreamVisibleBound
 // Using a single goroutine and a buffered summary channel keeps the stream
 // non-blocking and avoids locks per the Go proverb "Don't communicate by
 // sharing memory; share memory by communicating."
-func summarizeMarkerStream(ctx context.Context, in <-chan database.Marker, visibleBounds *markerStreamVisibleBounds) (<-chan database.Marker, <-chan markerStreamSummary) {
+func summarizeMarkerStream(ctx context.Context, in <-chan database.Marker, visibleBounds *markerStreamVisibleBounds, dateFrom, dateTo int64) (<-chan database.Marker, <-chan markerStreamSummary) {
 	out := make(chan database.Marker)
 	summaryCh := make(chan markerStreamSummary, 1)
 
@@ -8422,6 +8429,11 @@ func summarizeMarkerStream(ctx context.Context, in <-chan database.Marker, visib
 					}
 				}
 
+				// Apply the selected dates before choosing cell winners. The
+				// slider still needs the range of all readings in the view.
+				if (dateFrom != 0 && m.Date < dateFrom) || (dateTo != 0 && m.Date > dateTo) {
+					continue
+				}
 				select {
 				case out <- m:
 				case <-ctx.Done():
@@ -8601,12 +8613,15 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 		return
 	}
 
-	logStreamActivity(r, "marker_stream", zoom, minLat, minLon, maxLat, maxLon, q.Get("speeds"), 0, 0)
+	dateFrom, _ := strconv.ParseInt(q.Get("dateFrom"), 10, 64)
+	dateTo, _ := strconv.ParseInt(q.Get("dateTo"), 10, 64)
+	logStreamActivity(r, "marker_stream", zoom, minLat, minLon, maxLat, maxLon, q.Get("speeds"), dateFrom, dateTo)
 
 	// Choose streaming source: either entire map or a single track.
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	mapStreamZoom := mapMarkerStreamZoom(zoom)
+	rawMeasurements := q.Get("resolution") == "raw"
 	trackStreamZoom := zoom
 	if trackID != "" {
 		// Single-track views can afford denser precomputed layers while
@@ -8666,6 +8681,9 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 				streamZoom = 0
 			}
 		}
+		if rawMeasurements {
+			streamZoom = 0
+		}
 		baseSrc, errCh = db.StreamMarkerCards(ctx, trackID, streamZoom,
 			database.Bounds{MinLat: minLat, MinLon: minLon, MaxLat: maxLat, MaxLon: maxLon}, sr, aircraft, cardTiming)
 	}
@@ -8689,8 +8707,8 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 	var streamSrc <-chan database.Marker
 	var summaryCh <-chan markerStreamSummary
 	if !liveOnly {
-		streamSrc, summaryCh = summarizeMarkerStream(ctx, baseSrc, visibleBounds)
-		if trackID == "" {
+		streamSrc, summaryCh = summarizeMarkerStream(ctx, baseSrc, visibleBounds, dateFrom, dateTo)
+		if trackID == "" && !rawMeasurements {
 			streamSrc = aggregateMarkers(ctx, streamSrc, nil, mapStreamZoom)
 		}
 	}
