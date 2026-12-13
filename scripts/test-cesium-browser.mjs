@@ -152,6 +152,15 @@ try {
     const button = document.querySelector('#shortLinkDisplay');
     return button instanceof HTMLButtonElement && button.getClientRects().length > 0 && !button.dataset.href;
   })()`), 'Short-link button should be visible before any preview');
+  assert(await run(`(() => {
+    const shortLink = document.querySelector('#shortLinkDisplay');
+    const layerControl = document.querySelector('.leaflet-control-layers-toggle');
+    const filters = document.querySelector('.speed-filter-control');
+    const shortBounds = shortLink.getBoundingClientRect();
+    const layerBounds = layerControl.getBoundingClientRect();
+    const center = document.elementFromPoint(shortBounds.left + shortBounds.width / 2, shortBounds.top + shortBounds.height / 2);
+    return shortBounds.bottom <= layerBounds.top && layerBounds.bottom <= filters.getBoundingClientRect().top && shortLink.contains(center);
+  })()`), 'The layer control and transport filters should sit below the clickable short-link button');
   await until('Object.keys(circleMarkers).length > 0','No ground measurements');
   assert.equal(await run('typeof Cesium'), 'undefined', '2D loaded Cesium');
   const cesiumCredit = '.leaflet-control-attribution a[href*="cesium.com"]';

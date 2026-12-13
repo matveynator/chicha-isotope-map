@@ -57,7 +57,8 @@ body, html {
           --map-left-button-size: var(--map-ui-icon-size);
           --map-layer-control-size: 56px;
           --map-desktop-left-stack-top: var(--map-left-stack-top);
-          --map-desktop-layer-stack-top: calc(var(--map-left-stack-top) + var(--map-left-button-size) + var(--map-left-stack-gap) + var(--map-left-button-size) + var(--map-left-stack-gap) + var(--map-left-button-size) + var(--map-left-stack-gap));
+          /* Reserve a row for each of locate, 3D, QR and short-link controls. */
+          --map-desktop-layer-stack-top: calc(var(--map-desktop-left-stack-top) + 4 * (var(--map-left-button-size) + var(--map-left-stack-gap)));
           --map-upload-button-height: var(--map-ui-icon-size);
           --map-ui-radius-pill: 999px;
           --map-ui-radius-card: 18px;
