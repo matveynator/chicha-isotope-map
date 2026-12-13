@@ -267,7 +267,7 @@ profiles. No external Go toolchain or Graphviz is needed on the server.
 
 The dashboard is protected with HTTP Basic authentication: username **profiler**,
 password printed to the server log on startup, or set the password with the
-PELORA_PROFILER_PASSWORD environment variable. Use HTTPS or direct loopback
+PELORA_PROFILER_PASSWORD environment variable (up to 72 bytes). Passwords are verified with salted bcrypt; concurrent checks are bounded. Use HTTPS or direct loopback
 HTTP via an SSH tunnel. The link is public when enabled; the recordings are not.
 Only the latest capture is kept in process memory for 10 minutes. CPU, heap,
 allocations, goroutines, block and mutex samples, optional five-second runtime

@@ -19,6 +19,18 @@ func TestAuthenticationAndOrigin(t *testing.T){
 		w:=httptest.NewRecorder();s.ServeHTTP(w,r);return w
 	}
 	if w:=request("GET","/profiler/",false,"");w.Code!=401{t.Fatal(w.Code)}
+	bad := httptest.NewRequest("GET", "https://example.com/profiler/", nil)
+	bad.SetBasicAuth("profiler", "incorrect")
+	wrong := httptest.NewRecorder()
+	s.ServeHTTP(wrong, bad)
+	if wrong.Code != http.StatusUnauthorized {
+		t.Fatal("incorrect password accepted", wrong.Code)
+	}
+	for i := 0; i < cap(s.authSlots); i++ { s.authSlots <- struct{}{} }
+	if w := request("GET", "/profiler/", true, ""); w.Code != http.StatusTooManyRequests {
+		t.Fatal("unbounded authentication work", w.Code)
+	}
+	for i := 0; i < cap(s.authSlots); i++ { <-s.authSlots }
 	if w:=request("GET","/profiler/",true,"");w.Code!=200||!strings.Contains(w.Body.String(),"Record profile"){t.Fatal(w.Code)}
 	if w:=request("POST","/profiler/record",true,"https://evil.example");w.Code!=403{t.Fatal(w.Code)}
 	if w:=request("GET","/profiler/record",true,"");w.Code!=405{t.Fatal(w.Code)}
@@ -46,3 +58,12 @@ func TestRoutesDoNotLeakParameters(t *testing.T){
 	if got:=routeName("/private-secret");got!="other"{t.Fatal(got)}
 }
 var _ http.Handler = (*Service)(nil)
+
+func TestRejectOverlongPassword(t *testing.T) {
+	t.Setenv("PELORA_PROFILER_PASSWORD", strings.Repeat("x", 73))
+	s, err := New("test", "sqlite", nil)
+	if err == nil {
+		s.Close()
+		t.Fatal("accepted password beyond bcrypt's 72-byte limit")
+	}
+}

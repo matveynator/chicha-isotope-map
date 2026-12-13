@@ -6,8 +6,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -31,6 +29,7 @@ import (
 	_ "embed"
 
 	"github.com/google/pprof/profile"
+	"golang.org/x/crypto/bcrypt"
 )
 
 //go:embed dashboard.html
@@ -40,7 +39,8 @@ const profileLimit = 8 << 20
 const retention = 10 * time.Minute
 
 type Service struct {
-	password [32]byte
+	passwordHash []byte
+	authSlots chan struct{}
 	version, driver string
 	db *sql.DB
 	commands chan command
@@ -93,7 +93,13 @@ func New(version, driver string, db *sql.DB) (*Service, error) {
 	} else {
 		log.Print("Profiler enabled: /profiler/ username=profiler (password from PELORA_PROFILER_PASSWORD)")
 	}
-	s := &Service{password:sha256.Sum256([]byte(password)), version:version, driver:driver, db:db,
+	// Bcrypt salts each verifier and deliberately makes password guessing expensive.
+	// Reject overlong passwords rather than silently truncating them.
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return nil, fmt.Errorf("profiler password: %w", err)
+	}
+	s := &Service{passwordHash: hash, authSlots: make(chan struct{}, 2), version:version, driver:driver, db:db,
 		commands:make(chan command), timings:make(chan observation, 2048), stop:make(chan struct{}), done:make(chan struct{})}
 	go s.run()
 	return s,nil
@@ -231,8 +237,20 @@ func (s *Service) authorized(w http.ResponseWriter,r *http.Request)bool{
 	host,_,_:=net.SplitHostPort(r.RemoteAddr)
 	if r.TLS==nil && !net.ParseIP(host).IsLoopback(){http.Error(w,"Profiler requires HTTPS or direct loopback HTTP",http.StatusForbidden);return false}
 	user,password,ok:=r.BasicAuth()
-	digest:=sha256.Sum256([]byte(password))
-	if !ok || user!="profiler" || subtle.ConstantTimeCompare(digest[:],s.password[:])!=1{
+	valid := false
+	if ok && user == "profiler" && len(password) <= 72 {
+		// Limit concurrent expensive password checks on the public-facing endpoint.
+		select {
+		case s.authSlots <- struct{}{}:
+			valid = bcrypt.CompareHashAndPassword(s.passwordHash, []byte(password)) == nil
+			<-s.authSlots
+		default:
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "Profiler authentication busy", http.StatusTooManyRequests)
+			return false
+		}
+	}
+	if !valid {
 		w.Header().Set("WWW-Authenticate", "Basic realm=\"Pelora profiler\", charset=\"UTF-8\"")
 		http.Error(w,"Profiler authentication required",http.StatusUnauthorized);return false
 	}
@@ -317,7 +335,7 @@ func (s *Service) runtimeSnapshot()string{
 	runtime.ReadMemStats(&m)
 	db:="unavailable"
 	if s.db!=nil{v:=s.db.Stats();db=fmt.Sprintf("open=%d in_use=%d idle=%d wait_count=%d cumulative_wait_ms=%.2f",v.OpenConnections,v.InUse,v.Idle,v.WaitCount,ms(v.WaitDuration))}
-	return fmt.Sprintf("goroutines=%d heap_bytes=%d total_alloc_bytes=%d gc_count=%d gc_pause_total_ms=%.2f db_pool: %s",runtime.NumGoroutine(),m.HeapAlloc,m.TotalAlloc,m.NumGC,ms(time.Duration(m.PauseTotalNs)),db)
+	return fmt.Sprintf("goroutines=%d heap_bytes=%d total_alloc_bytes=%d gc_count=%d gc_pause_total_ms=%.2f db_pool: %s",runtime.NumGoroutine(),m.HeapAlloc,m.TotalAlloc,m.NumGC,float64(m.PauseTotalNs)/float64(time.Millisecond),db)
 }
 // Scheduler histogram deltas describe runnable goroutine delay during this capture.
 func schedulerCounts() ([]uint64,[]float64) {
