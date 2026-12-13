@@ -5,15 +5,20 @@ import {join} from 'node:path';
 import assert from 'node:assert/strict';
 const delay = ms => new Promise(resolve => setTimeout(resolve,ms));
 const dir = await mkdtemp(join(tmpdir(),'pelora-cesium-cdp-'));
-const chrome = spawn(process.env.CHROME_BIN || 'google-chrome',
-  ['--headless','--no-sandbox','--disable-dev-shm-usage','--enable-unsafe-swiftshader','--use-angle=swiftshader','--disable-backgrounding-occluded-windows','--disable-renderer-backgrounding','--disable-background-timer-throttling','--remote-debugging-port=0','--window-size=960,720','--user-data-dir='+dir,'about:blank'],{stdio:'ignore'});
+const browserCandidates = [process.env.CHROME_BIN, 'google-chrome', 'chromium', 'chromium-browser'].filter(Boolean);
+const browser = browserCandidates[0];
+let chromeStderr = '';
+const chrome = spawn(browser,
+  ['--headless','--no-sandbox','--disable-dev-shm-usage','--enable-unsafe-swiftshader','--use-angle=swiftshader','--disable-backgrounding-occluded-windows','--disable-renderer-backgrounding','--disable-background-timer-throttling','--remote-debugging-port=0','--window-size=960,720','--user-data-dir='+dir,'about:blank'],{stdio:['ignore','ignore','pipe']});
+chrome.stderr?.on('data', chunk => { chromeStderr = (chromeStderr + chunk).slice(-8000); });
+chrome.on('error', error => { chromeStderr = (chromeStderr + '\n' + error.message).slice(-8000); });
 let socket;
 try {
   let port;
-  for(let i=0;i<120&&!port;i++){
+  for(let i=0;i<300&&!port&&chrome.exitCode===null;i++){
     try {port=(await readFile(join(dir,'DevToolsActivePort'),'utf8')).split('\n')[0]} catch {await delay(100)}
   }
-  assert(port,'Chrome CDP not available');
+  assert(port, `Chrome CDP not available (exitCode=${chrome.exitCode ?? 'running'}): ${chromeStderr.trim()}`);
   const pages=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json();
   socket=new WebSocket(pages.find(page=>page.type==='page').webSocketDebuggerUrl);
   await new Promise((resolve,reject)=>{socket.onopen=resolve;socket.onerror=reject;});

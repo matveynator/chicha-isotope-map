@@ -23,7 +23,11 @@ func TestCesiumBrowser(t *testing.T) {
 		t.Skip("set CHICHA_BROWSER_BINARY to the server binary for Chromium integration")
 	}
 	workDir := t.TempDir()
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	host := os.Getenv("PELORA_BENCH_HOST")
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	listener, err := net.Listen("tcp4", host+":0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,10 +70,6 @@ func TestCesiumBrowser(t *testing.T) {
 		}
 	}()
 
-	host := os.Getenv("PELORA_BENCH_HOST")
-	if host == "" {
-		host = "127.0.0.1"
-	}
 	address := fmt.Sprintf("http://%s:%d", host, port)
 	client := &http.Client{Timeout: time.Second}
 	ready := false

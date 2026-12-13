@@ -32,6 +32,7 @@ for variant in baseline optimized; do
       unshare --net -- bash -c '
         set -euo pipefail
         ip link set lo mtu 1500 up
+        ip addr replace 127.0.0.2/32 dev lo
         ethtool -K lo tso off gso off gro off
         tc qdisc add dev lo root handle 1: prio
         tc qdisc add dev lo parent 1:3 handle 30: netem delay "$1" rate "$2" loss "$3%" limit 5000
