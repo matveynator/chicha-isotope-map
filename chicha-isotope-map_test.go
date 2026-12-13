@@ -1113,6 +1113,24 @@ func TestTrackPlaybackReleasesConnectionBeforeSendingPage(t *testing.T) {
 	}
 }
 
+type stalledMarkerWriter struct {
+	*httptest.ResponseRecorder
+	flushes      int
+	stalled      chan<- struct{}
+	disconnected <-chan struct{}
+}
+
+func (writer *stalledMarkerWriter) FlushError() error {
+	writer.flushes++
+	if writer.flushes == 2 {
+		close(writer.stalled)
+		<-writer.disconnected
+		return io.ErrClosedPipe
+	}
+	writer.ResponseRecorder.Flush()
+	return nil
+}
+
 func TestConcurrentInitialTrackStreamsReleaseDatabaseConnections(t *testing.T) {
 	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "initial-map.db")}
 	store, err := database.NewDatabase(config)
@@ -1172,6 +1190,35 @@ func TestConcurrentInitialTrackStreamsReleaseDatabaseConnections(t *testing.T) {
 		t.Fatalf("missing SQL timing from the stream trailer: %q", timing)
 	}
 
+	stalled := make(chan struct{})
+	networkClosed := make(chan struct{})
+	released := make(chan struct{})
+	defer func() {
+		if networkClosed != nil {
+			close(networkClosed)
+			<-released
+		}
+	}()
+	slow := &stalledMarkerWriter{ResponseRecorder: httptest.NewRecorder(), stalled: stalled, disconnected: networkClosed}
+	request := httptest.NewRequest(http.MethodGet, "/stream_markers?trackID=track&zoom=10&minLat=44&maxLat=46&minLon=9&maxLon=11&realtime=0", nil)
+	request.Header.Set("Accept-Encoding", "gzip")
+	go func() { defer close(released); streamMarkersHandler(slow, request.WithContext(boundary), nil) }()
+	select {
+	case <-stalled:
+	case <-boundary.Done():
+		t.Fatal("first marker did not reach the simulated stalled socket")
+	}
+	if _, found, err := store.MarkerTrackBounds(boundary, "track", 12); err != nil || !found {
+		t.Fatalf("slow socket retained the only database connection: %v", err)
+	}
+	// A failed flush must return from the handler instead of waiting for more rows.
+	close(networkClosed)
+	networkClosed = nil
+	select {
+	case <-released:
+	case <-boundary.Done():
+		t.Fatal("failed flush left the handler running")
+	}
 }
 
 func TestSyncRecalculatesPreviouslyEnrichedAndLocalTracks(t *testing.T) {

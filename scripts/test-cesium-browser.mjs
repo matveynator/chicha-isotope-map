@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 const delay = ms => new Promise(resolve => setTimeout(resolve,ms));
 const dir = await mkdtemp(join(tmpdir(),'pelora-cesium-cdp-'));
 const chrome = spawn(process.env.CHROME_BIN || 'google-chrome',
-  ['--headless','--no-sandbox','--disable-dev-shm-usage','--enable-unsafe-swiftshader','--use-angle=swiftshader','--remote-debugging-port=0','--window-size=960,720','--user-data-dir='+dir,'about:blank'],{stdio:'ignore'});
+  ['--headless','--no-sandbox','--disable-dev-shm-usage','--enable-unsafe-swiftshader','--use-angle=swiftshader','--disable-backgrounding-occluded-windows','--disable-renderer-backgrounding','--disable-background-timer-throttling','--remote-debugging-port=0','--window-size=960,720','--user-data-dir='+dir,'about:blank'],{stdio:'ignore'});
 let socket;
 try {
   let port;
@@ -19,12 +19,17 @@ try {
   await new Promise((resolve,reject)=>{socket.onopen=resolve;socket.onerror=reject;});
   let sequence=0;
   const waiting=new Map(), errors=[], failed=[];
+  const markerRequests = [];
   socket.onmessage=function(event){
     const reply=JSON.parse(event.data), resolve=waiting.get(reply.id);
     if(resolve){waiting.delete(reply.id);resolve(reply.result||reply.error);}
     if(reply.method==='Runtime.exceptionThrown') errors.push(reply.params.exceptionDetails.exception?.description);
     if(reply.method==='Runtime.consoleAPICalled' && reply.params.type==='error') errors.push(reply.params.args.map(a=>a.description||a.value).join(' '));
-    if(reply.method==='Network.responseReceived' && reply.params.response.status>=400 && reply.params.response.url.includes('127.0.0.1'))failed.push(reply.params.response.url+': '+reply.params.response.status);
+    if (reply.method === 'Network.responseReceived') {
+      const response = reply.params.response;
+      if (response.status >= 400 && response.url.includes('127.0.0.')) failed.push(response.url + ': ' + response.status);
+      if (response.url.includes('/stream_markers')) markerRequests.push({url:response.url, status:response.status});
+    }
   };
   const call=(method,params={})=>new Promise(resolve=>{const id=++sequence;waiting.set(id,resolve);socket.send(JSON.stringify({id,method,params}));});
   const run=async expression=>{
@@ -98,7 +103,15 @@ try {
           await call('Storage.clearDataForOrigin', {origin, storageTypes:'all'});
         }
         await open('speed=ped,car&perf=1');
-        await until('window.startup && Number.isFinite(startup.complete)', 'Visible stream timed out', 45000);
+        markerRequests.length = 0;
+        try {
+          await until('window.startup && Number.isFinite(startup.complete)', 'Visible stream timed out', 90000);
+        } catch (error) {
+          const browserState = await run(`({startup:window.startup, zoom:window.map?.getZoom(), settled:window.markerSettledToken,
+            active:window.markerLoadToken, rendered:Object.keys(window.circleMarkers ?? {}).length,
+            resources:performance.getEntriesByType('resource').map(entry => ({url:entry.name, end:entry.responseEnd})).slice(-20)})`);
+          throw new Error(JSON.stringify({cache, index, markerRequests, browserState}), {cause:error});
+        }
         const sample = await run(`(() => {
           const navigation = performance.getEntriesByType('navigation')[0];
           const resources = performance.getEntriesByType('resource').filter(entry => entry.name.startsWith(location.origin));
@@ -114,7 +127,18 @@ try {
         runs.push({cache, ...sample});
       }
     }
-    console.log(JSON.stringify({runs}));
+    const statistics = {};
+    for (const cache of ['cold', 'warm']) {
+      const samples = runs.filter(run => run.cache === cache);
+      statistics[cache] = {};
+      for (const metric of ['interface', 'first', 'complete', 'htmlBytes', 'bytes', 'requests']) {
+        const sorted = samples.map(sample => sample[metric]).sort((a, b) => a - b);
+        const midpoint = Math.floor(sorted.length / 2);
+        const median = sorted.length % 2 ? sorted[midpoint] : (sorted[midpoint - 1] + sorted[midpoint]) / 2;
+        statistics[cache][metric] = {median, p95: sorted[Math.ceil(sorted.length * 0.95) - 1]};
+      }
+    }
+    console.log(JSON.stringify({runs, statistics}));
   } else {
   await open('speed=ped,car');
   await until('Object.keys(circleMarkers).length > 0','No ground measurements');

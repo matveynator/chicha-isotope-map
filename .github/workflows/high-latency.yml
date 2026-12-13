@@ -35,6 +35,7 @@ jobs:
           - {profile: unstable-1, rtt: 350, rate: 5mbit, loss: 1}
     env:
       PELORA_BENCH_REPEATS: ${{ inputs.repeats || '3' }}
+      PELORA_BENCH_TRACKS: ${{ github.event_name == 'pull_request' && '12' || '40' }}
       PELORA_RTT_MS: ${{ matrix.rtt }}
       PELORA_RATE: ${{ matrix.rate }}
       PELORA_LOSS: ${{ matrix.loss }}

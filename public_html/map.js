@@ -6530,6 +6530,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
   let renderQueueIndex = 0;
   let renderScheduled = false;
   let pendingRenderItems = 0;
+  let firstVisibleMarkerRendered = false;
   let streamsFinalized = false;
   let prefetchStarted = false;
   let prefetchRunning = false;
@@ -6544,6 +6545,13 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
 
   function enqueueMarker(marker, layerName) {
     if (!isActiveLoad()) {
+      return;
+    }
+    // Queue the canvas redraw as soon as the first visible sample arrives.
+    // A burst of EventSource callbacks can otherwise delay the render queue's first frame.
+    if (!firstVisibleMarkerRendered && boundsContainPoint(viewportBounds, marker.lat, marker.lon)) {
+      firstVisibleMarkerRendered = true;
+      renderQueuedMarker(marker, layerName);
       return;
     }
     renderQueue.push({ marker: marker, layerName: layerName });
@@ -6565,6 +6573,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken) {
     const start = performance.now();
     while (renderQueueIndex < renderQueue.length && performance.now() - start < 12) {
       const entry = renderQueue[renderQueueIndex];
+      renderQueue[renderQueueIndex] = null;
       renderQueueIndex += 1;
       renderQueuedMarker(entry.marker, entry.layerName);
       pendingRenderItems -= 1;
@@ -6976,6 +6985,7 @@ function updateMarkers(forceReload, retainTrackPreview){
   let renderScheduled = false;
   let pendingRenderItems = 0;
   let streamDone = false;
+  let firstTrackMarkerRendered = false;
 
   function isActiveLoad() {
     return loadToken === markerLoadToken;
@@ -7004,6 +7014,11 @@ function updateMarkers(forceReload, retainTrackPreview){
 
   function enqueueMarker(marker) {
     if (!isActiveLoad()) {
+      return;
+    }
+    if (!firstTrackMarkerRendered) {
+      firstTrackMarkerRendered = true;
+      renderQueuedMarker(marker);
       return;
     }
     renderQueue.push(marker);

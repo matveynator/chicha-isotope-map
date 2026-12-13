@@ -28,13 +28,17 @@ for variant in baseline optimized; do
   else
     # Each packet crosses lo once. A request and its response cross it in
     # opposite directions, so add half of the profile RTT per crossing.
-    sudo --preserve-env=CHICHA_BROWSER_BINARY,PELORA_BENCH_REPEATS,CHROME_BIN \
+    sudo --preserve-env=CHICHA_BROWSER_BINARY,PELORA_BENCH_REPEATS,PELORA_BENCH_TRACKS,CHROME_BIN \
       unshare --net -- bash -c '
         set -euo pipefail
         ip link set lo mtu 1500 up
         ethtool -K lo tso off gso off gro off
-        tc qdisc add dev lo root netem delay "$1" rate "$2" loss "$3%" limit 5000
-        ping -c 3 -W 2 127.0.0.1
+        tc qdisc add dev lo root handle 1: prio
+        tc qdisc add dev lo parent 1:3 handle 30: netem delay "$1" rate "$2" loss "$3%" limit 5000
+        tc filter add dev lo parent 1: protocol ip prio 1 u32 match ip dst 127.0.0.2/32 flowid 1:3
+        tc filter add dev lo parent 1: protocol ip prio 2 u32 match ip src 127.0.0.2/32 flowid 1:3
+        export PELORA_BENCH_HOST=127.0.0.2
+        ping -c 3 -W 2 -I 127.0.0.1 "$PELORA_BENCH_HOST"
         tc -s qdisc show dev lo
         "$4" -test.v -test.run "^TestCesiumBrowser$" -test.timeout 30m
         tc -s qdisc show dev lo
