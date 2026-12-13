@@ -113,6 +113,11 @@ jobs:
         shell: pwsh
         run: go mod tidy
 
+      - name: Precompress embedded web assets
+        env:
+          CGO_ENABLED: "0"
+        run: go run ./scripts/precompress
+
       - name: Build (POSIX)
         if: runner.os != 'Windows'
         shell: bash
@@ -184,6 +189,11 @@ jobs:
         with:
           go-version: "${{ matrix.goversion }}"
           cache: false
+
+      - name: Precompress embedded web assets
+        env:
+          CGO_ENABLED: "0"
+        run: go run ./scripts/precompress
 
       - name: Build Linux desktop in Docker
         if: runner.os == 'Linux'

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/matveynator/chicha-isotope-map/pkg/environment"
 )
@@ -76,10 +77,17 @@ func (db *Database) LoadMarkerCards(ctx context.Context, markers []Marker) error
 	return nil
 }
 
+type MarkerCardTiming struct {
+	Query    time.Duration
+	FirstRow time.Duration
+	Page     time.Duration
+	Cards    time.Duration
+}
+
 // StreamMarkerCards uses bounded keyset pages. Each cursor closes before its
 // card lookup, so concurrent streams cannot hold all available connections
 // while waiting for a second query.
-func (db *Database) StreamMarkerCards(ctx context.Context, track string, zoom int, bounds Bounds, speeds []SpeedRange, aircraft AircraftSelection) (<-chan Marker, <-chan error) {
+func (db *Database) StreamMarkerCards(ctx context.Context, track string, zoom int, bounds Bounds, speeds []SpeedRange, aircraft AircraftSelection, timing ...chan<- MarkerCardTiming) (<-chan Marker, <-chan error) {
 	out := make(chan Marker)
 	failures := make(chan error, 1)
 	go func() {
@@ -101,10 +109,25 @@ func (db *Database) StreamMarkerCards(ctx context.Context, track string, zoom in
 		const nextPageSize = 256
 		nextPage := formatSQL("%s AND (date > %s OR (date = %s AND id > %s)) ORDER BY date, id LIMIT %d",
 			base, placeholder(db.Driver, len(args)+1), placeholder(db.Driver, len(args)+2), placeholder(db.Driver, len(args)+3), nextPageSize)
+		var sample *MarkerCardTiming
+		if len(timing) > 0 && timing[0] != nil {
+			sample = &MarkerCardTiming{}
+		}
 		for {
-			page, err := db.markerCardPage(ctx, query, pageArgs)
+			page, err := db.markerCardPage(ctx, query, pageArgs, sample)
 			if err == nil {
-				err = db.LoadMarkerCards(ctx, page)
+				if sample == nil {
+					err = db.LoadMarkerCards(ctx, page)
+				} else {
+					started := time.Now()
+					err = db.LoadMarkerCards(ctx, page)
+					sample.Cards = time.Since(started)
+					select {
+					case timing[0] <- *sample:
+					default:
+					}
+					sample = nil
+				}
 			}
 			if err != nil {
 				failures <- err
@@ -128,12 +151,19 @@ func (db *Database) StreamMarkerCards(ctx context.Context, track string, zoom in
 	return out, failures
 }
 
-func (db *Database) markerCardPage(ctx context.Context, query string, args []any) ([]Marker, error) {
+func (db *Database) markerCardPage(ctx context.Context, query string, args []any, timing *MarkerCardTiming) ([]Marker, error) {
+	var started time.Time
+	if timing != nil {
+		started = time.Now()
+	}
 	rows, err := db.DB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query marker cards: %w", err)
 	}
 	defer rows.Close()
+	if timing != nil {
+		timing.Query = time.Since(started)
+	}
 	var page []Marker
 	for rows.Next() {
 		var marker Marker
@@ -141,7 +171,13 @@ func (db *Database) markerCardPage(ctx context.Context, query string, args []any
 			&marker.CountRate, &marker.Zoom, &marker.Speed, &marker.TrackID, &marker.DeviceName); err != nil {
 			return nil, fmt.Errorf("scan marker card: %w", err)
 		}
+		if timing != nil && len(page) == 0 {
+			timing.FirstRow = time.Since(started)
+		}
 		page = append(page, marker)
+	}
+	if timing != nil {
+		timing.Page = time.Since(started)
 	}
 	return page, rows.Err()
 }

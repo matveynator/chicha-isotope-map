@@ -40,9 +40,10 @@ try {
   await call('Network.enable');
   await call('Page.enable');
   await call('Network.setBlockedURLs',{urls:['https://*']});
+  const repeats = Number(process.env.PELORA_BENCH_REPEATS || 0);
   await call('Page.addScriptToEvaluateOnNewDocument',{source:`
     document.addEventListener('load', function(event) {
-      if (!event.target.src?.includes('/static/Cesium.js')) return;
+      if (!event.target.src?.endsWith('/Cesium.js')) return;
       const render = Cesium.Scene.prototype.render;
       Cesium.Scene.prototype.render = function(time) {
         window.testCesiumScene = this;
@@ -65,6 +66,56 @@ try {
     await call('Page.navigate',{url:origin+'/?'+query+bounds});
     await until(`performance.timeOrigin !== ${previousOrigin} && document.querySelector("#sfPlane") !== null`,'Map controls missing');
   }
+  if (repeats) {
+    await call('Page.addScriptToEvaluateOnNewDocument', {source:`
+      const startup = window.startup = {};
+      addEventListener('DOMContentLoaded', function() { startup.interface = performance.now(); });
+      const openEventSource = window.EventSource;
+      window.EventSource = class extends openEventSource {
+        constructor(...args) {
+          super(...args);
+          this.addEventListener('open', () => { startup.sse ??= performance.now(); }, {once: true});
+          this.addEventListener('message', () => { startup.received ??= performance.now(); }, {once: true});
+        }
+      };
+      function measureFrame() {
+        if (typeof circleMarkers !== 'undefined' && Object.keys(circleMarkers).length) {
+          startup.first ??= performance.now();
+          if (typeof markerSettledToken !== 'undefined' && markerSettledToken === markerLoadToken) {
+            startup.complete = performance.now();
+            return;
+          }
+        }
+        requestAnimationFrame(measureFrame);
+      }
+      requestAnimationFrame(measureFrame);
+    `});
+    const runs = [];
+    for (let index = 0; index < repeats; index++) {
+      for (const cache of ['cold', 'warm']) {
+        if (cache === 'cold') {
+          await call('Network.clearBrowserCache');
+          await call('Storage.clearDataForOrigin', {origin, storageTypes:'all'});
+        }
+        await open('speed=ped,car&perf=1');
+        await until('window.startup && Number.isFinite(startup.complete)', 'Visible stream timed out', 45000);
+        const sample = await run(`(() => {
+          const navigation = performance.getEntriesByType('navigation')[0];
+          const resources = performance.getEntriesByType('resource').filter(entry => entry.name.startsWith(location.origin));
+          const transfer = [navigation, ...resources];
+          return { ...startup, dns:navigation.domainLookupEnd-navigation.domainLookupStart,
+            tcp:(navigation.secureConnectionStart || navigation.connectEnd)-navigation.connectStart,
+            tls:navigation.secureConnectionStart ? navigation.connectEnd-navigation.secureConnectionStart : 0,
+            ttfb:navigation.responseStart, html:navigation.responseEnd,
+            protocol:navigation.nextHopProtocol, htmlBytes:navigation.encodedBodySize,
+            bytes:transfer.reduce((sum, entry) => sum + entry.transferSize, 0), requests:transfer.length,
+            phases:Object.fromEntries(performance.getEntriesByType('mark').map(mark => [mark.name, mark.startTime])) };
+        })()`);
+        runs.push({cache, ...sample});
+      }
+    }
+    console.log(JSON.stringify({runs}));
+  } else {
   await open('speed=ped,car');
   await until('Object.keys(circleMarkers).length > 0','No ground measurements');
   assert.equal(await run('typeof Cesium'), 'undefined', '2D loaded Cesium');
@@ -135,6 +186,7 @@ try {
   }
   assert(!errors.length && !failed.length, JSON.stringify({errors,failed}));
   console.log('Cesium full page: all filter combinations, 3D terrain, airborne and orbital-height primitives passed');
+  }
 } finally {
   if(socket)socket.close();
   chrome.kill();

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -112,9 +113,8 @@ func TestMapHandlerRendersConfiguredOSMVectorStylesWithoutCARTO(t *testing.T) {
 	for _, expected := range []string{
 		`light: "https://maps.example/light.json"`,
 		`dark: "https://maps.example/dark.json"`,
-		`new L.OSMBaseLayer`,
-		`/static/maplibre-gl.js`,
-		`/static/leaflet-maplibre-gl.js`,
+		embeddedWebAssets.Base() + "map.js",
+		embeddedWebAssets.Base() + "map.css",
 	} {
 		if !strings.Contains(responseBody, expected) {
 			t.Fatalf("rendered map does not contain %q", expected)
@@ -1153,6 +1153,25 @@ func TestConcurrentInitialTrackStreamsReleaseDatabaseConnections(t *testing.T) {
 			t.Errorf("incomplete or unordered initial stream: %q", body)
 		}
 	}
+	url := "/stream_markers?trackID=track&initialTrack=1&zoom=10&minLat=44&maxLat=46&minLon=9&maxLon=11&realtime=0&perf=1"
+	uncompressed, compressed := httptest.NewRecorder(), httptest.NewRecorder()
+	streamMarkersHandler(uncompressed, httptest.NewRequest(http.MethodGet, url, nil), nil)
+	gzipRequest := httptest.NewRequest(http.MethodGet, url, nil)
+	gzipRequest.Header.Set("Accept-Encoding", "gzip")
+	streamMarkersHandler(compressed, gzipRequest, nil)
+	reader, err := gzip.NewReader(compressed.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	decoded, err := io.ReadAll(reader)
+	if err != nil || !bytes.Equal(decoded, uncompressed.Body.Bytes()) {
+		t.Fatalf("decoded database stream changed: %q, %v", decoded, err)
+	}
+	if timing := compressed.Result().Trailer.Get("Server-Timing"); !strings.Contains(timing, "sql_first_row") {
+		t.Fatalf("missing SQL timing from the stream trailer: %q", timing)
+	}
+
 }
 
 func TestSyncRecalculatesPreviouslyEnrichedAndLocalTracks(t *testing.T) {

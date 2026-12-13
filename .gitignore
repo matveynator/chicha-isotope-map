@@ -12,3 +12,7 @@ binaries
 chicha-isotope-map
 selfupgrade-cache
 certs
+
+# Release-only precompressed web assets
+/public_html/precompressed/**
+!/public_html/precompressed/README.txt

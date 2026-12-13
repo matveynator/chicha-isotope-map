@@ -20,7 +20,8 @@ function createPeloraCesiumScene(container, options) {
   }
   terrain.requestTileGeometry = function(x, y, level) {
     if (level < 7) return Promise.resolve(geometry(new Float32Array(65 * 65), level));
-    if (requestsInFlight >= 4) return undefined;
+    const concurrency = options.measurementsLoading?.() ? 1 : 4;
+    if (requestsInFlight >= concurrency) return undefined;
     requestsInFlight++;
     return fetch('/api/cesium-terrain/' + level + '/' + x + '/' + y, {signal: abort.signal})
       .then(async function(response) {
@@ -65,6 +66,12 @@ function createPeloraCesiumScene(container, options) {
     showRenderLoopErrors: false, msaaSamples: 1
   });
   const scene = widget.scene;
+  const removeFirstRenderListener = scene.postRender.addEventListener(function() {
+    if (primitiveByMarker.size) {
+      options.markerFrame?.();
+      removeFirstRenderListener();
+    }
+  });
   scene.globe.depthTestAgainstTerrain = true;
   const latestBatches = new Map();
   const batchesByLayer = new Map();
