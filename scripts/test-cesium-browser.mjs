@@ -446,7 +446,7 @@ try {
         const point = testCesiumPoints.get(-1);
         if (!point) return false;
         const windowPoint = Cesium.SceneTransforms.worldToWindowCoordinates(scene, point.position);
-        return scene.pick(windowPoint)?.id === marker &&
+        return scene.pick(windowPoint)?.id === marker && point.outlineWidth === 0 && point.pixelSize === 22 &&
           Math.abs(Cesium.Cartographic.fromCartesian(point.position).height-${height})<1;
       } finally { map.removeLayer(marker); }
     })()`, awaitPromise:true,returnByValue:true});

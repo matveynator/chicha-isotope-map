@@ -136,6 +136,11 @@ function createPeloraCesiumScene(container, options) {
     return marker.options.radius * 2;
   }
 
+  function absoluteMarkerDiameter(marker) {
+    // Cesium added the old one-pixel outline on each side of the point.
+    return markerDiameter(marker) + 2;
+  }
+
   function setImagery(layer) {
     if (imagery) scene.imageryLayers.remove(imagery);
     imagery = scene.imageryLayers.addImageryProvider(new CesiumAPI.UrlTemplateImageryProvider({
@@ -535,7 +540,7 @@ function createPeloraCesiumScene(container, options) {
       if (!region) return;
       const batch = batchFor(layerName, CesiumAPI.Math.toDegrees(region.latitude), CesiumAPI.Math.toDegrees(region.longitude), true, batchZoom);
       const primitive = batch.collection.add({
-        position, color, pixelSize: markerDiameter(marker), scaleByDistance: markerPerspective,
+        position, color, pixelSize: absoluteMarkerDiameter(marker), scaleByDistance: markerPerspective,
         outlineWidth: 0, id: marker
       });
       primitiveByMarker.set(marker, {batch, primitive});
@@ -602,7 +607,7 @@ function createPeloraCesiumScene(container, options) {
     const {primitive} = current;
     const color = CesiumAPI.Color.fromCssColorString(options.color(marker.sourceMarker.doseRate)) || CesiumAPI.Color.WHITE;
     primitive.color = current.altitudeUnknown ? color.withAlpha(0.5) : color;
-    if (current.batch.absolute) primitive.pixelSize = markerDiameter(marker);
+    if (current.batch.absolute) primitive.pixelSize = absoluteMarkerDiameter(marker);
     else primitive.width = primitive.height = markerDiameter(marker);
     scene.requestRender();
   }
