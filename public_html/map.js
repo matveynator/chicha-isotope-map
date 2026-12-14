@@ -707,7 +707,7 @@ if (window.peloraProfilerEnabled && typeof BroadcastChannel !== 'undefined') {
     const marks = Object.fromEntries(performance.getEntriesByType('mark')
       .filter(entry=>mapStartupMarks.has(entry.name)).map(entry=>[entry.name,Math.round(entry.startTime)]));
     profilerChannel.postMessage({type:'browser',captureID:capture.id,pageID,timeOrigin:performance.timeOrigin,
-      captureWindowMS:[Math.round(start),Math.round(end)],marks,timeline,counters,lostEvents,bufferFull,longTaskSupported,
+      captureWindowMS:[Math.round(start),Math.round(end)],clockAlignment:capture.clockAlignment||null,marks,timeline,counters,lostEvents,bufferFull,longTaskSupported,
       resourceCount:details.length,resources,slowResources:details.sort((a,b)=>b.durationMS-a.durationMS).slice(0,35),
       navigation:nav?{dnsMS:nav.domainLookupEnd-nav.domainLookupStart,tcpMS:nav.connectEnd-nav.connectStart,
         tlsMS:nav.secureConnectionStart?nav.connectEnd-nav.secureConnectionStart:null,ttfbMS:nav.responseStart-nav.requestStart,
@@ -717,7 +717,7 @@ if (window.peloraProfilerEnabled && typeof BroadcastChannel !== 'undefined') {
   profilerChannel.onmessage=event=>{
     const data=event.data;
     if(data?.type==='snapshot'&&typeof data.id==='string'&&Number.isFinite(data.start)&&Number.isFinite(data.end)){
-      capture={id:data.id,start:data.start,end:data.end};
+      capture={id:data.id,start:data.start,end:data.end,clockAlignment:data.clockAlignment};
       sendProfilerSnapshot();
     }
   };

@@ -26,10 +26,13 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid #8886;border-ra
 <section id="flame" hidden><h2>CPU flame graph</h2><p>Top 120 sampled paths; other paths are grouped. Click a block to zoom; widths represent sampled CPU, not latency.</p><button id="flameReset">Reset zoom</button><div id="flameRows"></div></section>
 <pre id="report" tabindex="0">No report yet.</pre>
 <script src="/profiler/report_pdf.js"></script>
+<script src="/profiler/capture_clock.js"></script>
 <script>
 const $=id=>document.getElementById(id);
-let report='', summary='', lastStarted='', running=false, captureStart=0, captureEnd=0, clockOffset=0, flameRoot=null, serverRequests=[];
+let report='', summary='', lastStarted='', running=false, captureStart=0, captureEnd=0, flameRoot=null, serverRequests=[];
 const browser=new Map();
+const captureClock=new PeloraCaptureClock();
+const browserNow=()=>performance.timeOrigin+performance.now();
 const channel=typeof BroadcastChannel==='undefined'?null:new BroadcastChannel('pelora-profiler-v1');
 if(channel)channel.onmessage=event=>{
   const data=event.data;
@@ -55,10 +58,13 @@ function compactTimeline(events){
   return [...selected].sort((a,b)=>a.atMS-b.atMS);
 }
 function combined(compact=false){
-  return (compact?summary:report)+'\n\n## Browser diagnostics (capture-filtered; page-relative milliseconds; clock alignment approximate)\n'+
-    (browser.size?JSON.stringify([...browser.values()].map(data=>compact?{...data,timeline:compactTimeline(data.timeline||[]),timelineOriginalCount:data.timeline?.length||0,slowResources:data.slowResources?.slice(0,12)}:data),null,2):'No correlated browser samples. Keep a map tab open during recording.')+'\n\n## Matched server/browser requests (bounded, by request ID)\n'+JSON.stringify(correlations().slice(0,compact?15:40),null,2)+'\n\nInterpretation: 3d-requested to 3d-first-frame measures switching; 3d-marker-primitive-frame is not proof of visibility. Cesium active frame intervals exclude idle gaps; not continuous display FPS. Counters are approximate one-second buckets. Repeat counts compare anonymous page-local keys over the page lifetime (bounded history); repeated requests can be legitimate. Compact timeline is selected, not exhaustive. Missing browser metrics are unavailable, not zero. Cached Server-Timing IDs may refer to an earlier response. Compare request IDs only when the server sample is present.\n';
+  return (compact?summary:report)+'\n\n## Browser diagnostics (capture-filtered; page-relative milliseconds; clock alignment approximate; see clockAlignment in each page)\n'+
+    (browser.size?JSON.stringify([...browser.values()].map(data=>compact?{...data,timeline:compactTimeline(data.timeline||[]),timelineOriginalCount:data.timeline?.length||0,slowResources:data.slowResources?.slice(0,12)}:data),null,2):'No correlated browser samples. Keep a map tab open during recording.')+'\n\n## Matched server/browser requests (bounded, by request ID)\n'+JSON.stringify(correlations().slice(0,compact?15:40),null,2)+'\n\nInterpretation: 3d-requested to 3d-first-frame measures switching; 3d-marker-primitive-frame is not proof of visibility. Cesium active frame intervals exclude idle gaps; not continuous display FPS. Clock alignment uses the tightest compatible offset bounds derived from HTTP round trips. Capture windows include the boundary uncertainty; some nearby events can fall outside the exact server interval. Counters are approximate one-second buckets. Repeat counts compare anonymous page-local keys over the page lifetime (bounded history); repeated requests can be legitimate. Compact timeline is selected, not exhaustive. Missing browser metrics are unavailable, not zero. Cached Server-Timing IDs may refer to an earlier response. Compare request IDs only when the server sample is present.\n';
 }
-function snapshot(){channel?.postMessage({type:'snapshot',id:lastStarted,start:captureStart-clockOffset,end:(captureEnd||Date.now()+clockOffset)-clockOffset});}
+function snapshot(){
+  const bounds=captureClock.window(captureStart,captureEnd||null,browserNow());
+  if(bounds)channel?.postMessage({type:'snapshot',id:lastStarted,...bounds});
+}
 function drawFlame(node){
   const root=$('flameRows');root.replaceChildren();if(!node||!node.Value)return;
   let level=[{node,width:100}];
@@ -97,16 +103,17 @@ function show(){
 function enable(ready){for(const id of ['summary','copy','download','text','pdf'])$(id).disabled=!ready;}
 async function refresh(){
   try{
-    const pollStart=Date.now();
+    const pollStart=browserNow();
     const response=await fetch('/profiler/state',{cache:'no-store'});
     if(!response.ok)throw Error('HTTP '+response.status);
     const s=await response.json();
-    if(s.ServerNow)clockOffset=Date.parse(s.ServerNow)-(pollStart+Date.now())/2;
+    const pollEnd=browserNow();
+    captureClock.observe(Date.parse(s.ServerNow),pollStart,pollEnd);
     $('record').disabled=s.Busy;
     if(s.Busy){
       if(lastStarted!==s.Started){browser.clear();captureStart=Date.parse(s.Started);captureEnd=0;lastStarted=s.Started;report='';summary='';serverRequests=[];$('report').textContent='Recording…';$('hotspots').hidden=true;$('flame').hidden=true;enable(false);}
       running=true;snapshot();
-      const elapsed=Math.max(0,Math.floor((Date.now()+clockOffset-Date.parse(s.Started))/1000));
+      const elapsed=Math.max(0,Math.floor((browserNow()+(captureClock.estimate()?.offsetMS??0)-Date.parse(s.Started))/1000));
       $('progress').max=s.Seconds;$('progress').value=Math.min(elapsed,s.Seconds);
       $('status').textContent='Recording… '+Math.min(elapsed,s.Seconds)+' / '+s.Seconds+' seconds';
     }else if(s.Ready){

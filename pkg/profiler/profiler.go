@@ -35,6 +35,9 @@ var dashboard []byte
 //go:embed report_pdf.js
 var reportPDFScript []byte
 
+//go:embed capture_clock.js
+var captureClockScript []byte
+
 // BuildRevision is injected by release builds that disable automatic VCS metadata.
 var BuildRevision string
 
@@ -292,6 +295,10 @@ func (s *Service) ServeHTTP(w http.ResponseWriter,r *http.Request){
 		w.Header().Set("Content-Type","text/html; charset=utf-8")
 		w.Header().Set("Content-Security-Policy","default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
 		_,_=w.Write(dashboard)
+	case "/profiler/capture_clock.js":
+		if r.Method!=http.MethodGet{http.Error(w,"Method not allowed",405);return}
+		w.Header().Set("Content-Type","application/javascript; charset=utf-8")
+		_,_=w.Write(captureClockScript)
 	case "/profiler/report_pdf.js":
 		if r.Method!=http.MethodGet{http.Error(w,"Method not allowed",405);return}
 		w.Header().Set("Content-Type","application/javascript; charset=utf-8")

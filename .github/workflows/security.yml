@@ -32,6 +32,8 @@ jobs:
           cache: true
       - name: Test packages with coverage
         run: go test -count=1 -coverprofile=coverage.out ./...
+      - name: Test profiler clock correlation
+        run: node --test scripts/test-profiler-clock.mjs
       - name: Vet packages
         run: go vet ./...
       - name: Upload coverage
