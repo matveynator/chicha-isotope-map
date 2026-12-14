@@ -366,8 +366,12 @@ func downloadTile(boundary context.Context, client *http.Client, directory strin
 	if size > maxCompressed {
 		return fmt.Errorf("oversized DEM archive")
 	}
-	if _, err := readTile(temporary, tile.name, model); err != nil {
+	samples, err := readTile(temporary, tile.name, model)
+	if err != nil {
 		return err
+	}
+	if model == SRTM90 {
+		_ = writeCacheFile(rawSRTM90Path(destination), samples.samples)
 	}
 	return os.Rename(temporary, destination)
 }

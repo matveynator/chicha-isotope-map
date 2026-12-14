@@ -49,7 +49,7 @@ func TestInterpolation(t *testing.T) {
 	}
 }
 
-func writeTestTile(t *testing.T, directory, name string) {
+func writeTestTile(t testing.TB, directory, name string) {
 	t.Helper()
 	samples := make([]byte, 1201*1201*2)
 	for offset := 0; offset < len(samples); offset += 2 {

@@ -165,3 +165,57 @@ func TestEventStreamBatchesAfterFirstMarker(t *testing.T) {
 		t.Fatalf("stream = %q, want %q", got, want)
 	}
 }
+
+func TestEventStreamResumesAnUnchangedPrefix(t *testing.T) {
+	markers := []string{`{"id":9007199254740993,"lat":12.345678901234}`, `{"id":2}`, `{"id":3}`}
+	streamResponse := func(cursor string, markers []string) string {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodGet, "/?batch=1&cursor=1&resume="+cursor, nil)
+		request.Header.Set("Accept-Encoding", "gzip")
+		writer := httptest.NewRecorder()
+		stream, err := OpenEventStream(writer, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Stop()
+		interrupted := false
+		for _, marker := range markers {
+			if err := stream.SendMarker([]byte(marker)); err != nil {
+				interrupted = true
+				break
+			}
+		}
+		if !interrupted {
+			if err := stream.Send("done", "end"); err != nil {
+				t.Fatal(err)
+			}
+			if err := stream.Finish(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		compressed, err := gzip.NewReader(writer.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer compressed.Close()
+		body, err := io.ReadAll(compressed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	first := streamResponse("", markers)
+	cursor, _, _ := strings.Cut(strings.TrimPrefix(first, "id: "), "\n")
+	if !strings.HasPrefix(cursor, "1.") || !strings.Contains(first, markers[0]) {
+		t.Fatalf("first marker or cursor missing: %s", first)
+	}
+	if resumed := streamResponse(cursor, markers); strings.Contains(resumed, markers[0]) ||
+		!strings.Contains(resumed, markers[1]) || !strings.Contains(resumed, markers[2]) || !strings.Contains(resumed, "data: end") {
+		t.Fatalf("resume did not transfer exactly the suffix: %s", resumed)
+	}
+	for _, updated := range [][]string{{}, {`{"id":9007199254740993,"lat":12.345678901235}`, markers[1]}} {
+		if reset := streamResponse(cursor, updated); !strings.Contains(reset, "data: reset") || strings.Contains(reset, markers[1]) {
+			t.Fatalf("changed or deleted prefix did not invalidate the cursor: %s", reset)
+		}
+	}
+}

@@ -45,8 +45,8 @@
 
     <!-- Leaflet CSS -->
     <link rel="stylesheet" href="{{.AssetBase}}leaflet.css">
-    <script defer src="{{.AssetBase}}leaflet.js"></script>
-    <script defer src="{{.AssetBase}}map.js"></script>
+    <script defer fetchpriority="high" src="{{.AssetBase}}leaflet.js"></script>
+    <script defer fetchpriority="high" src="{{.AssetBase}}map.js"></script>
     {{if .PreloadGlobe}}<link rel="preload" as="script" fetchpriority="low" href="{{.AssetBase}}Cesium.js">{{end}}
 
 		<!-- favicon -->

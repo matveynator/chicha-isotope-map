@@ -703,6 +703,12 @@ if (window.peloraProfilerEnabled && typeof BroadcastChannel !== 'undefined') {
     }
     const counters={};
     for(const [second,values] of buckets){if(second*1000>end||second*1000+1000<start)continue;for(const [key,value] of Object.entries(values)){counters[key]=key.endsWith('-peak')?Math.max(counters[key]||0,value):(counters[key]||0)+value;}}
+    for (const resource of details) {
+      if (resource.name === '/api/cesium-terrain/*' &&
+          (resource.deliveryType === 'cache' || (resource.transferBytes === null && resource.decodedBytes > 0))) {
+        counters['terrain-browser-cache-hits'] = (counters['terrain-browser-cache-hits'] || 0) + 1;
+      }
+    }
     const timeline=events.filter(e=>e.atMS>=start&&e.atMS<=end);
     const marks = Object.fromEntries(performance.getEntriesByType('mark')
       .filter(entry=>mapStartupMarks.has(entry.name)).map(entry=>[entry.name,Math.round(entry.startTime)]));
@@ -724,6 +730,7 @@ if (window.peloraProfilerEnabled && typeof BroadcastChannel !== 'undefined') {
   window.addEventListener('pagehide',sendProfilerSnapshot);
   window.addEventListener('load',sendProfilerSnapshot,{once:true});
   window.peloraProfilerSnapshot=sendProfilerSnapshot;
+  window.peloraProfilerCollecting = () => capture && Date.now() <= capture.end;
 }
 
 // Tag only diagnostics-enabled streams; application cache keys stay unchanged.
@@ -1302,7 +1309,10 @@ function refreshBaseLayerToggleIcon() {
   }
   const themeName = currentNewIconThemeName();
   const iconName = resolveBaseLayerToggleIconName(getActiveBaseLayerName());
-  document.documentElement.style.setProperty('--map-layer-toggle-icon', "url('" + newIconPath(iconName, themeName) + "')");
+  const iconURL = newIconPath(iconName, themeName);
+  const variants = `image-set(url("${iconURL.replace(/\.png$/, '.webp')}") type("image/webp"), url("${iconURL}") type("image/png"))`;
+  document.documentElement.style.setProperty('--map-layer-toggle-icon',
+    CSS.supports('background-image', variants) ? variants : `url("${iconURL}")`);
 }
 
 function togglePrimaryBaseLayer() {
@@ -1529,7 +1539,8 @@ const offlineCacheStoreMeta = 'meta';
 const markerCachePresenceKey = 'pelora-marker-coverage-v2';
 const markerCacheMaxBytes = 32 * 1024 * 1024;
 const markerCacheMaxEntries = 96;
-const markerCacheMaxResponseBytes = 4 * 1024 * 1024;
+const markerCacheMaxResponseBytes = 8 * 1024 * 1024;
+const markerMemoryMaxPoints = 100000;
 const markerCacheFreshMilliseconds = 5 * 60 * 1000;
 let offlineCacheDatabaseOpening;
 let latestCacheTrafficMode = 'network';
@@ -1654,6 +1665,12 @@ function closeMapCacheResetConfirmModal() {
 
 async function clearOfflineCacheWithConfirmation() {
   markerLayerNames.concat(markerLiveLayerName).forEach(closeMarkerLayerStream);
+  for (const download of markerDownloads.values()) {
+    download.cacheable = false;
+    clearTimeout(download.idleTimer);
+    download.cancel?.();
+  }
+  markerDownloads.clear();
   await offlineCacheStorage.clearAll();
   recordMarkerCachePresence(false);
   offlineCacheStatsSnapshot = {
@@ -1924,6 +1941,7 @@ function parseMarkerStreamQueryParams(params, layerName) {
     trackID: params.get('trackID') || '',
     speeds: params.get('speeds') || '',
     spatial: params.get('spatial') || '',
+    spatialHeight: params.get('spatialHeight') || '',
     resolution: params.get('resolution') || '',
     dateFrom: params.get('dateFrom') || '',
     dateTo: params.get('dateTo') || '',
@@ -1956,7 +1974,7 @@ function recordMarkerCachePresence(present) {
 function markerCacheScope(query) {
   const scope = [query.layerName, query.zoom, query.trackID, query.speeds, query.dateFrom, query.dateTo,
     query.realtime, query.liveOnly, query.spatial];
-  if (query.resolution) scope.push(query.resolution);
+  if (query.resolution || query.spatialHeight) scope.push(query.resolution, query.spatialHeight);
   return JSON.stringify(scope);
 }
 
@@ -2419,6 +2437,7 @@ function transferMarkerGraphics() {
     replacement.isRealtime = previous.isRealtime;
     replacement.measurementZoom = previous.measurementZoom;
     replacement.rawMeasurement = previous.rawMeasurement;
+    replacement.markerViewportGeneration = previous.markerViewportGeneration;
     circleMarkers[markerKey] = replacement;
     group.addLayer(replacement);
   }
@@ -3456,6 +3475,7 @@ function maybeAutoplayTrackViewPlayback() {
 
 // New controller to cancel previous request
 var markerStreamSource = null;
+let activeTrackDownloadKey = '';
 var trackPlaybackActive = false;
 var playbackMarkersRendered = false;
 // Playback sharing flags keep URL state aligned with the active play button.
@@ -6375,6 +6395,7 @@ function removeMarkerByKey(markerKey) {
   }
   if (layer) {
     delete circleMarkers[markerKey];
+    window.peloraProfilerCount?.('markers-render-removed');
   }
 }
 
@@ -6472,7 +6493,208 @@ function shouldOnlyToggleLive(prev, next) {
   return baseSame && liveOnly;
 }
 
-function startMarkerLayerStream(layerName, params, viewKey, handlers, refreshCache = false) {
+// A viewport subscribes to downloads by coverage. Replacing it releases its
+// callbacks, while shared requests keep receiving complete SSE packets.
+const markerDownloads = new Map();
+const markerDownloadLimit = 4;
+const markerDownloadIdleMilliseconds = 600;
+let activeMarkerDownloads = 0;
+const profiledMarkerRevisions = new Map();
+
+function markerDownloadKey(query) {
+  return JSON.stringify([markerCacheScope(query), query.minLat, query.minLon, query.maxLat, query.maxLon]);
+}
+
+function pruneMarkerDownloads() {
+  let retainedBytes = 0;
+  let retainedEntries = 0;
+  let retainedPoints = 0;
+  for (const [key, download] of [...markerDownloads].reverse()) {
+    if (download.listeners.size || download.state === 'loading' || download.state === 'queued') continue;
+    retainedBytes += download.byteSize;
+    retainedEntries += 1;
+    retainedPoints += download.markers.size;
+    if (retainedBytes > markerCacheMaxBytes || retainedEntries > markerCacheMaxEntries ||
+        retainedPoints > markerMemoryMaxPoints) markerDownloads.delete(key);
+  }
+}
+
+function scheduleMarkerDownloads() {
+  if (activeMarkerDownloads >= markerDownloadLimit) return;
+  const queued = [...markerDownloads.values()].filter(download => download.state === 'queued' && download.listeners.size);
+  queued.sort((first, second) => Number(first.peripheral) - Number(second.peripheral));
+  for (const download of queued) {
+    if (activeMarkerDownloads >= markerDownloadLimit) return;
+    startMarkerDownload(download);
+  }
+}
+
+function startMarkerDownload(download) {
+  download.state = 'loading';
+  activeMarkerDownloads++;
+  const url = new URLSearchParams(download.params);
+  url.set('batch', '1');
+  url.set('cursor', '1');
+  if (download.cursor) {
+    url.set('resume', download.cursor);
+    window.peloraProfilerCount?.('markers-download-resumed');
+  }
+  if (measureMapStartup) url.set('perf', '1');
+  const source = openProfiledEventSource(download.endpoint, url);
+  function finish(success, retry = false) {
+    if (download.source !== source) return;
+    source.close();
+    download.source = null;
+    download.cancel = null;
+    activeMarkerDownloads--;
+    if (retry && download.listeners.size) {
+      download.state = 'queued';
+      scheduleMarkerDownloads();
+      return;
+    }
+    download.state = success && download.cacheable ? 'ready' : download.cursor ? 'partial' : 'failed';
+    download.savedAt = Date.now();
+    const listeners = [...download.listeners];
+    download.listeners.clear();
+    for (const listener of listeners) listener.done(success, download.summary);
+    if (success && download.cacheable && !download.query.trackID && !window.desktopWebViewMode) {
+      offlineCacheStorage.saveMarkerStream({
+        key: download.key, scope: download.scope, query: download.query,
+        markers: [...download.markers.values()], summary: download.summary,
+        byteSize: download.byteSize, markerCount: download.markers.size, savedAt: download.savedAt,
+        cursor: download.cursor, cursorMarkerCount: download.markers.size
+      }).then(function(totals) {
+        recordMarkerCachePresence(totals.entries > 0);
+        return updateMarkerCacheStats(totals);
+      }).catch(error => console.warn('marker stream cache save failed:', error));
+    }
+    pruneMarkerDownloads();
+    scheduleMarkerDownloads();
+  }
+  download.source = source;
+  download.cancel = () => finish(false);
+  source.addEventListener('open', () => markMapStartup('sse-open'), {once: true});
+  function receiveMarkers(event) {
+    if (download.source !== source) return;
+    const recording = window.peloraProfilerCollecting?.();
+    const started = recording && performance.now();
+    let records;
+    try {
+      const decoded = JSON.parse(event.data);
+      records = event.type === 'markers' ? decoded : [decoded];
+      if (!Array.isArray(records) || records.some(marker => !marker || !Number.isFinite(marker.lat) || !Number.isFinite(marker.lon))) {
+        throw new Error('Invalid marker records');
+      }
+    } catch (error) {
+      console.warn('invalid marker stream message:', error);
+      finish(false);
+      return;
+    }
+    markMapStartup('marker-received');
+    window.peloraProfilerCount?.('markers-received', records.length);
+    if (started) window.peloraProfilerCount('markers-decode-ms', performance.now() - started);
+    download.byteSize += markerPacketBytes(event.data) + 1;
+    if (download.byteSize > markerCacheMaxResponseBytes && download.cacheable) {
+      download.cacheable = false;
+      download.markers.clear();
+      download.cursor = '';
+    }
+    if (download.cacheable && /^\d{1,6}\.[a-f0-9]{64}$/.test(event.lastEventId)) download.cursor = event.lastEventId;
+    for (const marker of records) {
+      if (recording) profileReceivedMarker(marker);
+      const markerKey = markerRenderKey(marker);
+      if (download.cacheable) download.markers.set(markerKey, marker);
+      for (const listener of download.listeners) listener.marker(marker, false, markerKey);
+    }
+  }
+  source.onmessage = receiveMarkers;
+  source.addEventListener('markers', receiveMarkers);
+  source.addEventListener('bounds', function(event) {
+    try {
+      download.trackBounds = JSON.parse(event.data);
+      for (const listener of download.listeners) listener.bounds?.(download.trackBounds);
+    } catch (error) {
+      console.warn('invalid marker stream bounds:', error);
+    }
+  });
+  source.addEventListener('meta', function(event) {
+    try {
+      download.summary = JSON.parse(event.data);
+    } catch (error) {
+      console.warn('invalid marker stream summary:', error);
+    }
+  });
+  source.addEventListener('done', function(event) {
+    if (event.data === 'reset' && !download.resetOnce) {
+      download.resetOnce = true;
+      download.cursor = '';
+      const replacedMarkers = download.markers;
+      download.markers = new Map();
+      download.byteSize = 0;
+      download.summary = null;
+      for (const listener of download.listeners) listener.reset(replacedMarkers);
+      finish(false, true);
+      return;
+    }
+    finish(event.data === 'end');
+  });
+  source.onerror = function() {
+    const resume = Boolean(download.cursor) && !download.restarted;
+    download.restarted = true;
+    finish(false, resume);
+  };
+}
+
+function markerPacketBytes(packet) {
+  if (!/[^\x00-\x7F]/.test(packet)) return packet.length;
+  let bytes = 0;
+  for (const character of packet) {
+    const code = character.codePointAt(0);
+    if (code <= 0x7f) bytes += 1;
+    else if (code <= 0x7ff) bytes += 2;
+    else if (code <= 0xffff) bytes += 3;
+    else bytes += 4;
+  }
+  return bytes;
+}
+
+function profileReceivedMarker(marker) {
+  const identity = JSON.stringify([marker.trackID, marker.zoom, marker.id]);
+  const revision = JSON.stringify(marker, (field, entry) =>
+    field === 'aggregateKey' || field === 'trackType' || field === 'ellipsoidHeight' ? undefined : entry);
+  if (profiledMarkerRevisions.get(identity) === revision) {
+    window.peloraProfilerCount('markers-duplicate-received');
+    window.peloraProfilerCount('markers-duplicate-json-bytes', markerPacketBytes(revision));
+  } else {
+    window.peloraProfilerCount('markers-unique-received');
+  }
+  profiledMarkerRevisions.delete(identity);
+  profiledMarkerRevisions.set(identity, revision);
+  if (profiledMarkerRevisions.size > 8192) profiledMarkerRevisions.delete(profiledMarkerRevisions.keys().next().value);
+}
+
+function attachMarkerDownload(download, listener, peripheral, replay = true) {
+  clearTimeout(download.idleTimer);
+  download.peripheral = download.listeners.size ? download.peripheral && peripheral : peripheral;
+  download.listeners.add(listener);
+  if (download.trackBounds) listener.bounds?.(download.trackBounds);
+  if (replay) for (const [markerKey, marker] of download.markers) listener.marker(marker, true, markerKey);
+  scheduleMarkerDownloads();
+  return function detach() {
+    download.listeners.delete(listener);
+    if (download.listeners.size) return;
+    download.idleTimer = setTimeout(function() {
+      if (download.listeners.size) return;
+      if (download.state === 'queued') {
+        download.state = download.cursor ? 'partial' : 'failed';
+        pruneMarkerDownloads();
+      }
+      if (download.state === 'loading') download.cancel?.();
+    }, download.cacheable ? markerDownloadIdleMilliseconds : 0);
+  };
+}
+
+function startMarkerLayerStream(layerName, params, viewKey, handlers, refreshCache = false, peripheral = false) {
   const state = markerLayerState[layerName];
   if (layerName === 'plane') params.set('spatial', '1');
   const query = parseMarkerStreamQueryParams(params, layerName);
@@ -6481,11 +6703,14 @@ function startMarkerLayerStream(layerName, params, viewKey, handlers, refreshCac
   const supportsCache = !window.desktopWebViewMode;
   const live = layerName === markerLiveLayerName;
   let closed = false;
+  const detachDownloads = new Set();
   let closeStream;
   const session = {
     close: function() {
       closed = true;
       if (closeStream) closeStream(false);
+      for (const detach of detachDownloads) detach();
+      detachDownloads.clear();
     }
   };
   state.source.add(session);
@@ -6588,28 +6813,113 @@ function startMarkerLayerStream(layerName, params, viewKey, handlers, refreshCac
     });
   }
 
+  function sharedRegion(region, provisional, summaries, existing, validating = false) {
+    return new Promise(function(resolve) {
+      const streamParams = new URLSearchParams(params);
+      const bounds = measurementRequestBounds(region);
+      for (const field of ['minLat', 'minLon', 'maxLat', 'maxLon']) streamParams.set(field, bounds[field]);
+      const streamQuery = parseMarkerStreamQueryParams(streamParams, layerName);
+      const key = markerDownloadKey(streamQuery);
+      let download = existing || markerDownloads.get(key);
+      if (!existing && download?.state === 'ready' && !refreshCache &&
+          Date.now() - download.savedAt < markerCacheFreshMilliseconds) {
+        for (const marker of download.markers.values()) {
+          if (boundsContainPoint(region, marker.lat, marker.lon)) handlers.onMarker(marker, false, false);
+        }
+        resolve(true);
+        return;
+      }
+      if (!download || download.state === 'failed' || (download.state === 'ready' && !download.cursor)) {
+        download = {
+          key, query: streamQuery, scope: markerCacheScope(streamQuery), params: streamParams, endpoint,
+          state: 'queued', markers: new Map(), listeners: new Set(), cacheable: true,
+          byteSize: 0, cursor: '', summary: null, peripheral
+        };
+        markerDownloads.set(key, download);
+      } else {
+        window.peloraProfilerCount?.('markers-inflight-reused');
+        if (download.state === 'partial' || download.state === 'ready' || download.state === 'stale') {
+          download.state = 'queued';
+          download.restarted = false;
+          download.resetOnce = false;
+        }
+      }
+      const superseded = new Set();
+      if (validating) {
+        for (const key of download.markers.keys()) {
+          if (provisional.has(key)) superseded.add(key);
+        }
+      }
+      const listener = {
+        marker: function(marker, replay, markerKey) {
+          if (!boundsContainPoint(region, marker.lat, marker.lon)) return;
+          const replacesCache = provisional.has(markerKey);
+          if (replacesCache) superseded.add(markerKey);
+          handlers.onMarker(marker, Boolean(replay), replacesCache);
+        },
+        reset: function(replacedMarkers) {
+          for (const [markerKey, marker] of replacedMarkers) {
+            if (boundsContainPoint(region, marker.lat, marker.lon)) provisional.set(markerKey, marker);
+          }
+          superseded.clear();
+        },
+        done: function(success, summary) {
+          detachDownloads.delete(release);
+          if (closed) return;
+          if (success) {
+            if (summary && ['visibleMinLat', 'visibleMinLon', 'visibleMaxLat', 'visibleMaxLon'].every(field =>
+              query[field] === download.query[field]) && !existing) summaries.push(summary);
+            handlers.onRegionUpdated?.(region, provisional, superseded);
+          }
+          resolve(success);
+        }
+      };
+      const detach = attachMarkerDownload(download, listener, peripheral, !validating);
+      const release = function() {
+        detach();
+        resolve(false);
+      };
+      detachDownloads.add(release);
+    });
+  }
+
   async function load() {
     const online = navigator.onLine;
     let missing = [requestBounds];
     const provisional = new Map();
     const summaries = [];
-    let cached = [];
+    const scope = markerCacheScope(query);
+    let diskEntries = [];
     if (supportsCache && (!online || (!live && markerCacheMayHaveCoverage()))) {
       try {
-        cached = await loadCachedMarkerRegions(query, requestBounds, !online);
+        diskEntries = await loadCachedMarkerRegions(query, requestBounds, !online);
       } catch (error) {
         console.warn('marker stream cache read failed:', error);
       }
     }
+    // A request can complete during the IndexedDB read. Take the memory
+    // snapshot after the await so its coverage is immediately visible.
+    let cached = live ? [] : [...markerDownloads.values()].filter(download =>
+      download.scope === scope && download.state === 'ready' &&
+      markerCoverageIntersections(requestBounds, unwrapMarkerBounds(download.query)).length
+    ).map(download => ({
+      ...download, markers: download.markers.values()
+    }));
+    const inMemoryKeys = new Set(cached.map(entry => entry.key));
+    cached = cached.concat(diskEntries.filter(entry => !inMemoryKeys.has(entry.key)));
+    cached.sort((first, second) => second.savedAt - first.savedAt);
     if (closed) return;
     const newerCoverage = [];
+    const stale = [];
     let firstCachedMarker = true;
-    if (supportsCache) window.peloraProfilerCount?.(cached.length?'marker-cache-hit':'marker-cache-miss');
+    window.peloraProfilerCount?.(cached.length?'marker-cache-hit':'marker-cache-miss');
     if (cached.length) markMapStartup('marker-cache-hit');
     for (const entry of cached) {
       const fresh = !online || (!refreshCache && Date.now() - entry.savedAt < markerCacheFreshMilliseconds);
       const coverage = unwrapMarkerBounds(entry.query);
       if (fresh) missing = subtractMarkerCoverage(missing, coverage);
+      else if (!live && entry.cursor &&
+          (entry.markers instanceof Array ? entry.cursorMarkerCount === entry.markers.length : true)) stale.push(entry);
       for (const marker of entry.markers) {
         if (!boundsContainPoint(requestBounds, marker.lat, marker.lon) ||
             newerCoverage.some(bounds => boundsContainPoint(bounds, marker.lat, marker.lon))) continue;
@@ -6641,14 +6951,52 @@ function startMarkerLayerStream(layerName, params, viewKey, handlers, refreshCac
       finish(cached.length > 0, combineMarkerRegionSummaries(summaries));
       return;
     }
-    // Highly fragmented coverage would otherwise turn a pan into a long
-    // sequence of tiny HTTP requests.
-    if (missing.length > 4) missing = [requestBounds];
+    const shared = [];
+    let reusedRegions = 0;
+    if (!live) {
+      for (const entry of stale) {
+        const coverage = unwrapMarkerBounds(entry.query);
+        const uncovered = missing.flatMap(bounds => markerCoverageIntersections(bounds, coverage));
+        if (!uncovered.length) continue;
+        let download = markerDownloads.get(entry.key);
+        if (!download) {
+          const streamParams = new URLSearchParams(params);
+          for (const field of ['minLat', 'minLon', 'maxLat', 'maxLon', 'visibleMinLat', 'visibleMinLon', 'visibleMaxLat', 'visibleMaxLon']) {
+            streamParams.set(field, entry.query[field]);
+          }
+          download = {
+            key: entry.key, scope, query: entry.query, endpoint, params: streamParams, peripheral,
+            state: 'stale', markers: new Map(entry.markers.map(marker => [markerRenderKey(marker), marker])),
+            listeners: new Set(), cacheable: true, byteSize: entry.byteSize, cursor: entry.cursor, summary: entry.summary
+          };
+          markerDownloads.set(entry.key, download);
+        }
+        for (const region of uncovered) {
+          shared.push(sharedRegion(region, provisional, summaries, download, true));
+          reusedRegions++;
+        }
+        missing = subtractMarkerCoverage(missing, coverage);
+      }
+      for (const download of markerDownloads.values()) {
+        if (download.scope !== scope || !download.cacheable ||
+            (download.state !== 'loading' && download.state !== 'queued' && download.state !== 'partial')) continue;
+        if (download.state === 'partial' && Date.now() - download.savedAt >= markerCacheFreshMilliseconds) continue;
+        const coverage = unwrapMarkerBounds(download.query);
+        for (const region of missing.flatMap(bounds => markerCoverageIntersections(bounds, coverage))) {
+          shared.push(sharedRegion(region, provisional, summaries, download));
+          reusedRegions++;
+        }
+        missing = subtractMarkerCoverage(missing, coverage);
+      }
+    }
+    window.peloraProfilerCount?.('viewport-missing-regions', missing.length);
+    window.peloraProfilerCount?.('viewport-reused-regions', reusedRegions + cached.length);
     let success = true;
     for (const region of missing) {
       if (closed) return;
-      if (!await streamRegion(region, provisional, summaries)) success = false;
+      if (!await (live ? streamRegion(region, provisional, summaries) : sharedRegion(region, provisional, summaries))) success = false;
     }
+    if ((await Promise.all(shared)).some(result => !result)) success = false;
     if (closed) return;
     if (!success && live && supportsCache) {
       const [fallback] = await loadCachedMarkerRegions(query, requestBounds, true);
@@ -6807,14 +7155,18 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
     markerViewKey = viewKey;
   }
 
+  const savedRange = loadCustomDateRangeState();
+  const dateRangeKey = savedRange?.join(':') || '';
+  const dateRangeChanged = dateRangeKey !== markerDateRangeKey;
+  markerDateRangeKey = dateRangeKey;
+
   const retiringLayers = new Map();
+  const sameScale = sameRenderer && previousViewport?.zoom === zoom;
+  const retainGraphics = previousViewport && !dateRangeChanged && (!forceReload || sameScale);
   if (shouldReload && !canUseIncrementalReload) {
-    if (spatialMapSession && !forceReload && previousViewport) {
-      // Keep the previous frame visible until each layer has a replacement
-      // at the new scale. Same-scale pans keep the overlapping primitives.
-      for (const name of markerLayerNames) {
-        closeMarkerLayerStream(name);
-        retiringLayers.set(name, markerLayerGroups[name].getLayers());
+    if (retainGraphics) {
+      if (!sameScale && !spatialMapSession) {
+        for (const name of markerLayerNames) retiringLayers.set(name, markerLayerGroups[name].getLayers());
       }
     } else {
       clearMarkerLayerGroups();
@@ -6826,17 +7178,14 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
 
   syncMarkerLayerVisibility(state);
 
-  const savedRange = loadCustomDateRangeState();
-  const dateRangeKey = savedRange?.join(':') || '';
-  const dateRangeChanged = dateRangeKey !== markerDateRangeKey;
-  markerDateRangeKey = dateRangeKey;
-
   const renderQueue = [];
   let renderQueueIndex = 0;
   let renderScheduled = false;
   let pendingRenderItems = 0;
+  const viewportStarted = performance.now();
   let firstVisibleMarkerRendered = false;
   let streamsFinalized = false;
+  let foregroundMeasured = false;
   let visibleNetworkUsed = false;
   let prefetchStarted = false;
   let prefetchRunning = false;
@@ -6858,6 +7207,11 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
     if (!firstVisibleMarkerRendered && boundsContainPoint(viewportBounds, marker.lat, marker.lon)) {
       firstVisibleMarkerRendered = true;
       renderQueuedMarker(marker, layerName, provisional, replacesCache, requestRegion);
+      if (window.peloraProfilerEvent) requestAnimationFrame(() => {
+        if (isActiveLoad()) window.peloraProfilerEvent('viewport-first-marker-frame', {
+          load: loadToken, elapsedMS: Math.round(performance.now() - viewportStarted)
+        });
+      });
       return;
     }
     enqueueMarkerRender({marker, layerName, provisional, replacesCache, requestRegion});
@@ -6914,8 +7268,16 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
     if (markerLayerNames.includes(layerName)) m.trackType = layerName;
     const markerKey = layerMarkerKey(m, layerName, requestRegion.zoom);
     const existing = circleMarkers[markerKey];
-    if (existing?.layerGroupName === layerName && existing.sourceMarker && !(existing.provisionalCache && replacesCache)) {
-      if (m.aggregateKey ? !markerWinsCell(m, existing.sourceMarker) : existing.sourceMarker.id === m.id) return;
+    if (existing?.layerGroupName === layerName && existing.sourceMarker) {
+      const sameRecord = existing.sourceMarker === m;
+      const sameScale = existing.measurementZoom === requestRegion.zoom && existing.rawMeasurement === Boolean(requestRegion.raw);
+      if (sameScale && (sameRecord || (!replacesCache && (m.aggregateKey ?
+          !markerWinsCell(m, existing.sourceMarker) : existing.sourceMarker.id === m.id)))) {
+        if (!provisional) existing.provisionalCache = false;
+        existing.markerViewportGeneration = loadToken;
+        window.peloraProfilerCount?.('markers-render-reused');
+        return;
+      }
     }
     let marker;
     if (m.speed < 0) { // realtime marker with value inside the circle
@@ -6943,11 +7305,13 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
     marker.provisionalCache = provisional;
     marker.measurementZoom = requestRegion.zoom;
     marker.rawMeasurement = Boolean(requestRegion.raw);
+    marker.markerViewportGeneration = loadToken;
     removeMarkerByKey(markerKey);
     marker.markerKey = markerKey;
     marker.layerGroupName = layerName;
     circleMarkers[markerKey] = marker;
     group.addLayer(marker);
+    window.peloraProfilerCount?.('markers-render-created');
     if (boundsContainPoint(viewportBounds, m.lat, m.lon)) markFirstMarkerFrame();
     if (m.speed >= 0) {
       attachTrackMarkerHitTarget(marker, m, group);
@@ -6991,6 +7355,12 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
     }
     streamsFinalized = true;
     window.peloraProfilerEvent?.('viewport-queue-complete',{load:loadToken});
+    if (!foregroundMeasured) {
+      foregroundMeasured = true;
+      window.peloraProfilerEvent?.('viewport-complete', {
+        load: loadToken, elapsedMS: Math.round(performance.now() - viewportStarted)
+      });
+    }
     finishInitialMeasurements();
     const connection = navigator.connection;
     const slowConnection = connection && (connection.saveData || connection.rtt >= 200 || connection.downlink <= 3);
@@ -7083,7 +7453,11 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
       zoom: region.zoom, ...measurementRequestBounds(region.bounds),
       speeds: layerName, realtime: '0',
     });
-    if (spatialMapSession) params.set('resolution', region.raw ? 'raw' : 'aggregate');
+    if (region.raw || (!spatialMapSession && layerName === 'plane' && region.zoom >= 15)) {
+      params.set('resolution', 'raw');
+    } else if (spatialMapSession && layerName === 'plane' && region.zoom >= 15) {
+      params.set('resolution', 'aggregate');
+    }
     if (savedRange) {
       params.set('dateFrom', Math.floor(savedRange[0]));
       params.set('dateTo', Math.floor(savedRange[1]));
@@ -7121,7 +7495,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
     if (!previousMarkers) return;
     const remaining = [];
     for (const marker of previousMarkers) {
-      if (circleMarkers[marker.markerKey] !== marker) continue;
+      if (circleMarkers[marker.markerKey] !== marker || marker.markerViewportGeneration === loadToken) continue;
       if (!bounds || boundsContainPoint(bounds, marker.markerLat, marker.markerLon)) removeMarkerByKey(marker.markerKey);
       else remaining.push(marker);
     }
@@ -7206,11 +7580,11 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
         nextRegion?.();
         finalizeStreams();
       },
-    }, forceReload && !dateRangeChanged);
+    }, forceReload && !dateRangeChanged, peripheral);
   }
 
   if (shouldReload) {
-    if (canUseIncrementalReload) {
+    if (canUseIncrementalReload || retainGraphics) {
       removeOutdatedBaseMarkers();
     }
     markerLayerNames.forEach(function(name) {
@@ -7244,10 +7618,6 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
       }
       if (spatialMapSession && layerState.loaded && layerState.viewKey === viewKey) return;
       closeMarkerLayerStream(name);
-      if (layerState && !layerState.loaded) {
-        // Clear partial data so a fresh stream doesn't duplicate markers.
-        clearMarkerLayerGroup(name);
-      }
       requestLayerRegions(name, regions);
     });
   }
@@ -7314,8 +7684,6 @@ function updateMarkers(forceReload, retainTrackPreview){
   }
   if (loadingEl) loadingEl.style.display='block';
 
-  if (markerStreamSource) markerStreamSource.close();
-
   const {bounds, zoom} = viewport;
   const trackBoundsToRequest = spatialMapSession ? bounds : expandBoundsSnapshot(bounds, 0.5);
   const params = {zoom, ...measurementRequestBounds(trackBoundsToRequest)};
@@ -7333,8 +7701,24 @@ function updateMarkers(forceReload, retainTrackPreview){
     }
   }
 
-  const previewMarkers = retainTrackPreview ? Object.entries(circleMarkers) : [];
-  if (!retainTrackPreview) {
+  const trackParams = new URLSearchParams(params);
+  const trackQuery = parseMarkerStreamQueryParams(trackParams, 'track');
+  const requestedTrackZoom = Math.round(trackQuery.zoom);
+  // The track endpoint uses the same raw rows above its spatial threshold
+  // and caps the two-level detail boost at measurement zoom 20.
+  trackQuery.zoom = trackQuery.spatial === '1' && requestedTrackZoom >= 15 ? 0 : Math.min(20, requestedTrackZoom + 2);
+  const trackDownloadKey = markerDownloadKey(trackQuery);
+  if (!forceReload && activeTrackDownloadKey === trackDownloadKey &&
+      markerStreamSource?.refreshViewport) {
+    // The full track has the same source scope after a camera-mode switch.
+    markerStreamSource.refreshViewport(loadToken);
+    return;
+  }
+  if (markerStreamSource) markerStreamSource.close();
+  activeTrackDownloadKey = trackDownloadKey;
+
+  const previewMarkers = retainTrackPreview || !forceReload ? Object.entries(circleMarkers) : [];
+  if (!previewMarkers.length) {
     for (const key in circleMarkers) removeMarkerByKey(key);
     circleMarkers = {};
   }
@@ -7347,10 +7731,11 @@ function updateMarkers(forceReload, retainTrackPreview){
   let renderScheduled = false;
   let pendingRenderItems = 0;
   let streamDone = false;
+  let trackLoadToken = loadToken;
   let firstTrackMarkerRendered = false;
 
   function isActiveLoad() {
-    return loadToken === markerLoadToken;
+    return trackLoadToken === markerLoadToken;
   }
 
   function finalizeTrackStream() {
@@ -7360,12 +7745,12 @@ function updateMarkers(forceReload, retainTrackPreview){
       return;
     }
     previewMarkers.forEach(function([key, preview]) {
-      if (circleMarkers[key] === preview) removeMarkerByKey(key);
+      if (circleMarkers[key] === preview && preview.markerViewportGeneration !== trackLoadToken) removeMarkerByKey(key);
     });
     trackViewMarkersReady = true;
-    window.peloraProfilerEvent?.('viewport-queue-complete',{load:loadToken});
+    window.peloraProfilerEvent?.('viewport-queue-complete',{load:trackLoadToken});
     finishInitialMeasurements();
-    markerSettledToken = loadToken;
+    markerSettledToken = trackLoadToken;
     if (loadingEl) loadingEl.style.display = 'none';
     const displayMarkers = trackViewMarkers.slice().sort(compareTrackMarkersForLayerOrder);
     displayMarkers.forEach(function(marker) {
@@ -7419,53 +7804,50 @@ function updateMarkers(forceReload, retainTrackPreview){
 
   function renderQueuedMarker(marker) {
     window.peloraProfilerCount?.('marker-render-submissions');
-    renderTrackViewMarker(marker, map.getZoom(), marker.id || markerRenderKey(marker));
+    const key = markerRenderKey(marker);
+    const existing = circleMarkers[key];
+    if (existing?.sourceMarker === marker) {
+      existing.markerViewportGeneration = trackLoadToken;
+      window.peloraProfilerCount?.('markers-render-reused');
+    } else {
+      renderTrackViewMarker(marker, map.getZoom(), key);
+      if (circleMarkers[key]) circleMarkers[key].markerViewportGeneration = trackLoadToken;
+    }
     markFirstMarkerFrame();
   }
 
-  if (measureMapStartup) params.perf = '1';
-  const es = openProfiledEventSource('/stream_markers',new URLSearchParams(params));
-  es.addEventListener('open', function() { markMapStartup('sse-open'); }, {once: true});
-  markerStreamSource = es;
-
-  es.addEventListener('bounds', function(event) {
+  function receiveTrackBounds(bounds) {
     if (!isActiveLoad() || trackViewInitialFitDone) return;
-    let bounds;
-    try { bounds = JSON.parse(event.data); } catch { return; }
     if (![bounds.MinLat, bounds.MinLon, bounds.MaxLat, bounds.MaxLon].every(Number.isFinite)) return;
     trackBounds = L.latLngBounds([bounds.MinLat, bounds.MinLon], [bounds.MaxLat, bounds.MaxLon]);
     fitTrackViewBoundsToScreen(trackBounds);
     refreshTrackZoom = shouldLimitTrackViewToViewport() && map.getZoom() !== zoom;
     trackViewInitialViewportFallbackPending = false;
-  });
+  }
 
-  es.onmessage = e => {
+  function receiveTrackMarker(marker) {
     if (!isActiveLoad()) {
       return;
     }
-    let marker;
-    try { marker = JSON.parse(e.data); } catch { return; }
     if (!shouldDisplayBySpeed(marker.speed)) return;
     if (!mapViewModeExplicit && !spatialMapWanted && marker.trackType === 'plane') syncSpatialMap(true);
     markMapStartup('marker-received');
     trackViewMarkers.push(marker);
     window.peloraProfilerCount?.('track-markers-accepted');
     enqueueMarker(marker);
-  };
+  }
 
-  es.addEventListener('done', e => {
+  function finishTrack(success) {
     if (!isActiveLoad()) {
       return;
     }
-    if (!e || e.data !== 'end') {
+    if (!success) {
       finishInitialMeasurements();
-      markerSettledToken = loadToken;
+      markerSettledToken = trackLoadToken;
       if (loadingEl) loadingEl.style.display='none';
-      es.close();
       return;
     }
     streamDone = true;
-    es.close();
     if (isTrackView) {
       trackViewMarkers.sort(function(a, b) {
         const aDate = typeof a.date === 'number' ? a.date : 0;
@@ -7502,13 +7884,10 @@ function updateMarkers(forceReload, retainTrackPreview){
       }
       finalizeTrackStream();
     }
-  });
+  }
 
-  es.onerror = () => {
-    if (!isActiveLoad()) {
-      es.close();
-      return;
-    }
+  function failTrack() {
+    if (!isActiveLoad()) return;
     if (loadingEl) loadingEl.style.display='none';
     if (isTrackView && trackViewInitialViewportFallbackPending) {
       trackViewInitialViewportFallbackPending = false;
@@ -7521,10 +7900,66 @@ function updateMarkers(forceReload, retainTrackPreview){
       setTrackViewPlaybackButtonState('stopped');
     }
     finishInitialMeasurements();
-    markerSettledToken = loadToken;
-    es.close();
-  };
+    markerSettledToken = trackLoadToken;
+  }
+
+  function resetTrackDownload() {
+    previewMarkers.push(...Object.entries(circleMarkers));
+    for (const marker of Object.values(circleMarkers)) marker.markerViewportGeneration = 0;
+    trackViewMarkers = [];
+    renderQueue.length = 0;
+    renderQueueIndex = 0;
+    pendingRenderItems = 0;
+  }
+
+  function useTrackViewport(nextToken) {
+    trackLoadToken = nextToken;
+    for (const marker of trackViewMarkers) {
+      const rendered = circleMarkers[markerRenderKey(marker)];
+      if (rendered?.sourceMarker === marker) rendered.markerViewportGeneration = nextToken;
+    }
+    if (trackViewMarkersReady) {
+      markerSettledToken = nextToken;
+      if (loadingEl) loadingEl.style.display = 'none';
+    }
+  }
+
+  let download = markerDownloads.get(trackDownloadKey);
+  const ready = download?.state === 'ready' && !forceReload && Date.now() - download.savedAt < markerCacheFreshMilliseconds;
+  if (ready) {
+    markerStreamSource = {close() {}, refreshViewport: useTrackViewport};
+    if (download.trackBounds) receiveTrackBounds(download.trackBounds);
+    for (const marker of download.markers.values()) receiveTrackMarker(marker);
+    finishTrack(true);
+    return;
+  }
+  if (!download || !download.cacheable || download.state === 'failed' ||
+      (download.state === 'ready' && !download.cursor)) {
+    download = {
+      key: trackDownloadKey, scope: markerCacheScope(trackQuery), query: trackQuery,
+      params: trackParams, endpoint: '/stream_markers', state: 'queued',
+      markers: new Map(), listeners: new Set(), cacheable: true, byteSize: 0, cursor: '', summary: null
+    };
+    markerDownloads.set(trackDownloadKey, download);
+  } else if (download.state === 'partial' || download.state === 'ready') {
+    download.state = 'queued';
+    download.resetOnce = false;
+    download.restarted = false;
+  }
+  const detach = attachMarkerDownload(download, {
+    marker: receiveTrackMarker, bounds: receiveTrackBounds, reset: resetTrackDownload,
+    done: success => success ? finishTrack(true) : failTrack()
+  }, false);
+  markerStreamSource = {close: detach};
 }
+
+
+setInterval(function refreshMarkerCoverage() {
+  if (!map || !navigator.onLine || document.hidden || trackPlaybackActive || trackViewPlaybackActive ||
+      playbackMarkersRendered || markerSettledToken !== markerLoadToken) return;
+  updateMarkers(true, isTrackView);
+}, markerCacheFreshMilliseconds);
+
 
 async function fetchLiveHistory(deviceID) {
   if (!deviceID) throw new Error('device');
@@ -8442,7 +8877,7 @@ function scheduleTrackViewReload() {
       return;
     }
     resetTrackViewPlaybackForZoom();
-    updateMarkers(true, Boolean(spatialMapSession));
+    updateMarkers(false, Boolean(spatialMapSession));
   }, 200);
 }
 

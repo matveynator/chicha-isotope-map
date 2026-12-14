@@ -59,7 +59,7 @@ func startTrackTerrain(stop <-chan struct{}, db *database.Database, cfg Config) 
 					case <-finished:
 					}
 				}()
-				result := refreshLocalTrack(session, db, cfg, request.Track, request.After)
+				result := refreshLocalTrack(session, db, cfg, request.Track, request.After, true)
 				close(finished)
 				if result.Complete {
 					result.Err = db.QueueTrackWeather(context.Background(), request.Track)
@@ -94,7 +94,7 @@ func startTrackTerrain(stop <-chan struct{}, db *database.Database, cfg Config) 
 					timer = time.After(2 * time.Second)
 					continue
 				}
-				result := refreshLocalTrack(stop, db, cfg, track, after)
+				result := refreshLocalTrack(stop, db, cfg, track, after, false)
 				if result.Err != nil {
 					select {
 					case <-stop:
@@ -138,13 +138,13 @@ func startTrackTerrain(stop <-chan struct{}, db *database.Database, cfg Config) 
 	return done
 }
 
-func refreshLocalTrack(stop <-chan struct{}, db *database.Database, cfg Config, track string, after int64) RefreshResult {
+func refreshLocalTrack(stop <-chan struct{}, db *database.Database, cfg Config, track string, after int64, force bool) RefreshResult {
 	markers, err := db.EnvironmentMarkers(context.Background(), track, after, terrainPageSize)
 	if err != nil {
 		return RefreshResult{After: after, Err: err}
 	}
 	if len(markers) == 0 {
-		err := projectTrackAircraft(stop, cfg.Aircraft, track)
+		err := projectTrackAircraft(stop, cfg.Aircraft, track, force)
 		if err == nil {
 			err = db.QueueTerrainAnalysis(context.Background(), database.TerrainAnalysis{Track: track})
 		}
@@ -165,7 +165,7 @@ func refreshLocalTrack(stop <-chan struct{}, db *database.Database, cfg Config, 
 		}
 		return RefreshResult{After: after, Complete: err == nil, Err: err}
 	}
-	withGround, withClearance, err := saveLocalTerrain(stop, db, cfg, markers, 0, false)
+	withGround, withClearance, err := saveLocalTerrain(stop, db, cfg, markers, 0, false, force)
 	if err != nil {
 		return RefreshResult{After: after, Err: err}
 	}
@@ -220,7 +220,7 @@ func refreshTerrainHistory(stop <-chan struct{}, db *database.Database, cfg Conf
 		}
 		next = terrainHistory{ReviewAt: time.Now().Add(24 * time.Hour)}
 	} else {
-		_, _, err := saveLocalTerrain(stop, db, cfg, markers, history.After, !realtime)
+		_, _, err := saveLocalTerrain(stop, db, cfg, markers, history.After, !realtime, false)
 		if err != nil && !errors.Is(err, dem.ErrDownloading) {
 			return time.Minute, err
 		}
@@ -256,7 +256,7 @@ type terrainUpdate struct {
 	card          terrainCard
 }
 
-func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, markers []database.Marker, after int64, queueAnalysis bool) (int, int, error) {
+func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, markers []database.Marker, after int64, queueAnalysis, force bool) (int, int, error) {
 	boundary := context.Background()
 	details, err := getDetails(db, markers)
 	if err != nil {
@@ -289,7 +289,7 @@ func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, m
 				return 0, 0, err
 			}
 		}
-		if cached.Complete && cached.Model == model && reflect.DeepEqual(cached.Source, source) {
+		if !force && cached.Complete && cached.Model == model && reflect.DeepEqual(cached.Source, source) {
 			if previous.Ground != nil {
 				withGround++
 			}
@@ -300,7 +300,7 @@ func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, m
 		}
 		update := terrainUpdate{index: index, lookup: -1, popupKey: keys[index], original: original,
 			previous: previous, card: terrainCard{Model: model, Source: source, Complete: true}}
-		if previous.Ground == nil || previous.Dataset != model.Dataset() {
+		if force || previous.Ground == nil || previous.Dataset != model.Dataset() {
 			update.lookup = len(missing)
 			missing = append(missing, marker)
 		}
@@ -316,6 +316,7 @@ func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, m
 	}
 	records := make([]database.EnvironmentRecord, 0, len(updates))
 	cards := make([]database.EnvironmentRecord, 0, len(updates))
+	changedAircraft := make(map[string]struct{})
 	for _, update := range updates {
 		marker := markers[update.index]
 		height := update.previous
@@ -334,6 +335,9 @@ func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, m
 			height = environment.CalculateTerrain(update.original, height, geoid)
 			if !reflect.DeepEqual(update.previous, height) {
 				records = append(records, database.EnvironmentRecord{Key: key(marker), Payload: height})
+				if !marker.RealtimeSource && !reflect.DeepEqual(update.previous.Relative, height.Relative) {
+					changedAircraft[marker.TrackID] = struct{}{}
+				}
 			}
 		}
 		if height.Ground != nil {
@@ -348,7 +352,7 @@ func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, m
 		update.card.DeviceTemperature = nil // The weather worker owns temperature.
 		cards = append(cards, database.EnvironmentRecord{Key: update.popupKey, Payload: update.card})
 	}
-	if err := db.SaveEnvironmentRecords(boundary, database.LocalTerrainKind, records); err != nil {
+	if err := db.SaveAircraftInputs(boundary, database.LocalTerrainKind, records, changedAircraft); err != nil {
 		return 0, 0, err
 	}
 	// Commit the analysis request before marking the card complete. A failed
@@ -365,7 +369,7 @@ func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, m
 	return withGround, withClearance, lookupErr
 }
 
-func projectTrackAircraft(stop <-chan struct{}, queue chan<- AircraftRequest, track string) error {
+func projectTrackAircraft(stop <-chan struct{}, queue chan<- AircraftRequest, track string, force bool) error {
 	if queue == nil {
 		return errors.New("aircraft classification worker is unavailable")
 	}
@@ -373,7 +377,7 @@ func projectTrackAircraft(stop <-chan struct{}, queue chan<- AircraftRequest, tr
 	select {
 	case <-stop:
 		return context.Canceled
-	case queue <- AircraftRequest{Track: track, Stop: stop, Reply: reply}:
+	case queue <- AircraftRequest{Track: track, Stop: stop, Reply: reply, Force: force}:
 	}
 	select {
 	case <-stop:

@@ -73,22 +73,43 @@ func safeAsset(p string)string{
 	for _,c:=range n{if !(c>='a'&&c<='z'||c>='A'&&c<='Z'||c>='0'&&c<='9'||c=='.'||c=='-'||c=='_'){return ""}}
 	return n
 }
-func Count(ctx context.Context,name string,value uint64){
-	if ctx==nil{return}
-	s,ok:=ctx.Value(serviceKey{}).(*Service)
-	if !ok||value==0{return}
-	switch name{
-	case "dem/tile-hit","dem/tile-miss","dem/tile-eviction","dem/raster-hit","dem/raster-miss","dem/raster-eviction","dem/raster-error","dem/raster-loaded-bytes","dem/admission-rejected","sse/raw-bytes","api/cache-hit","api/cache-miss","api/cache-expired":
-	default:return
+func Count(ctx context.Context, name string, value uint64) {
+	if ctx == nil {
+		return
 	}
-	select{case s.timings<-observation{route:"counter:"+name,start:time.Now(),value:value}:default:}
+	s, ok := ctx.Value(serviceKey{}).(*Service)
+	if ok {
+		s.Counter(name, value)
+	}
 }
+
+// Counter lets background subsystems report work without borrowing an HTTP request.
+func (s *Service) Counter(name string, value uint64) {
+	if s == nil || value == 0 {
+		return
+	}
+	switch name {
+	case "dem/tile-hit", "dem/tile-miss", "dem/tile-eviction", "dem/heightmap-disk-hit", "dem/heightmap-validator-hit",
+		"dem/raster-hit", "dem/raster-miss", "dem/raster-eviction", "dem/raster-error", "dem/raster-loaded-bytes", "dem/raster-inflight-reused",
+		"dem/raw-read", "dem/zip-decompress", "dem/zip-decompress-bytes", "dem/admission-rejected", "dem/raster-cache-bytes",
+		"aircraft/tracks-scanned", "aircraft/tracks-unchanged", "aircraft/tracks-reclassified", "aircraft/json-bytes-decoded",
+		"sse/raw-bytes", "sse/resumed-markers", "sse/resume-reset", "api/cache-hit", "api/cache-miss", "api/cache-expired":
+	default:
+		return
+	}
+	select {
+	case s.timings <- observation{route: "counter:" + name, start: time.Now(), value: value}:
+	default:
+	}
+}
+
 func inObservationWindow(event observation,start,end time.Time)bool{return !event.start.Before(start)&&!event.start.Add(event.elapsed).After(end)}
 func addObservation(routes map[string]*routeStats,requests *[]requestSample,omitted *uint64,event observation){
 	st:=routes[event.route]
 	if st==nil{st=&routeStats{};routes[event.route]=st}
 	st.count++
 	st.value+=event.value
+	st.maximumValue = max(st.maximumValue, event.value)
 	st.total+=event.elapsed
 	st.maximum=max(st.maximum,event.elapsed)
 	st.bins[sort.Search(len(latencyBounds),func(i int)bool{return event.elapsed<=latencyBounds[i]})]++
@@ -110,6 +131,18 @@ func formatDiagnostics(routes map[string]*routeStats,requests []requestSample,om
 	fmt.Fprintf(&b,"- API cache expired lookups: %d\n",valueOf(routes,"api/cache-expired"))
 	fmt.Fprintf(&b,"- Raster loaded bytes: %d; load errors: %d; terrain admission rejected: %d\n",valueOf(routes,"dem/raster-loaded-bytes"),valueOf(routes,"dem/raster-error"),valueOf(routes,"dem/admission-rejected"))
 	fmt.Fprintf(&b,"- SSE bytes before compression (observed flushes and finish): %d. May exclude unfinished batches.\n",valueOf(routes,"sse/raw-bytes"))
+	for _, name := range []string{
+		"dem/raw-read", "dem/zip-decompress", "dem/zip-decompress-bytes", "dem/raster-inflight-reused", "dem/heightmap-disk-hit", "dem/heightmap-validator-hit",
+		"aircraft/tracks-scanned", "aircraft/tracks-unchanged", "aircraft/tracks-reclassified", "aircraft/json-bytes-decoded",
+		"sse/resumed-markers", "sse/resume-reset",
+	} {
+		if count := valueOf(routes, name); count != 0 {
+			fmt.Fprintf(&b, "- %s: %d\n", name, count)
+		}
+	}
+	if peak := routes["counter:dem/raster-cache-bytes"]; peak != nil {
+		fmt.Fprintf(&b, "- Decoded raster cache observed peak: %d bytes\n", peak.maximumValue)
+	}
 	b.WriteString("\n## HTTP response body bytes (not TCP wire bytes)\n")
 	names:=make([]string,0,len(routes))
 	for n:=range routes{if traceableRoute(n){names=append(names,n)}}
