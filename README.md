@@ -265,10 +265,14 @@ separate tab, record for 30, 60, 180 (default) or 300 seconds, and reproduce the
 slow map in another tab. Copy the report for AI or download the ZIP of Go
 profiles. No external Go toolchain or Graphviz is needed on the server.
 
-The dashboard is protected with HTTP Basic authentication: username **profiler**,
-password printed to the server log on startup, or set the password with the
-PELORA_PROFILER_PASSWORD environment variable (up to 72 bytes). Passwords are verified with salted bcrypt; concurrent checks are bounded. Use HTTPS or direct loopback
-HTTP via an SSH tunnel. The link is public when enabled; the recordings are not.
+The dashboard is available at /profiler/ over ordinary HTTP and HTTPS, without
+a username, password or special environment variable. The --profiler flag is
+the only opt-in. **Anyone with network access to the enabled server can start
+a recording and read or download the diagnostic data.** Use it temporarily
+on a trusted network or restrict access externally; disable it after testing.
+The recording POST still checks the browser origin host and custom header.
+On ordinary HTTP, the copy button falls back to selecting and copying the
+report; downloading the report works even when clipboard access is unavailable.
 Only the latest capture is kept in process memory for 10 minutes. CPU, heap,
 allocations, goroutines, block and mutex samples, optional five-second runtime
 trace, SQL pool counters, runtime snapshots and per-route wall-clock statistics

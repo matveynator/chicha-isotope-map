@@ -110,7 +110,7 @@ var dbPath = flag.String("db-path", "", "Filesystem path for chai/sqlite databas
 var dbConn = flag.String("db-conn", "", "Connection URI for network databases.\n  PostgreSQL: postgres://user:pass@host:5432/<database>?sslmode=verify-full\n  ClickHouse: clickhouse://user:pass@host:9000/<database>?secure=true")
 var port = flag.Int("port", 8765, "Port for running the HTTP server when not using -domain.")
 var version = flag.Bool("version", false, "Show the application version")
-var profilerEnabled = flag.Bool("profiler", false, "Enable the password-protected web performance profiler")
+var profilerEnabled = flag.Bool("profiler", false, "Enable the public web performance profiler (no authentication; temporary diagnostics only)")
 var defaultLat = flag.Float64("default-lat", 44.08832, "Default map latitude")
 var defaultLon = flag.Float64("default-lon", 42.97577, "Default map longitude")
 var defaultZoom = flag.Int("default-zoom", 11, "Default map zoom")

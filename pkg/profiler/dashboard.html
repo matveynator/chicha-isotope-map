@@ -21,7 +21,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid #8886;border-ra
 <button id="record">Record profile</button><a href="/" target="_blank" rel="noopener">Open map</a></div>
 <progress id="progress" value="0" max="180"></progress><p id="status" role="status">Connecting…</p>
 <div class="controls"><button id="copy" disabled>Copy full report for AI</button><button id="download" disabled>Download profiling archive</button><button id="text" disabled>Download report with browser data</button></div>
-<small>Only the most recent recording is retained for 10 minutes. Do not share reports containing private source paths. Browser transfer sizes may be unavailable for cross-origin resources.</small>
+<small>Public diagnostic mode: anyone who can reach this server can record or download profiles. Disable --profiler after testing. Only the most recent recording is retained for 10 minutes. Do not share reports containing private source paths. Browser transfer sizes may be unavailable for cross-origin resources.</small>
 <section id="hotspots" hidden><h2>CPU hotspots — top cumulative cost</h2><table><thead><tr><th>Function</th><th>Self</th><th>Inclusive</th><th>Share</th></tr></thead><tbody id="hotspotRows"></tbody></table></section>
 <pre id="report" tabindex="0">No report yet.</pre>
 <script>
@@ -94,7 +94,21 @@ $('record').onclick=async()=>{
     await refresh();
   }catch(e){$('status').textContent=e.message;$('record').disabled=false;}
 };
-$('copy').onclick=async()=>{try{await navigator.clipboard.writeText(combined());$('status').textContent='Report copied';}catch(e){$('status').textContent='Clipboard unavailable; select the report or download it.';}};
+$('copy').onclick=async()=>{
+  // The modern Clipboard API requires a secure context in most browsers.
+  if(navigator.clipboard?.writeText){
+    try{await navigator.clipboard.writeText(combined());$('status').textContent='Report copied';return;}catch(_){}
+  }
+  // HTTP: select the actual report and attempt the legacy copy command.
+  const selection=window.getSelection();
+  if(selection){
+    const range=document.createRange();
+    range.selectNodeContents($('report'));
+    selection.removeAllRanges();selection.addRange(range);
+    try{if(document.execCommand('copy')){$('status').textContent='Report copied';return;}}catch(_){}
+    $('status').textContent='Report selected. Press Ctrl+C / Cmd+C, or download the report.';
+  }else{$('status').textContent='Clipboard unavailable; download the report.';}
+};
 $('download').onclick=()=>{location.href='/profiler/archive';};
 $('text').onclick=()=>{const url=URL.createObjectURL(new Blob([combined()],{type:'text/markdown'}));const a=document.createElement('a');a.href=url;a.download='pelora-profile-with-browser.md';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
 (async function poll(){await refresh();setTimeout(poll,1000);})();

@@ -9,35 +9,53 @@ import (
 	"time"
 )
 
-func TestAuthenticationAndOrigin(t *testing.T){
-	t.Setenv("PELORA_PROFILER_PASSWORD","test-secret")
-	s,err:=New("test","sqlite",nil);if err!=nil{t.Fatal(err)};defer s.Close()
-	request:=func(method,path string,auth bool,origin string)*httptest.ResponseRecorder{
-		r:=httptest.NewRequest(method,"https://example.com"+path,strings.NewReader("{\"Seconds\":30}"))
-		if auth{r.SetBasicAuth("profiler","test-secret")}
-		if origin!=""{r.Header.Set("Origin",origin);r.Header.Set("X-Pelora-Profiler","1")}
-		w:=httptest.NewRecorder();s.ServeHTTP(w,r);return w
+func TestPublicHTTPAndHTTPS(t *testing.T) {
+	s, err := New("test", "sqlite", nil)
+	if err != nil { t.Fatal(err) }
+	defer s.Close()
+	request := func(method, base, path, origin string, header bool, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, base+path, strings.NewReader(body))
+		r.RemoteAddr = "192.0.2.10:12345"
+		if origin != "" { r.Header.Set("Origin", origin) }
+		if header { r.Header.Set("X-Pelora-Profiler", "1") }
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return w
 	}
-	if w:=request("GET","/profiler/",false,"");w.Code!=401{t.Fatal(w.Code)}
-	bad := httptest.NewRequest("GET", "https://example.com/profiler/", nil)
-	bad.SetBasicAuth("profiler", "incorrect")
-	wrong := httptest.NewRecorder()
-	s.ServeHTTP(wrong, bad)
-	if wrong.Code != http.StatusUnauthorized {
-		t.Fatal("incorrect password accepted", wrong.Code)
+	for _, base := range []string{"http://example.com", "https://example.com"} {
+		if w := request("GET", base, "/profiler/", "", false, ""); w.Code != http.StatusOK ||
+			!strings.Contains(w.Body.String(), "Record profile") || w.Header().Get("WWW-Authenticate") != "" {
+			t.Fatalf("public dashboard on %s: %d", base, w.Code)
+		}
+		if w := request("GET", base, "/profiler/state", "", false, ""); w.Code != http.StatusOK {
+			t.Fatalf("public state on %s: %d", base, w.Code)
+		}
+		if w := request("GET", base, "/profiler/report", "", false, ""); w.Code != http.StatusNotFound {
+			t.Fatalf("missing report on %s: %d", base, w.Code)
+		}
+		if w := request("GET", base, "/profiler/record", "", false, ""); w.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("record GET on %s: %d", base, w.Code)
+		}
+		if w := request("POST", base, "/profiler/record", "https://evil.example", true, "{\"Seconds\":30}"); w.Code != http.StatusForbidden {
+			t.Fatalf("cross-host record on %s: %d", base, w.Code)
+		}
+		if w := request("POST", base, "/profiler/record", base, false, "{\"Seconds\":30}"); w.Code != http.StatusForbidden {
+			t.Fatalf("missing custom header on %s: %d", base, w.Code)
+		}
+		// A rejected duration proves the request reached validation rather than authentication.
+		if w := request("POST", base, "/profiler/record", base, true, "{\"Seconds\":1}"); w.Code != http.StatusBadRequest {
+			t.Fatalf("record validation on %s: %d", base, w.Code)
+		}
 	}
-	for i := 0; i < cap(s.authSlots); i++ { s.authSlots <- struct{}{} }
-	if w := request("GET", "/profiler/", true, ""); w.Code != http.StatusTooManyRequests {
-		t.Fatal("unbounded authentication work", w.Code)
+	// A proxy can terminate HTTPS before forwarding the request over HTTP.
+	if w := request("POST", "http://example.com", "/profiler/record", "https://example.com", true, "{\"Seconds\":1}"); w.Code != http.StatusBadRequest {
+		t.Fatalf("proxied HTTPS validation: %d", w.Code)
 	}
-	for i := 0; i < cap(s.authSlots); i++ { <-s.authSlots }
-	if w:=request("GET","/profiler/",true,"");w.Code!=200||!strings.Contains(w.Body.String(),"Record profile"){t.Fatal(w.Code)}
-	if w:=request("POST","/profiler/record",true,"https://evil.example");w.Code!=403{t.Fatal(w.Code)}
-	if w:=request("GET","/profiler/record",true,"");w.Code!=405{t.Fatal(w.Code)}
-	if w:=request("GET","/profiler/report",true,"");w.Code!=404{t.Fatal(w.Code)}
+	if w := request("POST", "http://example.com", "/profiler/record", "http://example.com", true, "{\"Seconds\":30}"); w.Code != http.StatusOK {
+		t.Fatalf("public HTTP recording: %d", w.Code)
+	}
 }
 func TestProfileCaptureAndReport(t *testing.T){
-	t.Setenv("PELORA_PROFILER_PASSWORD","test-secret")
 	s,err:=New("test","sqlite",nil);if err!=nil{t.Fatal(err)};defer s.Close()
 	st,err:=s.exchange(context.Background(),command{action:"record",seconds:1});if err!=nil||!st.Busy{t.Fatal(st,err)}
 	st,err=s.exchange(context.Background(),command{action:"record",seconds:1});if err!=nil||st.Error==""{t.Fatal("overlapping capture accepted")}
@@ -59,11 +77,3 @@ func TestRoutesDoNotLeakParameters(t *testing.T){
 }
 var _ http.Handler = (*Service)(nil)
 
-func TestRejectOverlongPassword(t *testing.T) {
-	t.Setenv("PELORA_PROFILER_PASSWORD", strings.Repeat("x", 73))
-	s, err := New("test", "sqlite", nil)
-	if err == nil {
-		s.Close()
-		t.Fatal("accepted password beyond bcrypt's 72-byte limit")
-	}
-}

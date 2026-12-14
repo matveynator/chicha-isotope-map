@@ -5,18 +5,14 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
@@ -29,7 +25,6 @@ import (
 	_ "embed"
 
 	"github.com/google/pprof/profile"
-	"golang.org/x/crypto/bcrypt"
 )
 
 //go:embed dashboard.html
@@ -39,8 +34,6 @@ const profileLimit = 8 << 20
 const retention = 10 * time.Minute
 
 type Service struct {
-	passwordHash []byte
-	authSlots chan struct{}
 	version, driver string
 	db *sql.DB
 	commands chan command
@@ -83,23 +76,11 @@ var latencyBounds = [...]time.Duration{
 	time.Second, 2*time.Second, 5*time.Second, 15*time.Second,
 }
 
+// New starts the diagnostic owner. The caller must explicitly enable the public
+// profiler; there is no password or transport restriction on its endpoints.
 func New(version, driver string, db *sql.DB) (*Service, error) {
-	password := os.Getenv("PELORA_PROFILER_PASSWORD")
-	if password == "" {
-		var secret [24]byte
-		if _, err := rand.Read(secret[:]); err != nil { return nil, err }
-		password = hex.EncodeToString(secret[:])
-		log.Printf("Profiler enabled: /profiler/ username=profiler password=%s (keep this log private)", password)
-	} else {
-		log.Print("Profiler enabled: /profiler/ username=profiler (password from PELORA_PROFILER_PASSWORD)")
-	}
-	// Bcrypt salts each verifier and deliberately makes password guessing expensive.
-	// Reject overlong passwords rather than silently truncating them.
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-	if err != nil {
-		return nil, fmt.Errorf("profiler password: %w", err)
-	}
-	s := &Service{passwordHash: hash, authSlots: make(chan struct{}, 2), version:version, driver:driver, db:db,
+	log.Print("WARNING: Profiler enabled at /profiler/ (public access, no authentication). Disable --profiler after testing.")
+	s := &Service{version:version, driver:driver, db:db,
 		commands:make(chan command), timings:make(chan observation, 2048), stop:make(chan struct{}), done:make(chan struct{})}
 	go s.run()
 	return s,nil
@@ -233,35 +214,11 @@ func percentile(st *routeStats,p uint64)string{
 	return "-"
 }
 
-func (s *Service) authorized(w http.ResponseWriter,r *http.Request)bool{
-	host,_,_:=net.SplitHostPort(r.RemoteAddr)
-	if r.TLS==nil && !net.ParseIP(host).IsLoopback(){http.Error(w,"Profiler requires HTTPS or direct loopback HTTP",http.StatusForbidden);return false}
-	user,password,ok:=r.BasicAuth()
-	valid := false
-	if ok && user == "profiler" && len(password) <= 72 {
-		// Limit concurrent expensive password checks on the public-facing endpoint.
-		select {
-		case s.authSlots <- struct{}{}:
-			valid = bcrypt.CompareHashAndPassword(s.passwordHash, []byte(password)) == nil
-			<-s.authSlots
-		default:
-			w.Header().Set("Retry-After", "1")
-			http.Error(w, "Profiler authentication busy", http.StatusTooManyRequests)
-			return false
-		}
-	}
-	if !valid {
-		w.Header().Set("WWW-Authenticate", "Basic realm=\"Pelora profiler\", charset=\"UTF-8\"")
-		http.Error(w,"Profiler authentication required",http.StatusUnauthorized);return false
-	}
-	return true
-}
 func (s *Service) ServeHTTP(w http.ResponseWriter,r *http.Request){
 	w.Header().Set("Cache-Control","no-store")
 	w.Header().Set("X-Content-Type-Options","nosniff")
 	w.Header().Set("X-Frame-Options","DENY")
 	w.Header().Set("Referrer-Policy","no-referrer")
-	if !s.authorized(w,r){return}
 	switch r.URL.Path {
 	case "/profiler/":
 		if r.Method!=http.MethodGet{http.Error(w,"Method not allowed",405);return}
@@ -271,7 +228,9 @@ func (s *Service) ServeHTTP(w http.ResponseWriter,r *http.Request){
 	case "/profiler/record":
 		if r.Method!=http.MethodPost{http.Error(w,"Method not allowed",405);return}
 		origin,err:=url.Parse(r.Header.Get("Origin"))
-		if err!=nil || origin.Host!=r.Host || r.Header.Get("X-Pelora-Profiler")!="1" || (r.TLS!=nil && origin.Scheme!="https") || (r.TLS==nil && origin.Scheme!="http"){
+		// Accept HTTP and HTTPS, including TLS termination at a reverse proxy.
+		// Keep the host and custom-header check to prevent cross-site browser POSTs.
+		if err!=nil || !strings.EqualFold(origin.Host,r.Host) || r.Header.Get("X-Pelora-Profiler")!="1" || (origin.Scheme!="http" && origin.Scheme!="https"){
 			http.Error(w,"Invalid origin",403);return
 		}
 		var req struct{Seconds int; Trace bool}
