@@ -243,7 +243,7 @@ func interpolateRaster(samples string, row, column float64, width, height int) E
 		if weights[index] == 0 {
 			continue
 		}
-		height := int(int16(uint16(samples[offset*2])<<8 | uint16(samples[offset*2+1])))
+		height := int(int16(uint16(samples[offset*2])<<8 | uint16(samples[offset*2+1]))) // #nosec G115 -- use the signed HGT sample's exact bit representation.
 		if height == -32768 {
 			return Elevation{}
 		}

@@ -26,7 +26,8 @@ type AircraftRevision struct {
 // and high-water ID detect new and deleted points even after interrupted imports.
 func (db *Database) AircraftTrackRevision(ctx context.Context, track string) (AircraftRevision, error) {
 	var revision AircraftRevision
-	query := "SELECT COUNT(*),COALESCE(MAX(id),0),COALESCE(SUM(id % 2147483647),0) FROM markers WHERE zoom=0 AND trackID=" + placeholder(db.Driver, 1)
+	query := formatSQL("SELECT COUNT(*),COALESCE(MAX(id),0),COALESCE(SUM(id %% 2147483647),0) FROM markers WHERE zoom=0 AND trackID=%s",
+		placeholder(db.Driver, 1))
 	err := db.withSerializedConnectionFor(ctx, WorkloadEnvironment, func(boundary context.Context, connection *sql.DB) error {
 		return connection.QueryRowContext(boundary, query, track).Scan(&revision.Count, &revision.LastID, &revision.IDSum)
 	})
@@ -77,11 +78,11 @@ func (db *Database) SaveAircraftClassification(ctx context.Context, track string
 
 func (db *Database) DirtyAircraftTracks(ctx context.Context, after string, limit int) ([]string, error) {
 	next := newPlaceholderGenerator(db.Driver)
-	query := "SELECT inputs.record_key FROM environment_records inputs LEFT JOIN environment_records reviewed" +
-		" ON reviewed.kind='aircraft-reviewed-inputs-v1' AND reviewed.record_key=inputs.record_key" +
-		" WHERE inputs.kind='aircraft-inputs-v1' AND inputs.record_key>" + next() +
-		" AND (reviewed.payload IS NULL OR reviewed.payload <> inputs.payload)" +
-		" ORDER BY inputs.record_key LIMIT " + next()
+	query := formatSQL(`SELECT inputs.record_key FROM environment_records inputs LEFT JOIN environment_records reviewed
+ON reviewed.kind='aircraft-reviewed-inputs-v1' AND reviewed.record_key=inputs.record_key
+WHERE inputs.kind='aircraft-inputs-v1' AND inputs.record_key>%s
+AND (reviewed.payload IS NULL OR reviewed.payload <> inputs.payload)
+ORDER BY inputs.record_key LIMIT %s`, next(), next())
 	if db.Driver == "clickhouse" {
 		query = "SELECT inputs.record_key FROM" +
 			" (SELECT record_key,argMax(payload,version) AS payload FROM environment_records WHERE kind='aircraft-inputs-v1' GROUP BY record_key) inputs LEFT JOIN" +
@@ -147,8 +148,8 @@ func (db *Database) AircraftSamples(ctx context.Context, track string, after, th
 		defer func() { count("aircraft/json-bytes-decoded", decoded) }()
 	}
 	next := newPlaceholderGenerator(db.Driver)
-	query := "SELECT id,COALESCE(original_metadata,'') FROM markers WHERE zoom=0 AND trackID=" + next() +
-		" AND id>" + next() + " AND id<=" + next() + " ORDER BY id LIMIT 128"
+	query := formatSQL(`SELECT id,COALESCE(original_metadata,'') FROM markers WHERE zoom=0 AND trackID=%s
+AND id>%s AND id<=%s ORDER BY id LIMIT 128`, next(), next(), next())
 	var page []aircraftRow
 	err := db.withSerializedConnectionFor(ctx, WorkloadEnvironment, func(boundary context.Context, connection *sql.DB) error {
 		rows, err := connection.QueryContext(boundary, query, track, after, through)

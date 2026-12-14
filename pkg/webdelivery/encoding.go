@@ -345,7 +345,7 @@ func (stream *EventStream) SendMarker(payload []byte) error {
 					_ = stream.Finish()
 					return errors.New("marker stream prefix changed")
 				}
-				profiler.Count(stream.diagnostics, "sse/resumed-markers", uint64(stream.resumeCount))
+				profiler.Count(stream.diagnostics, "sse/resumed-markers", uint64(stream.resumeCount)) // #nosec G115 -- the parsed resume count is bounded to 1–100000.
 			}
 			return nil
 		}
