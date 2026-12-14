@@ -657,6 +657,70 @@ try {
   })()`);
   assert.deepEqual(cacheOverflow, {activeRetained:true, oldestEvicted:true, latestRetained:true});
 
+  await run(`(() => {
+    const subscriptions = [];
+    const requests = [];
+    const originalEventSource = window.EventSource;
+    const params = new URLSearchParams({
+      zoom:'13', minLat:'40', maxLat:'41', minLon:'10', maxLon:'11', dateFrom:'1770000000', realtime:'0'
+    });
+    const key = markerDownloadKey(parseMarkerStreamQueryParams(params, 'ped'));
+    window.EventSource = function(url, options) {
+      if (!url.includes('dateFrom=1770000000')) return new originalEventSource(url, options);
+      const source = new EventTarget();
+      source.close = () => {};
+      requests.push({url, source});
+      return source;
+    };
+    window.oversizeStreamTest = {
+      requests, subscriptions,
+      get download() { return markerDownloads.get(key); },
+      start() {
+        const subscription = {markers: [], done: false};
+        subscriptions.push(subscription);
+        startMarkerLayerStream('ped', params, 'oversize-test', {
+          onMarker: marker => subscription.markers.push(marker.id),
+          onDone: () => { subscription.done = true; },
+          onError: () => { subscription.done = 'error'; }
+        });
+      },
+      send(request, id, padding = '') {
+        const marker = {id, lat:40.5, lon:10.5, padding};
+        requests[request].source.dispatchEvent(new MessageEvent('markers', {
+          data:JSON.stringify([marker]), lastEventId:id + '.' + 'a'.repeat(64)
+        }));
+      },
+      finish(request) {
+        requests[request].source.dispatchEvent(new MessageEvent('done', {data:'end'}));
+      },
+      restore() { window.EventSource = originalEventSource; }
+    };
+    oversizeStreamTest.start();
+  })()`);
+  try {
+    await until('oversizeStreamTest.requests.length === 1', 'The large marker stream did not start');
+    await run(`oversizeStreamTest.send(0, 1);
+      oversizeStreamTest.send(0, 2, 'x'.repeat(markerCacheMaxResponseBytes))`);
+    assert.equal(await run('oversizeStreamTest.download.cacheable'), false, 'The fixture did not exceed the cache limit');
+    await run('oversizeStreamTest.start()');
+    await until('oversizeStreamTest.requests.length === 2',
+      'A second viewport reused a stream whose prefix was discarded', 5000);
+    assert.equal(await run("new URL(oversizeStreamTest.requests[1].url, location.href).searchParams.has('resume')"), false);
+    const subscriptions = await run(`(() => {
+      oversizeStreamTest.send(0, 3);
+      oversizeStreamTest.finish(0);
+      for (const id of [1, 2, 3]) oversizeStreamTest.send(1, id);
+      oversizeStreamTest.finish(1);
+      return oversizeStreamTest.subscriptions;
+    })()`);
+    assert.deepEqual(subscriptions, [
+      {markers:[1, 2, 3], done:true},
+      {markers:[1, 2, 3], done:true}
+    ], 'Each viewport must receive the complete stream');
+  } finally {
+    await run('oversizeStreamTest.restore()');
+  }
+
   const views = await run(`(() => {
     const scene = testCesiumScene;
     const footprint = (lon, lat, height, heading, pitch) => {

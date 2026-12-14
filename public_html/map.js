@@ -6829,7 +6829,7 @@ function startMarkerLayerStream(layerName, params, viewKey, handlers, refreshCac
         resolve(true);
         return;
       }
-      if (!download || download.state === 'failed' || (download.state === 'ready' && !download.cursor)) {
+      if (!download || !download.cacheable || download.state === 'failed' || (download.state === 'ready' && !download.cursor)) {
         download = {
           key, query: streamQuery, scope: markerCacheScope(streamQuery), params: streamParams, endpoint,
           state: 'queued', markers: new Map(), listeners: new Set(), cacheable: true,
@@ -6959,7 +6959,7 @@ function startMarkerLayerStream(layerName, params, viewKey, handlers, refreshCac
         const uncovered = missing.flatMap(bounds => markerCoverageIntersections(bounds, coverage));
         if (!uncovered.length) continue;
         let download = markerDownloads.get(entry.key);
-        if (!download) {
+        if (!download?.cacheable) {
           const streamParams = new URLSearchParams(params);
           for (const field of ['minLat', 'minLon', 'maxLat', 'maxLon', 'visibleMinLat', 'visibleMinLon', 'visibleMaxLat', 'visibleMaxLon']) {
             streamParams.set(field, entry.query[field]);
