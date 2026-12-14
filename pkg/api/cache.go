@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/matveynator/chicha-isotope-map/pkg/profiler"
 )
 
 var (
@@ -135,14 +137,20 @@ func (c *ResponseCache) loop() {
 		case req := <-c.requests:
 			now := c.now()
 			if entry, ok := store[req.key]; ok && now.Before(entry.expires) {
+				profiler.Count(req.ctx,"api/cache-hit",1)
 				req.reply <- cacheResponse{data: entry.data}
 				continue
 			}
+			profiler.Count(req.ctx,"api/cache-miss",1)
+			if _,ok:=store[req.key];ok{profiler.Count(req.ctx,"api/cache-expired",1)}
 			if req.loader == nil {
 				req.reply <- cacheResponse{err: errNoLoader}
 				continue
 			}
+			var started time.Time
+			if profiler.Enabled(req.ctx){started=time.Now()}
 			data, err := req.loader(req.ctx)
+			if !started.IsZero(){profiler.Stage(req.ctx,"api/cache-load",started,time.Since(started))}
 			entryTTL := c.ttl
 			if req.ttl > 0 {
 				entryTTL = req.ttl

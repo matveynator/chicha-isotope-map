@@ -732,7 +732,7 @@ function openProfiledEventSource(endpoint, params) {
   const firstMarker=()=>{if(!first){first=true;window.peloraProfilerEvent('sse-first-message',{id,elapsedMS:Math.round(performance.now()-started)});}};
   source.addEventListener('message',firstMarker);
   source.addEventListener('markers',firstMarker);
-  source.addEventListener('done',()=>{finished=true;});
+  source.addEventListener('done',event=>{finished=event.data==='end';if(!finished)failed=true;});
   source.addEventListener('error',()=>{failed=true;});
   const close=source.close.bind(source);
   source.close=()=>{

@@ -95,8 +95,8 @@ func TestProfileCaptureAndReport(t *testing.T) {
 	names:=make(map[string]bool)
 	for _,file:=range z.File{names[file.Name]=true}
 	if err:=z.Close();err!=nil{t.Fatal(err)}
-	if !names["report.md"]||!names["cpu.pprof"]{t.Fatal("missing archive files")}
-	for _,path:=range []string{"/profiler/report","/profiler/archive"}{
+	if !names["report.md"]||!names["cpu.pprof"]||!names["summary.md"]||!names["requests.json"]||!names["system.json"]{t.Fatal("missing archive files")}
+	for _,path:=range []string{"/profiler/report","/profiler/summary","/profiler/requests","/profiler/archive"}{
 		w:=httptest.NewRecorder()
 		s.ServeHTTP(w,httptest.NewRequest("GET","http://example.com"+path,nil))
 		if w.Code!=http.StatusOK||w.Body.Len()==0{t.Fatal("missing download",path,w.Code)}
@@ -119,3 +119,36 @@ func TestRoutesDoNotLeakParameters(t *testing.T){
 }
 var _ http.Handler = (*Service)(nil)
 
+
+func TestObservedHTTPAndCounters(t *testing.T) {
+	s,err:=New("test","sqlite",nil)
+	if err!=nil{t.Fatal(err)}
+	defer s.Close()
+	handler:=s.Observe(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+		Count(r.Context(),"dem/tile-hit",1)
+		Count(r.Context(),"dem/tile-miss",3)
+		w.Header().Set("Content-Encoding","identity")
+		if _,err:=w.Write([]byte("abcd"));err!=nil{t.Error(err)}
+		if err:=http.NewResponseController(w).Flush();err!=nil{t.Error(err)}
+	}))
+	w:=httptest.NewRecorder()
+	handler.ServeHTTP(w,httptest.NewRequest("GET","http://example.com/static/Cesium.js?secret=hidden",nil))
+	if w.Code!=http.StatusOK||w.Body.String()!="abcd"||w.Header().Get("Server-Timing")==""{t.Fatal(w.Code,w.Body.String())}
+	routes:=make(map[string]*routeStats)
+	var samples []requestSample
+	var omitted uint64
+	// Test the deterministic formatting and request accounting independently
+	// of the owner goroutine consuming the live observation queue.
+	addObservation(routes,&samples,&omitted,observation{route:"counter:dem/tile-hit",value:1})
+	addObservation(routes,&samples,&omitted,observation{route:"counter:dem/tile-miss",value:3})
+	addObservation(routes,&samples,&omitted,observation{route:"/static/*",value:4,elapsed:time.Millisecond,request:&requestSample{Asset:"Cesium.js",Bytes:4,Status:200}})
+	report:=formatDiagnostics(routes,samples,omitted)
+	if !strings.Contains(report,"25.0% hits")||!strings.Contains(report,"Cesium.js")||!strings.Contains(report,"4 bytes"){t.Fatal(report)}
+	if safeAsset("/s/private-id")!=""||safeAsset("/static/a|b")!=""||validRequestID("bad\nheader"){t.Fatal("unsafe labels")}
+	if !strings.Contains(aiSummary("# Pelora performance report\nVersion: test\n",routes,samples,0),"Inclusive CPU costs overlap"){t.Fatal("missing AI interpretation")}
+}
+func TestObservationWindow(t *testing.T){
+	start:=time.Now();end:=start.Add(time.Second)
+	if !inObservationWindow(observation{start:start,elapsed:time.Second},start,end){t.Fatal("valid event excluded")}
+	if inObservationWindow(observation{start:start,elapsed:2*time.Second},start,end){t.Fatal("late event included")}
+}

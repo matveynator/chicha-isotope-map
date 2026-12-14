@@ -36,7 +36,7 @@ const profileLimit = 8 << 20
 
 type Service struct {
 	directory string
-	version, driver string
+	version, driver, model string
 	db *sql.DB
 	commands chan command
 	timings chan observation
@@ -73,6 +73,7 @@ type observation struct {
 }
 type routeStats struct {
 	count uint64
+	cancelled, failed uint64
 	value uint64
 	total, maximum time.Duration
 	bins [13]uint64
@@ -85,7 +86,7 @@ var latencyBounds = [...]time.Duration{
 
 // New starts the diagnostic owner. The caller must explicitly enable the public
 // profiler; there is no password or transport restriction on its endpoints.
-func New(version, driver string, db *sql.DB) (*Service, error) {
+func New(version, driver string, db *sql.DB, model ...string) (*Service, error) {
 	// Use a private, process-specific directory to avoid symlink races or deleting
 	// another Pelora instance's recordings. Windows has no standard /tmp.
 	parent := "/tmp"
@@ -95,6 +96,7 @@ func New(version, driver string, db *sql.DB) (*Service, error) {
 	log.Printf("WARNING: Profiler enabled at /profiler/ (public access, no authentication); recordings: %s. Disable --profiler after testing.", directory)
 	s := &Service{directory:directory, version:version, driver:driver, db:db,
 		commands:make(chan command), timings:make(chan observation, 2048), stop:make(chan struct{}), done:make(chan struct{})}
+	if len(model)>0{s.model=model[0]}
 	go s.run()
 	return s,nil
 }
@@ -157,18 +159,18 @@ func (s *Service) run() {
 			}
 			c.reply <- current
 		case event := <-s.timings:
-			if !current.Busy || event.start.Before(current.Started) { continue }
+			if !current.Busy || !inObservationWindow(event,current.Started,current.Started.Add(time.Duration(current.Seconds)*time.Second)) { continue }
 			addObservation(routes,&requests,&omitted,event)
 
 		case result := <-finished:
 			// Include observations already queued before the recording completed.
 			for n:=len(s.timings); n>0; n-- {
 				event:=<-s.timings
-				if event.start.Before(current.Started) || event.start.Add(event.elapsed).After(result.Finished) { continue }
+				if !inObservationWindow(event,current.Started,current.Started.Add(time.Duration(current.Seconds)*time.Second)) { continue }
 				addObservation(routes,&requests,&omitted,event)
 			}
 			result.Requests=requests
-			result.Text += formatRoutes(routes)+formatDiagnostics(routes,requests,omitted)+aiGuide
+			result.Text += fmt.Sprintf("\nHTTP/counter observation window: %s to %s (requested interval; profile setup/teardown may differ).\n",current.Started.UTC().Format(time.RFC3339Nano),current.Started.Add(time.Duration(current.Seconds)*time.Second).UTC().Format(time.RFC3339Nano))+formatRoutes(routes)+formatDiagnostics(routes,requests,omitted)+aiGuide
 			result.Summary=aiSummary(result.Text,routes,requests,omitted)
 			current.Busy=false
 			current.Error=result.Error
@@ -240,7 +242,7 @@ func Stage(ctx context.Context,name string,start time.Time,elapsed time.Duration
 	switch name{
 	case "markers/first-send","markers/sql-query","markers/sql-first-row","markers/sql-first-page","markers/cards",
 		"filtered/first-send","filtered/sql-query","filtered/sql-first-row","filtered/sql-first-page","filtered/cards",
-		"dem/queue","dem/render","dem/raster-load","sse/flush","sse/gzip-flush","sse/transport-flush":
+		"dem/queue","dem/render","dem/raster-load","sse/flush","sse/gzip-flush","sse/transport-flush","api/cache-load":
 	default:return
 	}
 	select{case s.timings<-observation{route:"stage:"+name,start:start,elapsed:elapsed}:default:}
@@ -441,7 +443,7 @@ func (s *Service) capture(start time.Time,duration time.Duration,tracing bool,di
 	fmt.Fprintf(&b,"# Pelora performance report\n\nVersion: %s\nGo: %s\nPlatform: %s/%s\nDatabase: %s\nCPU count: %d\nGOMAXPROCS: %d\nStarted: %s\nRequested seconds: %.0f\n",s.version,runtime.Version(),runtime.GOOS,runtime.GOARCH,s.driver,runtime.NumCPU(),runtime.GOMAXPROCS(0),start.UTC().Format(time.RFC3339),duration.Seconds())
 	buildRevision:="unknown (build metadata unavailable)"
 	if info,ok:=debug.ReadBuildInfo();ok{for _,v:=range info.Settings{if v.Key=="vcs.revision"{buildRevision=v.Value};if v.Key=="vcs.modified"{fmt.Fprintf(&b,"%s: %s\n",v.Key,v.Value)}}}
-	fmt.Fprintf(&b,"Git revision: %s\n",buildRevision)
+	fmt.Fprintf(&b,"Git revision: %s\nDEM model: %s\n",buildRevision,s.model)
 	fmt.Fprintf(&b,"\n## Runtime snapshots (DB wait and GC counters are cumulative)\nBefore: %s\n",s.runtimeSnapshot())
 	before:=make(map[string][]byte)
 	for _,name:=range []string{"allocs","block","mutex"}{if data,err:=snapshot(name);err==nil{before[name]=data}}
@@ -503,6 +505,7 @@ recording:
 	if traceFile!=nil{if err:=traceFile.finish(root,"runtime.trace");err!=nil{fmt.Fprintf(&b,"Trace omitted: %v\n",err)}}
 	if data,err:=root.ReadFile("cpu.pprof");err==nil{
 		b.WriteString(analyze("cpu",data))
+		b.WriteString(cpuUtilization(data,r.Finished.Sub(start)))
 		if graph,err:=flameData(data);err==nil{if err=root.WriteFile("flame.json",graph,0600);err!=nil{fmt.Fprintf(&b,"Flame graph storage failed: %v\n",err)}}
 	}
 	for _,name:=range []string{"heap","allocs","goroutine","block","mutex","threadcreate"}{
@@ -561,7 +564,7 @@ func analyze(name string,data []byte)string{
 		b.WriteString("| Function | Self | Inclusive | Inclusive % | Source |\n|---|---:|---:|---:|---|\n")
 		for _,c:=range ordered[:min(40,len(ordered))]{
 			percent:=0.0;if total>0{percent=100*float64(c.total)/float64(total)}
-			fmt.Fprintf(&b,"| %s | %d | %d | %.2f | %s:%d |\n",c.name,c.self,c.total,percent,c.file,c.line)
+			fmt.Fprintf(&b,"| %s | %s | %s | %.2f | %s:%d |\n",c.name,humanCost(c.self,unit),humanCost(c.total,unit),percent,c.file,c.line)
 		}
 	}
 	keys:=make([]string,0,len(stacks));for k:=range stacks{keys=append(keys,k)}

@@ -10126,7 +10126,7 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 		rootHandler = analyticsService.Middleware(rootHandler)
 	}
 	if *profilerEnabled {
-		diagnostics, err := profiler.New(resolveDisplayVersion(), *dbType, db.DB)
+		diagnostics, err := profiler.New(resolveDisplayVersion(), *dbType, db.DB, string(config.DEMModel))
 		if err != nil {
 			log.Fatalf("profiler: %v", err)
 		}
