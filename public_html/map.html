@@ -249,6 +249,7 @@
       // Desktop-native upload is available only where the backend can open a native file picker.
       window.desktopNativeUpload = {{if .DesktopNativeUpload}}true{{else}}false{{end}};
       // Desktop mode unlocks a compact admin panel and first-run setup modal.
+      window.peloraProfilerEnabled = {{if .ProfilerEnabled}}true{{else}}false{{end}};
       window.desktopWebViewMode = {{if .DesktopWebView}}true{{else}}false{{end}};
     </script>
 
@@ -356,7 +357,7 @@
     {{if .DesktopWebView}}
       <div id="desktopStatusLine" aria-live="polite"></div>
     {{end}}
-    <div id="mapCacheStatus" aria-live="polite"></div>
+    <div id="mapCacheStatus" aria-live="polite">{{if .ProfilerEnabled}}<a class="profiler-link" href="/profiler/" target="_blank" rel="noopener">Profiler</a>{{end}}</div>
     <div id="mapCacheResetConfirmModal" aria-hidden="true">
       <div id="mapCacheResetConfirmCard" role="dialog" aria-modal="true" aria-labelledby="mapCacheResetConfirmTitle">
         <h3 id="mapCacheResetConfirmTitle" class="map-cache-reset-title">Reset offline cache?</h3>
@@ -452,6 +453,7 @@
     <span>{{translate .Lang "download_track_cim"}}</span>
   </button>
   <div class="mobile-dock-panel" aria-live="polite"></div>
+  {{if .ProfilerEnabled}}<a class="profiler-mobile-link" href="/profiler/" target="_blank" rel="noopener">Profiler</a>{{end}}
 </div>
 
 <!-- QR Modal -->

@@ -2,6 +2,7 @@ package webdelivery
 
 import (
 	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/matveynator/chicha-isotope-map/pkg/profiler"
 )
 
 // Encoding negotiates gzip and identity, preferring gzip on a tie.
@@ -88,6 +91,8 @@ func WriteText(writer http.ResponseWriter, request *http.Request, contentType st
 // EventStream belongs to the handler goroutine. A write deadline limits a
 // stalled transport, while SQL and idle time between events use their own lifecycle.
 type EventStream struct {
+	diagnostics context.Context
+	rawBytes uint64
 	writer         http.ResponseWriter
 	controller     *http.ResponseController
 	compressed     *gzip.Writer
@@ -113,6 +118,7 @@ func OpenEventStream(writer http.ResponseWriter, request *http.Request) (*EventS
 		writer: writer, controller: http.NewResponseController(writer),
 		batchMarkers: request.URL.Query().Get("batch") == "1",
 	}
+	if profiler.Enabled(request.Context()){stream.diagnostics=request.Context()}
 	if encoding == "gzip" {
 		writer.Header().Set("Content-Encoding", "gzip")
 		stream.compressed, _ = gzip.NewWriterLevel(writer, gzip.BestSpeed)
@@ -165,14 +171,17 @@ func (stream *EventStream) writeEvent(event, payload string) error {
 		destination = stream.compressed
 	}
 	if event != "" {
-		_, err := fmt.Fprintf(destination, "event: %s\ndata: %s\n\n", event, payload)
+		n, err := fmt.Fprintf(destination, "event: %s\ndata: %s\n\n", event, payload)
+		if stream.diagnostics!=nil&&n>0{stream.rawBytes+=uint64(n)}
 		return err
 	}
-	_, err := fmt.Fprintf(destination, "data: %s\n\n", payload)
+	n, err := fmt.Fprintf(destination, "data: %s\n\n", payload)
+	if stream.diagnostics!=nil&&n>0{stream.rawBytes+=uint64(n)}
 	return err
 }
 
 func (stream *EventStream) Flush() error {
+	if stream.diagnostics!=nil{started:=time.Now();defer func(){profiler.Stage(stream.diagnostics,"sse/flush",started,time.Since(started));profiler.Count(stream.diagnostics,"sse/raw-bytes",stream.rawBytes);stream.rawBytes=0}()}
 	stream.Stop()
 	stream.pendingMarkers = 0
 	stream.pendingBytes = 0
@@ -182,14 +191,16 @@ func (stream *EventStream) Flush() error {
 		return err
 	}
 	if stream.compressed != nil {
-		if err := stream.compressed.Flush(); err != nil {
+		if stream.diagnostics!=nil{started:=time.Now();err:=stream.compressed.Flush();profiler.Stage(stream.diagnostics,"sse/gzip-flush",started,time.Since(started));if err!=nil{return err}}else if err := stream.compressed.Flush(); err != nil {
 			return err
 		}
 	}
+	if stream.diagnostics!=nil{started:=time.Now();defer func(){profiler.Stage(stream.diagnostics,"sse/transport-flush",started,time.Since(started))}()}
 	return stream.controller.Flush()
 }
 
 func (stream *EventStream) Finish() error {
+	if stream.diagnostics!=nil{defer func(){profiler.Count(stream.diagnostics,"sse/raw-bytes",stream.rawBytes);stream.rawBytes=0}()}
 	stream.beginWrite()
 	defer stream.endWrite()
 	if err := stream.writeMarkerBatch(); err != nil {

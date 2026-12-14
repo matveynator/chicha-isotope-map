@@ -63,6 +63,7 @@ import (
 	"github.com/matveynator/chicha-isotope-map/pkg/importhttp"
 	"github.com/matveynator/chicha-isotope-map/pkg/jsonarchive"
 	"github.com/matveynator/chicha-isotope-map/pkg/logger"
+	"github.com/matveynator/chicha-isotope-map/pkg/profiler"
 	"github.com/matveynator/chicha-isotope-map/pkg/qrlogoext"
 	"github.com/matveynator/chicha-isotope-map/pkg/radeximport"
 	safecastrealtime "github.com/matveynator/chicha-isotope-map/pkg/safecast-realtime"
@@ -109,6 +110,7 @@ var dbPath = flag.String("db-path", "", "Filesystem path for chai/sqlite databas
 var dbConn = flag.String("db-conn", "", "Connection URI for network databases.\n  PostgreSQL: postgres://user:pass@host:5432/<database>?sslmode=verify-full\n  ClickHouse: clickhouse://user:pass@host:9000/<database>?secure=true")
 var port = flag.Int("port", 8765, "Port for running the HTTP server when not using -domain.")
 var version = flag.Bool("version", false, "Show the application version")
+var profilerEnabled = flag.Bool("profiler", false, "Enable the public web performance profiler (no authentication; temporary diagnostics only)")
 var defaultLat = flag.Float64("default-lat", 44.08832, "Default map latitude")
 var defaultLon = flag.Float64("default-lon", 42.97577, "Default map longitude")
 var defaultZoom = flag.Int("default-zoom", 11, "Default map zoom")
@@ -187,7 +189,7 @@ const (
 )
 
 var cliUsageSections = []usageSection{
-	{Key: cliSectionGeneral, Flags: []string{"version", "domain", "port", "desktop", "install", "uninstall", "setup"}},
+	{Key: cliSectionGeneral, Flags: []string{"version", "domain", "port", "desktop", "install", "uninstall", "setup", "profiler"}},
 	{Key: cliSectionDatabase, Flags: []string{"db-type", "db-path", "db-conn"}},
 	{Key: cliSectionAppearance, Flags: []string{"default-lat", "default-lon", "default-zoom", "default-layer", "osm-vector-light-style-url", "osm-vector-dark-style-url", "auto-locate-default", "support-email", "logo-path", "logo-link"}},
 	{Key: cliSectionPlugins, Flags: []string{"safecast-realtime", "safecast-realtime-default", "dem"}},
@@ -7381,6 +7383,7 @@ func mapHandler(w http.ResponseWriter, r *http.Request) {
 		Version             string
 		DisplayDomain       string
 		AssetBase           string
+		ProfilerEnabled     bool
 		PreloadGlobe        bool
 		Lang                string
 		DefaultLat          float64
@@ -7409,6 +7412,7 @@ func mapHandler(w http.ResponseWriter, r *http.Request) {
 		Version:             displayVersion,
 		DisplayDomain:       displayDomain,
 		AssetBase:           embeddedWebAssets.Base(),
+		ProfilerEnabled:     *profilerEnabled,
 		PreloadGlobe:        strings.EqualFold(r.URL.Query().Get("view"), "3d"),
 		Lang:                lang,
 		DefaultLat:          *defaultLat,
@@ -7992,6 +7996,22 @@ func streamFilteredMarkersWebSocket(store *database.Database, connection *websoc
 
 // The filtered query and its event ordering are shared by both transports.
 func streamFilteredMarkers(boundary context.Context, store *database.Database, query url.Values, geoid markerGeoid, send func(environmentMessage) error, transfer *webdelivery.EventStream) {
+	started := time.Now()
+	var cardTiming chan database.MarkerCardTiming
+	firstSent := false
+	if profiler.Enabled(boundary) {
+		cardTiming = make(chan database.MarkerCardTiming, 1)
+		defer func() {
+			select {
+			case sample := <-cardTiming:
+				profiler.Stage(boundary, "filtered/sql-query", started, sample.Query)
+				profiler.Stage(boundary, "filtered/sql-first-row", started, sample.FirstRow)
+				profiler.Stage(boundary, "filtered/sql-first-page", started, sample.Page)
+				profiler.Stage(boundary, "filtered/cards", started, sample.Cards)
+			default:
+			}
+		}()
+	}
 	zoom := parseMarkerStreamZoom(query.Get("zoom"))
 	minLat, _ := strconv.ParseFloat(query.Get("minLat"), 64)
 	minLon, _ := strconv.ParseFloat(query.Get("minLon"), 64)
@@ -8021,7 +8041,7 @@ func streamFilteredMarkers(boundary context.Context, store *database.Database, q
 			layerZoom = 0
 		}
 		markers, failures = store.StreamMarkerCards(
-			boundary, "", layerZoom, database.Bounds{MinLat: minLat, MinLon: minLon, MaxLat: maxLat, MaxLon: maxLon}, ranges, aircraft)
+			boundary, "", layerZoom, database.Bounds{MinLat: minLat, MinLon: minLon, MaxLat: maxLat, MaxLon: maxLon}, ranges, aircraft, cardTiming)
 		markers, summaries = summarizeMarkerStream(boundary, markers, parseMarkerStreamVisibleBounds(query), dateFrom, dateTo)
 		if !detailedFlight {
 			markers = aggregateMarkerCells(boundary, markers, nil, zoom, spatial && aircraft == database.AircraftInclude)
@@ -8057,6 +8077,10 @@ func streamFilteredMarkers(boundary context.Context, store *database.Database, q
 			}
 			if err := send(environmentMessage{Event: "marker", Marker: &marker}); err != nil {
 				return
+			}
+			if cardTiming != nil && !firstSent {
+				firstSent = true
+				profiler.Stage(boundary, "filtered/first-send", started, time.Since(started))
 			}
 		}
 	}
@@ -8556,7 +8580,7 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 		}
 	}
 	var cardTiming chan database.MarkerCardTiming
-	if q.Get("perf") == "1" {
+	if q.Get("perf") == "1" || profiler.Enabled(r.Context()) {
 		cardTiming = make(chan database.MarkerCardTiming, 1)
 		w.Header().Add("Trailer", "Server-Timing")
 	}
@@ -8730,6 +8754,7 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 		}
 		if cardTiming != nil && firstSent == 0 {
 			firstSent = time.Since(started)
+			profiler.Stage(r.Context(), "markers/first-send", started, firstSent)
 		}
 		return nil
 	}
@@ -8777,6 +8802,10 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 		timing := fmt.Sprintf("first_marker_flush;dur=%.2f", float64(firstSent.Microseconds())/1000)
 		select {
 		case sample := <-cardTiming:
+			profiler.Stage(r.Context(), "markers/sql-query", started, sample.Query)
+			profiler.Stage(r.Context(), "markers/sql-first-row", started, sample.FirstRow)
+			profiler.Stage(r.Context(), "markers/sql-first-page", started, sample.Page)
+			profiler.Stage(r.Context(), "markers/cards", started, sample.Cards)
 			timing += fmt.Sprintf(", sql_query;dur=%.2f, sql_first_row;dur=%.2f, sql_first_page;dur=%.2f, marker_cards;dur=%.2f",
 				float64(sample.Query.Microseconds())/1000, float64(sample.FirstRow.Microseconds())/1000,
 				float64(sample.Page.Microseconds())/1000, float64(sample.Cards.Microseconds())/1000)
@@ -10095,6 +10124,17 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 	}
 	if analyticsService != nil {
 		rootHandler = analyticsService.Middleware(rootHandler)
+	}
+	if *profilerEnabled {
+		diagnostics, err := profiler.New(resolveDisplayVersion(), *dbType, db.DB, string(config.DEMModel))
+		if err != nil {
+			log.Fatalf("profiler: %v", err)
+		}
+		defer diagnostics.Close()
+		http.Handle("/profiler/", diagnostics)
+		rootHandler = diagnostics.Observe(rootHandler)
+	} else {
+		http.HandleFunc("/profiler/", http.NotFound)
 	}
 	rootHandler = withServerHeader(rootHandler)
 

@@ -132,7 +132,7 @@ jobs:
           BIN="chicha-isotope-map_${GOOS}_${GOARCH}"
           GOFLAGS="-trimpath -buildvcs=false" \
           go build -tags netgo,osusergo \
-                   -ldflags "-s -w -X main.CompileVersion=$VERSION" \
+                   -ldflags "-s -w -X main.CompileVersion=$VERSION -X github.com/matveynator/chicha-isotope-map/pkg/profiler.BuildRevision=$GITHUB_SHA" \
                    -o "dist/${BIN}"
       - name: Build (Windows)
         if: runner.os == 'Windows'
@@ -147,7 +147,7 @@ jobs:
           New-Item -Force -ItemType Directory dist | Out-Null
           $bin = "chicha-isotope-map_${{ matrix.goos }}_${{ matrix.goarch }}.exe"
           go build -tags "netgo,osusergo" `
-                   -ldflags "-s -w -X main.CompileVersion=$version" `
+                   -ldflags "-s -w -X main.CompileVersion=$version -X github.com/matveynator/chicha-isotope-map/pkg/profiler.BuildRevision=$env:GITHUB_SHA" `
                    -o "dist/$bin"
 
       - name: Upload portable artifact
@@ -211,7 +211,7 @@ jobs:
           esac
           mkdir -p dist
           docker run --rm -i --user 0:0 \
-            -e GOARCH -e DESKTOP_VARIANT -e VERSION -e WEBKIT="$webkit" \
+            -e GOARCH -e DESKTOP_VARIANT -e VERSION -e GITHUB_SHA -e WEBKIT="$webkit" \
             -v "$PWD:/src" -v "$(go env GOROOT):/toolchain:ro" -w /src "$image" bash -se <<'BUILD'
           export DEBIAN_FRONTEND=noninteractive
           apt-get update
@@ -228,7 +228,7 @@ jobs:
           fi
           mkdir -p dist
           CGO_ENABLED=1 GOOS=linux GOFLAGS="-mod=readonly -trimpath -buildvcs=false" \
-            /toolchain/bin/go build -tags desktop -ldflags "-s -w -X main.CompileVersion=$VERSION" \
+            /toolchain/bin/go build -tags desktop -ldflags "-s -w -X main.CompileVersion=$VERSION -X github.com/matveynator/chicha-isotope-map/pkg/profiler.BuildRevision=$GITHUB_SHA" \
             -o "dist/chicha-isotope-map_linux_${GOARCH}_desktop_${DESKTOP_VARIANT}"
           BUILD
 
@@ -273,7 +273,7 @@ jobs:
           fi
           GOFLAGS="-trimpath -buildvcs=false" \
           go build -tags "desktop" \
-                   -ldflags "-s -w -X main.CompileVersion=$VERSION" \
+                   -ldflags "-s -w -X main.CompileVersion=$VERSION -X github.com/matveynator/chicha-isotope-map/pkg/profiler.BuildRevision=$GITHUB_SHA" \
                    -o "dist/${BIN}"
 
       - name: Package Linux desktop artifact (zip with executable binary)
@@ -362,7 +362,7 @@ jobs:
           New-Item -Force -ItemType Directory dist | Out-Null
           $bin = "chicha-isotope-map_${{ matrix.goos }}_${{ matrix.goarch }}_desktop.exe"
           go build -tags "desktop" `
-                   -ldflags "-H windowsgui -s -w -X main.CompileVersion=$version" `
+                   -ldflags "-H windowsgui -s -w -X main.CompileVersion=$version -X github.com/matveynator/chicha-isotope-map/pkg/profiler.BuildRevision=$env:GITHUB_SHA" `
                    -o "dist/$bin"
 
       - name: Package desktop app (Windows)

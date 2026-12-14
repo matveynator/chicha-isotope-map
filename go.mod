@@ -5,6 +5,7 @@ go 1.26.9
 toolchain go1.26.12
 
 require (
+	github.com/google/pprof v0.0.0-20261016150608-1facf8f91b50
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/jchv/go-webview-selector v0.0.0-20250730141630-a5f64a01ba3a
 	github.com/matveynator/netchan/v2 v2.1.0

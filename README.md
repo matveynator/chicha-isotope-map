@@ -255,3 +255,38 @@ Should this work serve to safeguard even a single living being, its purpose shal
 [Environmental radiation analysis](docs/environment.md)
 
 Terrain elevation is downloaded automatically. Select one model with `-dem`: `srtm90` (default, ~12–20 GB), `srtm30` (~70–380 GB), `copernicus30` (~600 GB), or `aster30` (~320–380 GB; NASA Earthdata token required). See the environmental documentation for coverage, vertical reference and service setup.
+
+
+## Built-in Go profiler
+
+Run Pelora with the usual arguments and add **--profiler**. The map displays a
+Profiler link beside the cache counters (and in mobile controls). Open it in a
+separate tab, record for 30, 60, 180 (default) or 300 seconds, and reproduce the
+slow map in another tab. Copy the report for AI or download the ZIP of Go
+profiles. No external Go toolchain or Graphviz is needed on the server. **Download PDF report** creates a searchable A4 diagnostic report locally in the browser, with CPU hotspots, formatted server summary, browser milestones and matched slow requests. No external PDF libraries or print dialog are required. Markdown and the raw profiling archive remain available for complete analysis; PDF presents selected evidence rather than all raw stacks.
+
+The dashboard is available at /profiler/ over ordinary HTTP and HTTPS, without
+a username, password or special environment variable. The --profiler flag is
+the only opt-in. **Anyone with network access to the enabled server can start
+a recording and read or download the diagnostic data.** Use it temporarily
+on a trusted network or restrict access externally; disable it after testing.
+The recording POST still checks the browser origin host and custom header.
+On ordinary HTTP, the copy button falls back to selecting and copying the
+report; downloading the report works even when clipboard access is unavailable.
+Only one capture is stored per running Pelora instance, in a private directory
+`/tmp/pelora-profiler-*` (Windows: system temporary directory). The previous
+recording is deleted before a new one begins, and the temporary directory is
+removed on normal server shutdown. There is no automatic 10-minute expiry.
+CPU and trace streams are written directly to disk; snapshot analysis uses
+bounded transient memory. CPU, heap,
+allocations, goroutines, block and mutex samples, optional five-second runtime
+trace, SQL pool counters, runtime snapshots and per-route wall-clock statistics
+are included. Block and mutex sampling adds overhead while recording. Browser
+startup/resource and long-task timings from other tabs on the same origin are
+combined locally in the copied report; the browser portion is not uploaded.
+No raw request URLs, query parameters, database credentials or marker locations
+are collected by the HTTP timing instrumentation. Disable the flag after testing.
+
+Release builds explicitly embed the Git revision even when Go VCS stamping is disabled; source builds report VCS metadata when available and otherwise mark the revision unknown. The profiler also exports `summary.md`, `requests.json`, `system.json` and a bounded CPU flame graph. The compact AI report includes an interpretation contract: distinguish CPU from wall-clock latency, overlapping inclusive costs, process-wide versus per-page observations, and missing measurements. It preserves top functions and cache/transport counters. On Linux, host and process counters are sampled once per second via /proc; on other systems unsupported metrics remain unavailable. Browser resource timing includes safe static names and Server-Timing request IDs; SSE diagnostic IDs are scoped to a page. Browser data is combined locally, not uploaded. The report distinguishes 3D request, asset readiness, scene creation and primitive render callbacks, and records repeated stream starts/closures, anonymous duplicate request keys, viewport-update milestones and render queue peaks. Cross-origin timing or cached responses may lack usable correlation; no query strings or coordinates are exported.
+
+The report also measures first marker submission, first SQL row/page and marker-card processing where the existing card query exposes timings. Scheduler latency is sampled with runtime/metrics; CPU hotspots are shown in a compact table. First marker submission is a server-side milestone, not proof of client rendering.

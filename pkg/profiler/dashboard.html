@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pelora profiler</title>
+<style>
+:root{color-scheme:light dark;font:15px system-ui,sans-serif}
+body{max-width:1100px;margin:2rem auto;padding:0 1rem}
+h1{font-size:1.55rem;margin-bottom:.3rem}
+p{line-height:1.5;max-width:78ch}
+.controls{display:flex;flex-wrap:wrap;align-items:center;gap:.7rem;margin:1.2rem 0}
+button,select,a.download{font:inherit;padding:.5rem .85rem;border:1px solid #888;border-radius:.45rem;background:transparent;color:inherit;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+progress{width:100%;height:1rem}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid #8886;border-radius:.5rem;padding:1rem;max-height:65vh;overflow:auto;font:12px/1.5 ui-monospace,monospace}
+#flameRows>div{display:flex;height:28px;gap:1px}#flameRows button{padding:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-radius:2px;font-size:12px;min-width:0;background:#dc964f;color:#111}#flame h2{font-size:1.15rem}#status{font-weight:600}a{color:inherit}small{opacity:.8}
+#hotspots{overflow:auto}#hotspots table{border-collapse:collapse;width:100%;font-size:13px}#hotspots td,#hotspots th{padding:5px;text-align:left;border-bottom:1px solid #8884}#hotspots td:first-child{overflow-wrap:anywhere;max-width:45vw}#hotspots meter{width:7rem}#hotspots h2{font-size:1.15rem}
+</style>
+<h1>Pelora Performance Profiler</h1>
+<p>Record the Go process while reproducing slow map operations in another tab. CPU, memory, wait stacks and HTTP wall time are sampled. Browser diagnostics are combined locally with the report.</p>
+<div class="controls"><label>Duration <select id="duration"><option value="30">30 seconds</option><option value="60">60 seconds</option><option value="180" selected>3 minutes</option><option value="300">5 minutes</option></select></label>
+<label><input id="trace" type="checkbox"> Include 5-second runtime trace</label>
+<button id="record">Record profile</button><a href="/" target="_blank" rel="noopener">Open map</a></div>
+<progress id="progress" value="0" max="180"></progress><p id="status" role="status">Connecting…</p>
+<div class="controls"><button id="summary" disabled>Copy AI summary</button><button id="copy" disabled>Copy full report for AI</button><button id="download" disabled>Download profiling archive</button><button id="text" disabled>Download Markdown report</button><button id="pdf" disabled>Download PDF report</button></div>
+<small>Public diagnostic mode: anyone who can reach this server can record or download profiles. Disable --profiler after testing. Only the most recent recording is saved in a temporary directory, until the next test or server shutdown. Do not share reports containing private source paths. Browser transfer sizes may be unavailable for cross-origin resources.</small>
+<section id="hotspots" hidden><h2>CPU hotspots — top cumulative cost</h2><table><thead><tr><th>Function</th><th>Self</th><th>Inclusive</th><th>Share</th></tr></thead><tbody id="hotspotRows"></tbody></table></section>
+<section id="flame" hidden><h2>CPU flame graph</h2><p>Top 120 sampled paths; other paths are grouped. Click a block to zoom; widths represent sampled CPU, not latency.</p><button id="flameReset">Reset zoom</button><div id="flameRows"></div></section>
+<pre id="report" tabindex="0">No report yet.</pre>
+<script src="/profiler/report_pdf.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+let report='', summary='', lastStarted='', running=false, captureStart=0, captureEnd=0, clockOffset=0, flameRoot=null, serverRequests=[];
+const browser=new Map();
+const channel=typeof BroadcastChannel==='undefined'?null:new BroadcastChannel('pelora-profiler-v1');
+if(channel)channel.onmessage=event=>{
+  const data=event.data;
+  if(data?.type!=='browser'||data.captureID!==lastStarted||typeof data.pageID!=='string'||!Number.isFinite(data.timeOrigin)||!captureStart)return;
+  if(browser.size>=20&&!browser.has(data.pageID))return;
+  browser.set(data.pageID,data);
+  if(report)show();
+};
+function correlations(){
+  const server=new Map(serverRequests.map(request=>[request.ID,request]));
+  const matches=[];
+  for(const page of browser.values()){
+    const ids=new Map();
+    for(const entry of page.slowResources||[])if(entry.id)ids.set(entry.id,{resource:entry});
+    for(const event of page.timeline||[])if(event.id){const item=ids.get(event.id)||{};(item.events||=[]).push(event);ids.set(event.id,item);}
+    for(const [id,client] of ids){const request=server.get(id);if(request)matches.push({pageID:page.pageID,id,client,server:request});}
+  }
+  return matches.sort((a,b)=>b.server.DurationMS-a.server.DurationMS).slice(0,40);
+}
+function compactTimeline(events){
+  const milestones=events.filter(e=>/^(3d-|2d-|cesium-|viewport-|leaflet-|map-interface|visible-markers-complete|marker-frame)/.test(e.name));
+  const selected=new Set([...milestones.slice(0,35),...milestones.slice(-35),...events.slice(-25)]);
+  return [...selected].sort((a,b)=>a.atMS-b.atMS);
+}
+function combined(compact=false){
+  return (compact?summary:report)+'\n\n## Browser diagnostics (capture-filtered; page-relative milliseconds; clock alignment approximate)\n'+
+    (browser.size?JSON.stringify([...browser.values()].map(data=>compact?{...data,timeline:compactTimeline(data.timeline||[]),timelineOriginalCount:data.timeline?.length||0,slowResources:data.slowResources?.slice(0,12)}:data),null,2):'No correlated browser samples. Keep a map tab open during recording.')+'\n\n## Matched server/browser requests (bounded, by request ID)\n'+JSON.stringify(correlations().slice(0,compact?15:40),null,2)+'\n\nInterpretation: 3d-requested to 3d-first-frame measures switching; 3d-marker-primitive-frame is not proof of visibility. Cesium active frame intervals exclude idle gaps; not continuous display FPS. Counters are approximate one-second buckets. Repeat counts compare anonymous page-local keys over the page lifetime (bounded history); repeated requests can be legitimate. Compact timeline is selected, not exhaustive. Missing browser metrics are unavailable, not zero. Cached Server-Timing IDs may refer to an earlier response. Compare request IDs only when the server sample is present.\n';
+}
+function snapshot(){channel?.postMessage({type:'snapshot',id:lastStarted,start:captureStart-clockOffset,end:(captureEnd||Date.now()+clockOffset)-clockOffset});}
+function drawFlame(node){
+  const root=$('flameRows');root.replaceChildren();if(!node||!node.Value)return;
+  let level=[{node,width:100}];
+  for(let depth=0;level.length&&depth<32;depth++){
+    const row=document.createElement('div'),next=[];
+    for(const item of level){
+      const button=document.createElement('button');button.style.width=item.width+'%';
+      button.textContent=item.node.Name.split('/').pop();button.title=item.node.Name+' — '+(item.node.Value/1e9).toFixed(3)+' CPU s';button.onclick=()=>drawFlame(item.node);row.append(button);
+      let used=0;for(const child of item.node.Children||[]){const width=item.width*child.Value/item.node.Value;used+=width;next.push({node:child,width});}
+      if(item.width-used>0.001)next.push({node:{Name:'Self / remainder',Value:Math.max(1,item.node.Value-(item.node.Children||[]).reduce((a,c)=>a+c.Value,0))},width:item.width-used,blank:true});
+    }
+    root.append(row);if(!level.some(item=>item.node.Children?.length))break;
+    level=next;
+  }
+}
+$('flameReset').onclick=()=>drawFlame(flameRoot);
+function show(){
+  $('report').textContent=combined();
+  const cpu=report.split('\n## cpu:')[1]?.split('\n## ')[0];
+  const rows=cpu?.split('Top self cost')[0].split('\n').filter(line=>line.startsWith('| ')&&!line.includes('Function |'))||[];
+  const table=$('hotspotRows');
+  table.replaceChildren();
+  for(const row of rows.slice(0,20)){
+    const parts=row.split('|').slice(1,-1).map(s=>s.trim());
+    if(parts.length<5||!Number.isFinite(Number(parts[3])))continue;
+    const tr=document.createElement('tr');
+    for(const text of parts.slice(0,3)){
+      const td=document.createElement('td');td.textContent=text;tr.append(td);
+    }
+    const td=document.createElement('td'),meter=document.createElement('meter');
+    meter.min=0;meter.max=100;meter.value=Math.max(0,Math.min(100,Number(parts[3])));
+    td.append(meter,document.createTextNode(' '+parts[3]+'%'));tr.append(td);table.append(tr);
+  }
+  $('hotspots').hidden=!table.rows.length;
+}
+function enable(ready){for(const id of ['summary','copy','download','text','pdf'])$(id).disabled=!ready;}
+async function refresh(){
+  try{
+    const pollStart=Date.now();
+    const response=await fetch('/profiler/state',{cache:'no-store'});
+    if(!response.ok)throw Error('HTTP '+response.status);
+    const s=await response.json();
+    if(s.ServerNow)clockOffset=Date.parse(s.ServerNow)-(pollStart+Date.now())/2;
+    $('record').disabled=s.Busy;
+    if(s.Busy){
+      if(lastStarted!==s.Started){browser.clear();captureStart=Date.parse(s.Started);captureEnd=0;lastStarted=s.Started;report='';summary='';serverRequests=[];$('report').textContent='Recording…';$('hotspots').hidden=true;$('flame').hidden=true;enable(false);}
+      running=true;snapshot();
+      const elapsed=Math.max(0,Math.floor((Date.now()+clockOffset-Date.parse(s.Started))/1000));
+      $('progress').max=s.Seconds;$('progress').value=Math.min(elapsed,s.Seconds);
+      $('status').textContent='Recording… '+Math.min(elapsed,s.Seconds)+' / '+s.Seconds+' seconds';
+    }else if(s.Ready){
+      if(running||!report||lastStarted!==s.Started){
+        if(lastStarted!==s.Started){browser.clear();}
+        running=false;captureStart=Date.parse(s.Started);captureEnd=Date.parse(s.Finished);lastStarted=s.Started;
+        snapshot();
+        const response=await fetch('/profiler/report',{cache:'no-store'});
+        if(!response.ok)throw Error('Report unavailable');
+        report=await response.text();
+        const [short,graph,requests]=await Promise.all([fetch('/profiler/summary',{cache:'no-store'}),fetch('/profiler/flame',{cache:'no-store'}),fetch('/profiler/requests',{cache:'no-store'})]);
+        serverRequests=requests.ok?(await requests.json()||[]):[];
+        summary=short.ok?await short.text():report;
+        flameRoot=graph.ok?await graph.json():null;
+        $('flame').hidden=!flameRoot;drawFlame(flameRoot);show();enable(true);
+      }
+      $('progress').value=$('progress').max;
+      $('status').textContent=s.Error?'Recording finished with error: '+s.Error:'Recording complete';
+    }else{$('status').textContent=s.Error||'Ready to record';$('progress').value=0;enable(false);report='';$('report').textContent='No report yet.';}
+  }catch(e){$('status').textContent=e.message;}
+}
+$('record').onclick=async()=>{
+  $('record').disabled=true;
+  try{
+    const response=await fetch('/profiler/record',{method:'POST',headers:{'Content-Type':'application/json','X-Pelora-Profiler':'1'},body:JSON.stringify({Seconds:Number($('duration').value),Trace:$('trace').checked})});
+    if(!response.ok)throw Error('Cannot start recording: HTTP '+response.status);
+    await refresh();
+  }catch(e){$('status').textContent=e.message;$('record').disabled=false;}
+};
+async function copyReport(compact){
+  const content=combined(compact);
+  // The modern Clipboard API requires a secure context in most browsers.
+  if(navigator.clipboard?.writeText){
+    try{await navigator.clipboard.writeText(content);$('status').textContent='Report copied';return;}catch(_){}
+  }
+  // HTTP: select the actual report and attempt the legacy copy command.
+  const selection=window.getSelection();
+  if(selection){
+    const range=document.createRange();
+    $('report').textContent=content;
+    range.selectNodeContents($('report'));
+    selection.removeAllRanges();selection.addRange(range);
+    try{if(document.execCommand('copy')){$('status').textContent='Report copied';return;}}catch(_){}
+    $('status').textContent='Report selected. Press Ctrl+C / Cmd+C, or download the report.';
+  }else{$('status').textContent='Clipboard unavailable; download the report.';}
+}
+$('copy').onclick=()=>copyReport(false);
+$('summary').onclick=()=>copyReport(true);
+$('download').onclick=()=>{location.href='/profiler/archive';};
+$('text').onclick=()=>{const url=URL.createObjectURL(new Blob([combined()],{type:'text/markdown'}));const a=document.createElement('a');a.href=url;a.download='pelora-profile-with-browser.md';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
+$('pdf').onclick=()=>{
+  try{
+    if(!report)throw Error('No completed report');
+    const pdf=buildPeloraReportPDF(summary||report,[...browser.values()],correlations());
+    const url=URL.createObjectURL(new Blob([pdf],{type:'application/pdf'}));
+    const a=document.createElement('a');
+    a.href=url;
+    a.download='pelora-profile-'+(lastStarted.slice(0,19).replace(/[^0-9T]/g,'-')||'report')+'.pdf';
+    document.body.append(a);a.click();a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),60000);
+    $('status').textContent='PDF prepared';
+  }catch(e){$('status').textContent='PDF export failed: '+e.message;}
+};
+(async function poll(){await refresh();setTimeout(poll,1000);})();
+</script>
+</html>

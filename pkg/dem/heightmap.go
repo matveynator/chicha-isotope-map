@@ -1,6 +1,7 @@
 package dem
 
 import (
+	"context"
 	"encoding/binary"
 	"io"
 	"math"
@@ -8,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/matveynator/chicha-isotope-map/pkg/profiler"
 )
 
 const HeightmapPrefix = "/api/cesium-terrain/"
@@ -19,6 +22,8 @@ type heightmapTile struct{ level, x, y int }
 
 type heightmapRequest struct {
 	tile  heightmapTile
+	ctx context.Context
+	queued time.Time
 	done  <-chan struct{}
 	reply chan<- string
 }
@@ -55,6 +60,7 @@ func HeightmapHandler(stop <-chan struct{}, directory string, model Model, undul
 		case admission <- struct{}{}:
 			defer func() { <-admission }()
 		default:
+			profiler.Count(request.Context(),"dem/admission-rejected",1)
 			writer.Header().Set("Retry-After", "1")
 			http.Error(writer, "terrain busy", http.StatusServiceUnavailable)
 			return
@@ -62,7 +68,7 @@ func HeightmapHandler(stop <-chan struct{}, directory string, model Model, undul
 		disconnected := request.Context().Done()
 		reply := make(chan string, 1)
 		select {
-		case queue <- heightmapRequest{tile: tile, done: disconnected, reply: reply}:
+		case queue <- heightmapRequest{tile: tile, done: disconnected, reply: reply,ctx:request.Context(),queued:time.Now()}:
 		case <-disconnected:
 			return
 		case <-stop:
@@ -124,20 +130,26 @@ func serveHeightmaps(stop <-chan struct{}, requests <-chan heightmapRequest, dir
 		case <-stop:
 			return
 		case request := <-requests:
+			if profiler.Enabled(request.ctx){profiler.Stage(request.ctx,"dem/queue",request.queued,time.Since(request.queued))}
 			if cancelled(stop, request.done) {
 				continue
 			}
 			if index, found := cacheIndex[request.tile]; found && time.Now().Before(cache[index].expires) {
+				profiler.Count(request.ctx,"dem/tile-hit",1)
 				request.reply <- cache[index].payload
 				continue
 			}
-			payload := renderHeightmap(stop, request.done, request.tile, directory, model, undulation, &rasters)
+			profiler.Count(request.ctx,"dem/tile-miss",1)
+			started:=time.Now()
+			payload := renderHeightmap(stop, request.done, request.tile, directory, model, undulation, &rasters,request.ctx)
+			profiler.Stage(request.ctx,"dem/render",started,time.Since(started))
 			if cancelled(stop, request.done) {
 				continue
 			}
 			index, found := cacheIndex[request.tile]
 			if !found {
 				index = next
+				if !cache[index].expires.IsZero(){profiler.Count(request.ctx,"dem/tile-eviction",1)}
 				delete(cacheIndex, cache[index].tile)
 				next = (next + 1) % len(cache)
 			}
@@ -148,7 +160,9 @@ func serveHeightmaps(stop <-chan struct{}, requests <-chan heightmapRequest, dir
 	}
 }
 
-func renderHeightmap(stop, done <-chan struct{}, tile heightmapTile, directory string, model Model, undulation func(Point) (float64, bool), cache *[]cachedTile) string {
+func renderHeightmap(stop, done <-chan struct{}, tile heightmapTile, directory string, model Model, undulation func(Point) (float64, bool), cache *[]cachedTile,diagnostics ...context.Context) string {
+	var ctx context.Context
+	if len(diagnostics)>0{ctx=diagnostics[0]}
 	if undulation == nil {
 		return ""
 	}
@@ -169,7 +183,15 @@ func renderHeightmap(stop, done <-chan struct{}, tile heightmapTile, directory s
 			if valid {
 				samples, found := files[name]
 				if !found {
-					samples, _ = cachedSamples(directory, name, model, 2, cache)
+					if profiler.Enabled(ctx){
+						hit:=false; for _,entry:=range *cache{if entry.name==name{hit=true;break}}
+						if hit{profiler.Count(ctx,"dem/raster-hit",1);samples,_=cachedSamples(directory,name,model,2,cache)}else{
+							profiler.Count(ctx,"dem/raster-miss",1);start:=time.Now();full:=len(*cache)==2
+							var err error;samples,err=cachedSamples(directory,name,model,2,cache)
+							profiler.Stage(ctx,"dem/raster-load",start,time.Since(start))
+							if err!=nil{profiler.Count(ctx,"dem/raster-error",1)}else{profiler.Count(ctx,"dem/raster-loaded-bytes",uint64(len(samples.samples)));if full{profiler.Count(ctx,"dem/raster-eviction",1)}}
+						}
+					}else{samples,_=cachedSamples(directory,name,model,2,cache)}
 					files[name] = samples
 				}
 				if samples.width > 0 {
