@@ -86,6 +86,7 @@ try {
         if (options?.id?.sourceMarker) {
           window.testGroundBillboards ||= new Map();
           window.testGroundBillboards.set(options.id.sourceMarker.trackID, billboard);
+          window.testGroundMarkerTexture = options.image;
         }
         return billboard;
       };
@@ -363,8 +364,8 @@ try {
   await until('window.testCesiumScene && !testCesiumScene.isDestroyed() && !spatialMapSession.surface.hasAttribute("aria-busy")',
     '3D button did not present a frame without moving the map');
   assert.equal(await run('spatialMapSession.view.cameraView().zoom'), flatZoomBeforeSwitch, '3D changed the geographic scale');
-  assert.equal(await run('spatialMapSession.viewport.zoom'), Math.min(20, flatZoomBeforeSwitch + 1),
-    '3D did not select one additional level at the same scale');
+  assert.equal(await run('spatialMapSession.viewport.zoom'), flatZoomBeforeSwitch,
+    '3D changed the base measurement level at the same scale');
   assert(await run(`(() => {
     try { window.pending2DRedraw(); return true; } catch { return false; }
   })()`), 'A queued Leaflet redraw ran against a detached canvas');
@@ -406,6 +407,8 @@ try {
   })()`), '3D credits should use the existing attribution row');
   await until('window.testCesiumPoints && [...testCesiumPoints.values()].some(point=>Cesium.Cartographic.fromCartesian(point.position).height>1100)',
     'The renderer did not use the aircraft altitude');
+  assert(await run('[...testCesiumPoints.values()].every(point => point.outlineWidth === 0)'),
+    '3D aircraft markers still have an outline');
   await until('performance.getEntriesByType("resource").some(r=>r.name.includes("/api/cesium-terrain/"))',
     'The browser did not request local terrain');
   await until('testCesiumScene.globe.getHeight(Cesium.Cartographic.fromDegrees(14.41,49.41))>400',
@@ -564,6 +567,11 @@ try {
     'Ground marker was not clamped to terrain');
   assert(await run(`testGroundBillboards.get('walking-east').width === 2 * Object.values(circleMarkers)[0].options.radius`),
     '3D magnification did not preserve the ground marker diameter');
+  assert(await run(`(() => {
+    const texture = testGroundMarkerTexture;
+    const pixels = texture.getContext('2d').getImageData(0, 0, texture.width, texture.height).data;
+    return pixels.every((channel, index) => index % 4 === 3 || pixels[index - index % 4 + 3] < 128 || channel > 240);
+  })()`), 'The 3D ground marker texture still has a dark outline');
   const cachedSeam = await call('Runtime.evaluate', {expression:
     `loadCachedMarkerRegions(parseMarkerStreamQueryParams(new URLSearchParams(${JSON.stringify(coldBounds.toString())}), 'ped'),
       unwrapMarkerBounds(parseMarkerStreamQueryParams(new URLSearchParams(${JSON.stringify(coldBounds.toString())}), 'ped')), false)
@@ -778,9 +786,15 @@ try {
   assert(Math.max(...approachingZooms) > Math.max(...tiltZooms), 'Moving closer did not request a higher-detail marker layer');
   console.log('Tilt viewport: '+tiltZooms.join(',')+' -> '+approachingZooms.join(',')+'; north edge '+tiltMaxLatitude+'°');
 
+  const prefetchConnection = await call('Page.addScriptToEvaluateOnNewDocument', {source:`
+    Object.defineProperty(navigator, 'connection', {value: {rtt: 250, downlink: 10, saveData: false}});
+  `});
+  markerTraffic = {keys: new Set(), received: 0, repeated: 0, repeatedJSONBytes: 0};
   await open('view=2d&speed=ped&from=1700029999&to=1700030001');
+  await call('Page.removeScriptToEvaluateOnNewDocument', {identifier:prefetchConnection.identifier});
   await run('map.setView([49.41, 14.41], 18, {animate:false})');
-  const walkingMarker = "Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackID === 'walking')";
+  const walkingMarker = `Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackID === 'walking' &&
+    marker.options.stroke && marker.options.color === '#000000' && marker.options.weight === 0.5)`;
   await until(`(${walkingMarker}) && markerSettledToken === markerLoadToken &&
     markerRequestViewportKey === measurementRequestKey() &&
     [...markerDownloads.values()].some(download => download.state === 'ready' && download.query.zoom === 18 &&
@@ -793,19 +807,56 @@ try {
   await until(`spatialMapSession && window.testCesiumScene?.globe.getHeight(Cesium.Cartographic.fromDegrees(14.41, 49.41)) > 400`,
     'The close 3D viewport did not load the local terrain');
   await run(`(() => {
-    const scene = testCesiumScene;
     const groundPoint = Cesium.Cartographic.fromDegrees(14.41, 49.41);
-    groundPoint.height = scene.globe.getHeight(groundPoint);
-    const target = scene.globe.ellipsoid.cartographicToCartesian(groundPoint);
-    scene.camera.lookAt(target, new Cesium.HeadingPitchRange(0, Cesium.Math.toRadians(-3), 400));
-    scene.camera.lookAtTransform(Cesium.Matrix4.IDENTITY);
-    scene.camera.moveEnd.raiseEvent();
+    groundPoint.height = testCesiumScene.globe.getHeight(groundPoint);
+    window.closeTerrainTarget = testCesiumScene.globe.ellipsoid.cartographicToCartesian(groundPoint);
   })()`);
+  const lookAtCloseTerrain = `(() => {
+    const camera = testCesiumScene.camera;
+    camera.lookAt(closeTerrainTarget, new Cesium.HeadingPitchRange(0, Cesium.Math.toRadians(-3), 400));
+    camera.lookAtTransform(Cesium.Matrix4.IDENTITY);
+    camera.moveEnd.raiseEvent();
+  })()`;
+  await run(lookAtCloseTerrain);
   const terrainFocus = 'spatialMapSession.viewport && boundsContainPoint(spatialMapSession.viewport.bounds, 49.41, 14.41)';
   const walkingBillboard = `testGroundBillboards?.get('walking')?.show &&
     Object.values(circleMarkers).includes(testGroundBillboards.get('walking').id)`;
   assert(await run(terrainFocus), 'The near-horizon viewport omitted the actual point under the camera crosshair');
   const tiltPose = await run('spatialMapSession.view.cameraState()');
+  await until(`(${walkingBillboard}) && markerRequestViewportKey === measurementRequestKey() && markerSettledToken === markerLoadToken`,
+    'The marker was not ready before rotating');
+  await until(`(() => {
+    const {bounds, zoom} = spatialMapSession.viewport;
+    const visible = snapMarkerCoverage(bounds, zoom);
+    const buffer = snapMarkerCoverage(expandBoundsSnapshot(bounds, 0.5, true), zoom);
+    let remaining = buildIncrementalBoundsRegions(visible, buffer);
+    for (const download of markerDownloads.values()) {
+      if (download.state === 'ready' && download.query.layerName === 'ped' &&
+          download.query.zoom === zoom && !download.query.resolution) {
+        remaining = subtractMarkerCoverage(remaining, unwrapMarkerBounds(download.query));
+      }
+    }
+    return remaining.length === 0;
+  })()`, '3D did not prefetch the 50 percent margin at the overview level');
+  await run(`window.walkingBillboardBeforeTurn = testGroundBillboards.get('walking')`);
+  const oppositePose = tiltPose.slice(0, 6);
+  oppositePose[3] = (oppositePose[3] + 180) % 360;
+  await run(`spatialMapSession.view.restoreCamera(${JSON.stringify(oppositePose)}); testCesiumScene.camera.moveEnd.raiseEvent()`);
+  await until(`!(${terrainFocus}) && !(${walkingBillboard}) &&
+    markerRequestViewportKey === measurementRequestKey() && markerSettledToken === markerLoadToken`,
+    'Rotating away did not hide the marker behind the camera');
+  const requestsBeforeTurnBack = measurementRequests.length;
+  markerTraffic.received = markerTraffic.repeated = markerTraffic.repeatedJSONBytes = 0;
+  await run(lookAtCloseTerrain);
+  await until(`(${terrainFocus}) && (${walkingBillboard}) &&
+    markerRequestViewportKey === measurementRequestKey() && markerSettledToken === markerLoadToken`,
+    'Rotating back did not restore the cached marker');
+  assert.equal(markerTraffic.repeated, 0, 'Rotating back downloaded measurements already received by the browser');
+  assert(await run(`testGroundBillboards.get('walking') === walkingBillboardBeforeTurn`),
+    'Rotating back recreated the existing Cesium marker');
+  console.log('3D margin: all four sides cached; turning back reused the marker, ' +
+    (measurementRequests.length - requestsBeforeTurnBack) + ' requests and ' + markerTraffic.received + ' measurements received');
+  markerTraffic = null;
   await run("document.querySelector('.leaflet-control-zoom-out').click()");
   await until(`spatialMapSession.view.cameraState()[2] > ${tiltPose[2]} + 15 &&
     markerRequestViewportKey === measurementRequestKey() && markerSettledToken === markerLoadToken`,

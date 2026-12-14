@@ -2458,6 +2458,7 @@ function stopSpatialMap() {
   }
   if (session.layer) map.attributionControl.removeAttribution(spatialImagery[session.layer].attribution);
   spatialMapSession = null;
+  discardRetainedSpatialMarkers(session.retainedMarkers);
   updateMapAttributionPrefix();
   session.view.destroy();
   session.surface.remove();
@@ -2565,7 +2566,7 @@ function syncSpatialMap(enabled) {
     const handlers = map._handlers.filter(handler => handler.enabled());
     handlers.forEach(handler => handler.disable());
     pendingSpatialSurface = null;
-    spatialMapSession = {surface, layer: null, view, flatSetView, handlers, viewport: null};
+    spatialMapSession = {surface, layer: null, view, flatSetView, handlers, viewport: null, retainedMarkers: new Map()};
     markMapStartup('cesium-initialized');
     window.peloraProfilerEvent?.('3d-scene-created');
     updateMapAttributionPrefix();
@@ -6191,16 +6192,20 @@ function clampLatitudeToMapLimit(latitude) {
   return Math.max(-maxLatitude, Math.min(maxLatitude, latitude));
 }
 
-function expandBoundsSnapshot(boundsSnapshot, expansionRatio) {
+function expandBoundsSnapshot(boundsSnapshot, expansionRatio, fullGlobe = false) {
   if (!boundsSnapshot) {
     return null;
   }
   const latExpansion = (boundsSnapshot.maxLat - boundsSnapshot.minLat) * expansionRatio;
-  const lonExpansion = (boundsSnapshot.maxLon - boundsSnapshot.minLon) * expansionRatio;
+  const longitudeSpan = boundsSnapshot.maxLon - boundsSnapshot.minLon;
+  const lonExpansion = fullGlobe ? Math.min(longitudeSpan * expansionRatio, Math.max(0, 360 - longitudeSpan) / 2)
+    : longitudeSpan * expansionRatio;
+  const south = boundsSnapshot.minLat - latExpansion;
+  const north = boundsSnapshot.maxLat + latExpansion;
   return {
-    minLat: clampLatitudeToMapLimit(boundsSnapshot.minLat - latExpansion),
+    minLat: fullGlobe ? Math.max(-90, south) : clampLatitudeToMapLimit(south),
     minLon: boundsSnapshot.minLon - lonExpansion,
-    maxLat: clampLatitudeToMapLimit(boundsSnapshot.maxLat + latExpansion),
+    maxLat: fullGlobe ? Math.min(90, north) : clampLatitudeToMapLimit(north),
     maxLon: boundsSnapshot.maxLon + lonExpansion,
   };
 }
@@ -6372,11 +6377,11 @@ function attachTrackMarkerHitTarget(visibleMarker, markerData, targetLayer) {
   }
 }
 
-function removeMarkerByKey(markerKey) {
+function removeMarkerByKey(markerKey, retainedMarkers = spatialMapSession?.retainedMarkers) {
   if (!markerKey) {
     return;
   }
-  const layer = circleMarkers[markerKey];
+  const layer = circleMarkers[markerKey] || retainedMarkers?.get(markerKey)?.marker;
   if (layer && layer.__hitTarget) {
     const hitTarget = layer.__hitTarget;
     if (layer.layerGroupName && markerLayerGroups && markerLayerGroups[layer.layerGroupName]) {
@@ -6395,8 +6400,16 @@ function removeMarkerByKey(markerKey) {
   }
   if (layer) {
     delete circleMarkers[markerKey];
+    retainedMarkers?.delete(markerKey);
     window.peloraProfilerCount?.('markers-render-removed');
   }
+}
+
+const spatialMarkerRetentionLimit = 8192;
+
+function discardRetainedSpatialMarkers(retainedMarkers = spatialMapSession?.retainedMarkers) {
+  if (!retainedMarkers) return;
+  for (const markerKey of retainedMarkers.keys()) removeMarkerByKey(markerKey, retainedMarkers);
 }
 
 function markerWinsCell(candidate, existing) {
@@ -7137,7 +7150,8 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
   const viewChanged = viewKey && viewKey !== markerViewKey;
   const {bounds: viewportBounds, zoom} = viewport;
   const coverageBounds = snapMarkerCoverage(viewportBounds, zoom);
-  const prefetchBounds = spatialMapSession ? coverageBounds : snapMarkerCoverage(expandBoundsSnapshot(viewportBounds, 0.5), zoom);
+  const spatial = Boolean(spatialMapSession);
+  const prefetchBounds = snapMarkerCoverage(expandBoundsSnapshot(viewportBounds, 0.5, spatial), zoom);
   const regions = mapMeasurementRegions(viewport, coverageBounds);
   const previousViewport = markerViewportState;
   const anyBaseEnabled = markerLayerNames.some(function(name) {
@@ -7159,6 +7173,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
   const dateRangeKey = savedRange?.join(':') || '';
   const dateRangeChanged = dateRangeKey !== markerDateRangeKey;
   markerDateRangeKey = dateRangeKey;
+  if (forceReload || dateRangeChanged) discardRetainedSpatialMarkers();
 
   const retiringLayers = new Map();
   const sameScale = sameRenderer && previousViewport?.zoom === zoom;
@@ -7192,7 +7207,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
   let prefetchFailed = false;
   const prefetchRequests = [];
   const prioritizeViewport = shouldReload && !canUseIncrementalReload;
-  const peripheralRegions = prioritizeViewport ? buildIncrementalBoundsRegions(coverageBounds, prefetchBounds) : [];
+  const peripheralRegions = spatial || prioritizeViewport ? buildIncrementalBoundsRegions(coverageBounds, prefetchBounds) : [];
 
   function isActiveLoad() {
     return loadToken === markerLoadToken;
@@ -7364,14 +7379,19 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
     finishInitialMeasurements();
     const connection = navigator.connection;
     const slowConnection = connection && (connection.saveData || connection.rtt >= 200 || connection.downlink <= 3);
-    if (prioritizeViewport && visibleNetworkUsed && !prefetchStarted && !baseStreamFailed && peripheralRegions.length && !slowConnection && !state.plane) {
+    const limitedBandwidth = connection && (connection.saveData || (connection.downlink > 0 && connection.downlink <= 3));
+    const shouldPrefetch = spatial ? state.ped || state.car : prioritizeViewport && visibleNetworkUsed && !state.plane;
+    if (shouldPrefetch && !prefetchStarted && !baseStreamFailed && peripheralRegions.length && !(spatial ? limitedBandwidth : slowConnection)) {
       prefetchStarted = true;
       markerLayerNames.forEach(function(name) {
-        if (!markerLayerEnabled(name, state)) return;
+        if (!markerLayerEnabled(name, state) || (spatial && name === 'plane')) return;
         peripheralRegions.forEach(function(region) { prefetchRequests.push({name, region}); });
       });
       const activeLayer = [osmLayer, googleSatellite, mapboxSatellite].find(function(layer) { return layer && map.hasLayer(layer); });
-      if (activeLayer && typeof activeLayer.isLoading === 'function' && activeLayer.isLoading()) {
+      if (spatial) {
+        // Wait for a pause in camera movement before using spare stream slots.
+        setTimeout(startPeripheralStream, 400);
+      } else if (activeLayer && typeof activeLayer.isLoading === 'function' && activeLayer.isLoading()) {
         activeLayer.once('load', startPeripheralStream);
       } else {
         requestAnimationFrame(startPeripheralStream);
@@ -7434,7 +7454,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
       zoom: zoom,
       spatial: Boolean(spatialMapSession),
       regions,
-      bounds: baseStreamFailed ? null : (prefetchRunning && !prefetchFailed && !prefetchRequests.length ? prefetchBounds : coverageBounds),
+      bounds: baseStreamFailed ? null : (!spatial && prefetchRunning && !prefetchFailed && !prefetchRequests.length ? prefetchBounds : coverageBounds),
     };
     markerSettledToken = loadToken;
     if (loadingEl) loadingEl.style.display = 'none';
@@ -7442,9 +7462,12 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
 
   function startPeripheralStream() {
     if (!isActiveLoad() || prefetchFailed || !prefetchRequests.length) return;
+    if (spatial && measurementRequestKey() !== markerRequestViewportKey) return;
     const next = prefetchRequests.shift();
-    prefetchRunning = true;
-    streamsFinalized = false;
+    if (!spatial) {
+      prefetchRunning = true;
+      streamsFinalized = false;
+    }
     requestLayerStream(next.name, {zoom, bounds: next.region}, false, false, true);
   }
 
@@ -7474,17 +7497,45 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
     return regions.find(region => boundsContainPoint(region.bounds, latitude, longitude));
   }
 
+  function markerMatchesMeasurementRegion(marker) {
+    const region = visibleMeasurementRegion(marker.markerLat, marker.markerLon);
+    return region && region.zoom === marker.measurementZoom && Boolean(region.raw) === marker.rawMeasurement;
+  }
+
   function removeOutdatedBaseMarkers() {
+    const session = spatialMapSession;
+    const now = session ? Date.now() : 0;
+    if (session) {
+      // Camera turns may reuse the same primitives. Keep hidden markers out
+      // of the active set so counts and filters follow the current viewport.
+      for (const [markerKey, retained] of session.retainedMarkers) {
+        if (now - retained.hiddenAt >= markerCacheFreshMilliseconds) {
+          removeMarkerByKey(markerKey);
+        } else if (markerMatchesMeasurementRegion(retained.marker)) {
+          session.retainedMarkers.delete(markerKey);
+          circleMarkers[markerKey] = retained.marker;
+          session.view.add(retained.marker, true);
+          window.peloraProfilerCount?.('markers-render-reused');
+        }
+      }
+    }
     Object.keys(circleMarkers).forEach(function(markerKey) {
       const marker = circleMarkers[markerKey];
-      if (!marker || marker.isRealtime || !markerLayerEnabled(marker.layerGroupName, state)) return;
-      if (!boundsContainPoint(prefetchBounds, marker.markerLat, marker.markerLon)) {
-        removeMarkerByKey(markerKey);
+      if (!marker || marker.isRealtime || (!session && !markerLayerEnabled(marker.layerGroupName, state))) return;
+      if (!boundsContainPoint(session ? coverageBounds : prefetchBounds, marker.markerLat, marker.markerLon)) {
+        if (session) {
+          session.view.add(marker, false);
+          delete circleMarkers[markerKey];
+          session.retainedMarkers.set(markerKey, {marker, hiddenAt: now});
+          if (session.retainedMarkers.size > spatialMarkerRetentionLimit) {
+            removeMarkerByKey(session.retainedMarkers.keys().next().value);
+          }
+        } else {
+          removeMarkerByKey(markerKey);
+        }
         return;
       }
-      if (!spatialMapSession) return;
-      const visibleRegion = visibleMeasurementRegion(marker.markerLat, marker.markerLon);
-      if (visibleRegion && visibleRegion.zoom === marker.measurementZoom && Boolean(visibleRegion.raw) === marker.rawMeasurement) return;
+      if (!session || !markerLayerEnabled(marker.layerGroupName, state) || markerMatchesMeasurementRegion(marker)) return;
       if (!retiringLayers.has(marker.layerGroupName)) retiringLayers.set(marker.layerGroupName, []);
       retiringLayers.get(marker.layerGroupName).push(marker);
     });
@@ -7518,7 +7569,8 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
 
   function requestLayerStream(layerName, region, trackSummaries, allowSliderSummary, peripheral, nextRegion) {
     const params = buildStreamParamsForBounds(layerName, region);
-    pendingStreams += 1;
+    const cacheOnly = spatial && peripheral;
+    if (!cacheOnly) pendingStreams += 1;
     let previousScaleRetired = false;
     function retireLayerForRegion() {
       if (previousScaleRetired) return;
@@ -7527,7 +7579,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
     }
     startMarkerLayerStream(layerName, params, viewKey, {
       onMarker: function(m, provisional, replacesCache) {
-        if (!isActiveLoad()) {
+        if (!isActiveLoad() || cacheOnly) {
           return;
         }
         if (spatialMapSession) {
@@ -7547,7 +7599,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
         enqueueMarker(m, layerName, provisional, replacesCache, region);
       },
       onRegionUpdated: function(updatedBounds, provisional, superseded) {
-        if (!isActiveLoad() || !provisional.size) return;
+        if (!isActiveLoad() || cacheOnly || !provisional.size) return;
         enqueueMarkerRender({reconcile: function() {
           for (const [key, marker] of provisional) {
             if (superseded.has(key) || !boundsContainPoint(updatedBounds, marker.lat, marker.lon)) continue;
@@ -7558,6 +7610,10 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
       },
       onDone: function(summary, queriedServer) {
         if (!isActiveLoad()) {
+          return;
+        }
+        if (cacheOnly) {
+          startPeripheralStream();
           return;
         }
         if (retiringLayers.has(layerName)) enqueueMarkerRender({reconcile: retireLayerForRegion});
@@ -7573,6 +7629,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
           return;
         }
         if (peripheral) prefetchFailed = true;
+        if (cacheOnly) return;
         if (trackSummaries) {
           baseStreamFailed = true;
         }

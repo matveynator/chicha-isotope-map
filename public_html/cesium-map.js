@@ -117,12 +117,9 @@ function createPeloraCesiumScene(container, options) {
   markerTexture.width = markerTexture.height = 32;
   const textureContext = markerTexture.getContext('2d');
   textureContext.beginPath();
-  textureContext.arc(16, 16, 14, 0, Math.PI * 2);
+  textureContext.arc(16, 16, 15, 0, Math.PI * 2);
   textureContext.fillStyle = '#fff';
   textureContext.fill();
-  textureContext.strokeStyle = '#222';
-  textureContext.lineWidth = 2;
-  textureContext.stroke();
   const pointer = new CesiumAPI.ScreenSpaceEventHandler(scene.canvas);
   let frame = 0;
   let imagery;
@@ -411,7 +408,7 @@ function createPeloraCesiumScene(container, options) {
         const resolution = Math.max(horizontalScale, verticalScale);
         const latitude = ellipsoid.cartesianToCartographic(surface).latitude;
         const areaScale = Math.sqrt(horizontalScale * verticalScale);
-        const zoom = Math.round(Math.log2(156543.03392804097 * Math.max(.01, Math.cos(latitude)) / areaScale)) + 1;
+        const zoom = Math.round(Math.log2(156543.03392804097 * Math.max(.01, Math.cos(latitude)) / areaScale));
         samples.push({distance: CesiumAPI.Cartesian3.distance(surface, scene.camera.positionWC), resolution, zoom});
       }
     }
@@ -483,7 +480,7 @@ function createPeloraCesiumScene(container, options) {
       : Math.round(Math.log2(rangeForZoom(0, center.latitude) / Math.max(1, center.height - groundHeight)));
     const nearlyVertical = camera.pitch <= -CesiumAPI.Math.toRadians(80);
     const overviewZoom = nearlyVertical ? equivalentZoom : footprintZoom(rectangle, referenceWidth, referenceHeight, distance, center.latitude);
-    const measurementZoom = Math.min(20, Math.max(1, overviewZoom + 1));
+    const measurementZoom = Math.min(20, Math.max(1, overviewZoom));
     const degrees = CesiumAPI.Math.toDegrees;
     const view = {
       lat: degrees(center.latitude), lon: degrees(center.longitude),
@@ -539,7 +536,7 @@ function createPeloraCesiumScene(container, options) {
       const batch = batchFor(layerName, CesiumAPI.Math.toDegrees(region.latitude), CesiumAPI.Math.toDegrees(region.longitude), true, batchZoom);
       const primitive = batch.collection.add({
         position, color, pixelSize: markerDiameter(marker), scaleByDistance: markerPerspective,
-        outlineColor: CesiumAPI.Color.DARKSLATEGRAY, outlineWidth: 1, id: marker
+        outlineWidth: 0, id: marker
       });
       primitiveByMarker.set(marker, {batch, primitive});
       return;
