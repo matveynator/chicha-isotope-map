@@ -32,6 +32,9 @@ import (
 //go:embed dashboard.html
 var dashboard []byte
 
+//go:embed report_pdf.js
+var reportPDFScript []byte
+
 // BuildRevision is injected by release builds that disable automatic VCS metadata.
 var BuildRevision string
 
@@ -287,8 +290,12 @@ func (s *Service) ServeHTTP(w http.ResponseWriter,r *http.Request){
 	case "/profiler/":
 		if r.Method!=http.MethodGet{http.Error(w,"Method not allowed",405);return}
 		w.Header().Set("Content-Type","text/html; charset=utf-8")
-		w.Header().Set("Content-Security-Policy","default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+		w.Header().Set("Content-Security-Policy","default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
 		_,_=w.Write(dashboard)
+	case "/profiler/report_pdf.js":
+		if r.Method!=http.MethodGet{http.Error(w,"Method not allowed",405);return}
+		w.Header().Set("Content-Type","application/javascript; charset=utf-8")
+		_,_=w.Write(reportPDFScript)
 	case "/profiler/record":
 		if r.Method!=http.MethodPost{http.Error(w,"Method not allowed",405);return}
 		origin,err:=url.Parse(r.Header.Get("Origin"))

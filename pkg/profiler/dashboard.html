@@ -20,11 +20,12 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid #8886;border-ra
 <label><input id="trace" type="checkbox"> Include 5-second runtime trace</label>
 <button id="record">Record profile</button><a href="/" target="_blank" rel="noopener">Open map</a></div>
 <progress id="progress" value="0" max="180"></progress><p id="status" role="status">Connecting…</p>
-<div class="controls"><button id="summary" disabled>Copy AI summary</button><button id="copy" disabled>Copy full report for AI</button><button id="download" disabled>Download profiling archive</button><button id="text" disabled>Download report with browser data</button></div>
+<div class="controls"><button id="summary" disabled>Copy AI summary</button><button id="copy" disabled>Copy full report for AI</button><button id="download" disabled>Download profiling archive</button><button id="text" disabled>Download Markdown report</button><button id="pdf" disabled>Download PDF report</button></div>
 <small>Public diagnostic mode: anyone who can reach this server can record or download profiles. Disable --profiler after testing. Only the most recent recording is saved in a temporary directory, until the next test or server shutdown. Do not share reports containing private source paths. Browser transfer sizes may be unavailable for cross-origin resources.</small>
 <section id="hotspots" hidden><h2>CPU hotspots — top cumulative cost</h2><table><thead><tr><th>Function</th><th>Self</th><th>Inclusive</th><th>Share</th></tr></thead><tbody id="hotspotRows"></tbody></table></section>
 <section id="flame" hidden><h2>CPU flame graph</h2><p>Top 120 sampled paths; other paths are grouped. Click a block to zoom; widths represent sampled CPU, not latency.</p><button id="flameReset">Reset zoom</button><div id="flameRows"></div></section>
 <pre id="report" tabindex="0">No report yet.</pre>
+<script src="/profiler/report_pdf.js"></script>
 <script>
 const $=id=>document.getElementById(id);
 let report='', summary='', lastStarted='', running=false, captureStart=0, captureEnd=0, clockOffset=0, flameRoot=null, serverRequests=[];
@@ -93,7 +94,7 @@ function show(){
   }
   $('hotspots').hidden=!table.rows.length;
 }
-function enable(ready){for(const id of ['summary','copy','download','text'])$(id).disabled=!ready;}
+function enable(ready){for(const id of ['summary','copy','download','text','pdf'])$(id).disabled=!ready;}
 async function refresh(){
   try{
     const pollStart=Date.now();
@@ -156,6 +157,19 @@ $('copy').onclick=()=>copyReport(false);
 $('summary').onclick=()=>copyReport(true);
 $('download').onclick=()=>{location.href='/profiler/archive';};
 $('text').onclick=()=>{const url=URL.createObjectURL(new Blob([combined()],{type:'text/markdown'}));const a=document.createElement('a');a.href=url;a.download='pelora-profile-with-browser.md';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
+$('pdf').onclick=()=>{
+  try{
+    if(!report)throw Error('No completed report');
+    const pdf=buildPeloraReportPDF(summary||report,[...browser.values()],correlations());
+    const url=URL.createObjectURL(new Blob([pdf],{type:'application/pdf'}));
+    const a=document.createElement('a');
+    a.href=url;
+    a.download='pelora-profile-'+(lastStarted.slice(0,19).replace(/[^0-9T]/g,'-')||'report')+'.pdf';
+    document.body.append(a);a.click();a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),60000);
+    $('status').textContent='PDF prepared';
+  }catch(e){$('status').textContent='PDF export failed: '+e.message;}
+};
 (async function poll(){await refresh();setTimeout(poll,1000);})();
 </script>
 </html>

@@ -152,3 +152,19 @@ func TestObservationWindow(t *testing.T){
 	if !inObservationWindow(observation{start:start,elapsed:time.Second},start,end){t.Fatal("valid event excluded")}
 	if inObservationWindow(observation{start:start,elapsed:2*time.Second},start,end){t.Fatal("late event included")}
 }
+
+func TestPDFScriptEndpoint(t *testing.T) {
+	s,err:=New("test","sqlite",nil)
+	if err!=nil{t.Fatal(err)}
+	defer s.Close()
+	w:=httptest.NewRecorder()
+	s.ServeHTTP(w,httptest.NewRequest("GET","http://example.com/profiler/report_pdf.js",nil))
+	if w.Code!=http.StatusOK||!strings.Contains(w.Header().Get("Content-Type"),"javascript")||!strings.Contains(w.Body.String(),"buildPeloraReportPDF"){
+		t.Fatal("PDF renderer unavailable",w.Code)
+	}
+	w=httptest.NewRecorder()
+	s.ServeHTTP(w,httptest.NewRequest("GET","http://example.com/profiler/",nil))
+	if !strings.Contains(w.Body.String(),"Download PDF report")||!strings.Contains(w.Header().Get("Content-Security-Policy"),"script-src 'self'"){
+		t.Fatal("PDF export not wired into dashboard")
+	}
+}

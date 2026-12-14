@@ -263,7 +263,7 @@ Run Pelora with the usual arguments and add **--profiler**. The map displays a
 Profiler link beside the cache counters (and in mobile controls). Open it in a
 separate tab, record for 30, 60, 180 (default) or 300 seconds, and reproduce the
 slow map in another tab. Copy the report for AI or download the ZIP of Go
-profiles. No external Go toolchain or Graphviz is needed on the server.
+profiles. No external Go toolchain or Graphviz is needed on the server. **Download PDF report** creates a searchable A4 diagnostic report locally in the browser, with CPU hotspots, formatted server summary, browser milestones and matched slow requests. No external PDF libraries or print dialog are required. Markdown and the raw profiling archive remain available for complete analysis; PDF presents selected evidence rather than all raw stacks.
 
 The dashboard is available at /profiler/ over ordinary HTTP and HTTPS, without
 a username, password or special environment variable. The --profiler flag is
