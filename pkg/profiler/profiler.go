@@ -5,6 +5,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -59,15 +60,20 @@ type record struct {
 	Started, Finished time.Time
 	Directory string
 	Text string // Transient until the report is written to disk.
+	Summary string
+	Requests []requestSample
 	Error string
 }
 type observation struct {
 	route string
 	start time.Time
 	elapsed time.Duration
+	value uint64
+	request *requestSample
 }
 type routeStats struct {
 	count uint64
+	value uint64
 	total, maximum time.Duration
 	bins [13]uint64
 }
@@ -105,6 +111,8 @@ func (s *Service) run() {
 	var current state
 	var activeDirectory string
 	var routes map[string]*routeStats
+	var requests []requestSample
+	var omitted uint64
 	finished := make(chan *record, 1)
 	for {
 		select {
@@ -142,6 +150,7 @@ func (s *Service) run() {
 				activeDirectory=directory
 				current = state{Busy:true, Started:time.Now(), Seconds:c.seconds}
 				routes = make(map[string]*routeStats)
+				requests=nil; omitted=0
 				go func(started time.Time, seconds int, tracing bool, directory string) {
 					finished <- s.capture(started, time.Duration(seconds)*time.Second, tracing,directory)
 				}(current.Started,c.seconds,c.trace,directory)
@@ -149,24 +158,18 @@ func (s *Service) run() {
 			c.reply <- current
 		case event := <-s.timings:
 			if !current.Busy || event.start.Before(current.Started) { continue }
-			st := routes[event.route]
-			if st == nil { st = &routeStats{}; routes[event.route] = st }
-			st.count++
-			st.total += event.elapsed
-			st.maximum = max(st.maximum,event.elapsed)
-			bin := sort.Search(len(latencyBounds),func(i int)bool{return event.elapsed <= latencyBounds[i]})
-			st.bins[bin]++
+			addObservation(routes,&requests,&omitted,event)
+
 		case result := <-finished:
 			// Include observations already queued before the recording completed.
 			for n:=len(s.timings); n>0; n-- {
 				event:=<-s.timings
 				if event.start.Before(current.Started) || event.start.Add(event.elapsed).After(result.Finished) { continue }
-				st:=routes[event.route]
-				if st==nil {st=&routeStats{};routes[event.route]=st}
-				st.count++;st.total+=event.elapsed;st.maximum=max(st.maximum,event.elapsed)
-				st.bins[sort.Search(len(latencyBounds),func(i int)bool{return event.elapsed<=latencyBounds[i]})]++
+				addObservation(routes,&requests,&omitted,event)
 			}
-			result.Text += formatRoutes(routes)
+			result.Requests=requests
+			result.Text += formatRoutes(routes)+formatDiagnostics(routes,requests,omitted)+aiGuide
+			result.Summary=aiSummary(result.Text,routes,requests,omitted)
 			current.Busy=false
 			current.Error=result.Error
 			if err:=persistRecord(result);err!=nil{
@@ -175,7 +178,7 @@ func (s *Service) run() {
 				if cleanupErr:=os.RemoveAll(activeDirectory);cleanupErr!=nil{log.Printf("profiler cleanup: %v",cleanupErr)}else{activeDirectory=""}
 			}else{
 				// Only metadata remains in memory after the capture.
-				result.Text=""
+				result.Text=""; result.Summary=""; result.Requests=nil
 				current.Report=result
 			}
 			routes=nil
@@ -196,10 +199,27 @@ func (s *Service) Observe(next http.Handler) http.Handler {
 		route:=routeName(r.URL.Path)
 		if route=="profiler" {next.ServeHTTP(w,r);return}
 		start:=time.Now()
-		defer func(){
-			select {case s.timings<-observation{route:route,start:start,elapsed:time.Since(start)}:default:}
-		}()
 		ctx:=context.WithValue(r.Context(), serviceKey{},s)
+		// WebSocket and other handlers retain their original writer interfaces.
+		var measured *measuredWriter
+		id:=""
+		if traceableRoute(route) {
+			id=rand.Text()
+			w.Header().Add("Server-Timing","pelora;desc=\""+id+"\"")
+			measured=&measuredWriter{ResponseWriter:w,start:start}
+			w=measured
+		}
+		defer func(){
+			event:=observation{route:route,start:start,elapsed:time.Since(start)}
+			if measured!=nil{
+				event.value=measured.bytes
+				event.request=&requestSample{ID:id,Route:route,Asset:safeAsset(r.URL.Path),Protocol:r.Proto,
+					Start:start.UTC(),DurationMS:ms(event.elapsed),FirstWriteMS:ms(measured.first),WriteMS:ms(measured.write),
+					Bytes:measured.bytes,Status:measured.status,Encoding:w.Header().Get("Content-Encoding"),
+					Cancelled:r.Context().Err()!=nil,WriteFailed:measured.failed}
+			}
+			select {case s.timings<-event:default:}
+		}()
 		pprof.Do(ctx,pprof.Labels("route",route),func(ctx context.Context){next.ServeHTTP(w,r.WithContext(ctx))})
 	})
 }
@@ -207,15 +227,18 @@ type serviceKey struct{}
 
 // Enabled and Stage keep the diagnostic dependency request-scoped, without global state.
 func Enabled(ctx context.Context) bool {
+	if ctx==nil{return false}
 	_,ok:=ctx.Value(serviceKey{}).(*Service)
 	return ok
 }
 func Stage(ctx context.Context,name string,start time.Time,elapsed time.Duration){
+	if ctx==nil{return}
 	s,ok:=ctx.Value(serviceKey{}).(*Service)
 	if !ok||elapsed<=0{return}
 	switch name{
 	case "markers/first-send","markers/sql-query","markers/sql-first-row","markers/sql-first-page","markers/cards",
-		"filtered/first-send","filtered/sql-query","filtered/sql-first-row","filtered/sql-first-page","filtered/cards":
+		"filtered/first-send","filtered/sql-query","filtered/sql-first-row","filtered/sql-first-page","filtered/cards",
+		"dem/queue","dem/render","dem/raster-load","sse/flush","sse/gzip-flush","sse/transport-flush":
 	default:return
 	}
 	select{case s.timings<-observation{route:"stage:"+name,start:start,elapsed:elapsed}:default:}
@@ -231,7 +254,7 @@ func routeName(path string)string{
 }
 func formatRoutes(routes map[string]*routeStats)string{
 	names:=make([]string,0,len(routes))
-	for n:=range routes{names=append(names,n)}
+	for n:=range routes{if !strings.HasPrefix(n,"counter:"){names=append(names,n)}}
 	sort.Slice(names,func(i,j int)bool{return routes[names[i]].total>routes[names[j]].total})
 	var b strings.Builder
 	b.WriteString("\n## HTTP handler wall time (completed requests, bounded best-effort samples) and marker stages\nIncludes network/DB waits; long-lived streams still active at the end are excluded. Percentiles are histogram upper bounds.\n\n| Route | Calls | Total ms | Mean ms | Max ms | p50 | p95 | p99 |\n|---|---:|---:|---:|---:|---|---|---|\n")
@@ -274,7 +297,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter,r *http.Request){
 	case "/profiler/state":
 		if r.Method!=http.MethodGet{http.Error(w,"Method not allowed",405);return}
 		s.respond(w,r,command{action:"state"})
-	case "/profiler/report","/profiler/archive":
+	case "/profiler/report","/profiler/summary","/profiler/requests","/profiler/archive":
 		if r.Method!=http.MethodGet{http.Error(w,"Method not allowed",405);return}
 		st,err:=s.exchange(r.Context(),command{action:"state"})
 		if err!=nil || st.Report==nil{http.Error(w,"No completed report",404);return}
@@ -284,6 +307,8 @@ func (s *Service) ServeHTTP(w http.ResponseWriter,r *http.Request){
 		name:="report.md"
 		contentType:="text/plain; charset=utf-8"
 		if r.URL.Path=="/profiler/archive"{name="pelora-profile.zip";contentType="application/zip"}
+		if r.URL.Path=="/profiler/summary"{name="summary.md"}
+		if r.URL.Path=="/profiler/requests"{name="requests.json";contentType="application/json"}
 		file,err:=root.Open(name)
 		if err!=nil{http.Error(w,"Report no longer available",404);return}
 		defer file.Close()
@@ -308,10 +333,13 @@ func persistRecord(r *record) error {
 	if err!=nil{return err}
 	defer root.Close()
 	if err:=root.WriteFile("report.md",[]byte(r.Text),0600);err!=nil{return err}
+	if err:=root.WriteFile("summary.md",[]byte(r.Summary),0600);err!=nil{return err}
+	data,err:=json.Marshal(r.Requests);if err!=nil{return err}
+	if err:=root.WriteFile("requests.json",data,0600);err!=nil{return err}
 	file,err:=root.OpenFile("pelora-profile.zip",os.O_CREATE|os.O_EXCL|os.O_WRONLY,0600)
 	if err!=nil{return err}
 	z:=zip.NewWriter(file)
-	for _,name:=range []string{"report.md","cpu.pprof","heap.pprof","allocs.pprof","goroutine.pprof","block.pprof","mutex.pprof","threadcreate.pprof","runtime.trace"}{
+	for _,name:=range []string{"report.md","summary.md","requests.json","system.json","cpu.pprof","heap.pprof","allocs.pprof","goroutine.pprof","block.pprof","mutex.pprof","threadcreate.pprof","runtime.trace"}{
 		source,err:=root.Open(name)
 		if errors.Is(err,os.ErrNotExist)&&name!="report.md"{continue}
 		if err!=nil{_ = z.Close();_ = file.Close();return err}
@@ -407,7 +435,9 @@ func (s *Service) capture(start time.Time,duration time.Duration,tracing bool,di
 	r:=&record{Started:start,Directory:directory}
 	var b strings.Builder
 	fmt.Fprintf(&b,"# Pelora performance report\n\nVersion: %s\nGo: %s\nPlatform: %s/%s\nDatabase: %s\nCPU count: %d\nGOMAXPROCS: %d\nStarted: %s\nRequested seconds: %.0f\n",s.version,runtime.Version(),runtime.GOOS,runtime.GOARCH,s.driver,runtime.NumCPU(),runtime.GOMAXPROCS(0),start.UTC().Format(time.RFC3339),duration.Seconds())
-	if info,ok:=debug.ReadBuildInfo();ok{for _,v:=range info.Settings{if v.Key=="vcs.revision"||v.Key=="vcs.modified"{fmt.Fprintf(&b,"%s: %s\n",v.Key,v.Value)}}}
+	buildRevision:="unknown (build metadata unavailable)"
+	if info,ok:=debug.ReadBuildInfo();ok{for _,v:=range info.Settings{if v.Key=="vcs.revision"{buildRevision=v.Value};if v.Key=="vcs.modified"{fmt.Fprintf(&b,"%s: %s\n",v.Key,v.Value)}}}
+	fmt.Fprintf(&b,"Git revision: %s\n",buildRevision)
 	fmt.Fprintf(&b,"\n## Runtime snapshots (DB wait and GC counters are cumulative)\nBefore: %s\n",s.runtimeSnapshot())
 	before:=make(map[string][]byte)
 	for _,name:=range []string{"allocs","block","mutex"}{if data,err:=snapshot(name);err==nil{before[name]=data}}
@@ -441,7 +471,9 @@ func (s *Service) capture(start time.Time,duration time.Duration,tracing bool,di
 	}
 	timer:=time.NewTimer(duration)
 	ticker:=time.NewTicker(5*time.Second)
-	defer timer.Stop();defer ticker.Stop()
+	systemTicker:=time.NewTicker(time.Second)
+	system:=[]systemSample{sampleSystem(start)}
+	defer timer.Stop();defer ticker.Stop();defer systemTicker.Stop()
 	if traceTimer!=nil{defer traceTimer.Stop()}
 recording:
 	for{
@@ -450,6 +482,7 @@ recording:
 		case <-timer.C:break recording
 		case <-traceEnd:trace.Stop();traceActive=false;traceEnd=nil
 		case <-ticker.C:fmt.Fprintf(&b,"+%.1fs: %s\n",time.Since(start).Seconds(),s.runtimeSnapshot())
+		case <-systemTicker.C:if len(system)<302{system=append(system,sampleSystem(start))}
 		}
 	}
 	if traceActive{trace.Stop()}
@@ -459,6 +492,9 @@ recording:
 	r.Finished=time.Now()
 	fmt.Fprintf(&b,"After: %s\nActual seconds: %.2f\n",s.runtimeSnapshot(),r.Finished.Sub(start).Seconds())
 	b.WriteString(schedulerSummary(schedulerBefore))
+	system=append(system,sampleSystem(start))
+	b.WriteString(systemSummary(system))
+	if data,err:=json.Marshal(system);err==nil{if err=root.WriteFile("system.json",data,0600);err!=nil{fmt.Fprintf(&b,"System sample storage failed: %v\n",err)}}
 	if err:=cpu.finish(root,"cpu.pprof");err!=nil{fmt.Fprintf(&b,"CPU profile omitted: %v\n",err)}
 	if traceFile!=nil{if err:=traceFile.finish(root,"runtime.trace");err!=nil{fmt.Fprintf(&b,"Trace omitted: %v\n",err)}}
 	if data,err:=root.ReadFile("cpu.pprof");err==nil{b.WriteString(analyze("cpu",data))}
@@ -498,7 +534,7 @@ func analyze(name string,data []byte)string{
 		seen:=make(map[string]bool)
 		for _,location:=range sample.Location{
 			for _,line:=range location.Line{
-				if line.Function==nil{continue}
+				if line.Function==nil||line.Function.Name==""{continue}
 				f:=line.Function;key:=f.Name+" "+f.Filename+":"+strconv.FormatInt(f.StartLine,10)
 				c:=functions[key];if c==nil{c=&cost{name:f.Name,file:f.Filename,line:line.Line};functions[key]=c}
 				if !seen[key]{c.total+=value;seen[key]=true}
