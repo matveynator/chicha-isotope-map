@@ -205,7 +205,9 @@ func (s *Service) Observe(next http.Handler) http.Handler {
 		id:=""
 		if traceableRoute(route) {
 			id=rand.Text()
+			if route=="/stream_markers"||route=="/stream_filtered_markers"{if candidate:=r.URL.Query().Get("pelora_profile_id");validRequestID(candidate){id=candidate}}
 			w.Header().Add("Server-Timing","pelora;desc=\""+id+"\"")
+			w.Header().Set("X-Pelora-Request-ID",id)
 			measured=&measuredWriter{ResponseWriter:w,start:start}
 			w=measured
 		}
@@ -297,7 +299,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter,r *http.Request){
 	case "/profiler/state":
 		if r.Method!=http.MethodGet{http.Error(w,"Method not allowed",405);return}
 		s.respond(w,r,command{action:"state"})
-	case "/profiler/report","/profiler/summary","/profiler/requests","/profiler/archive":
+	case "/profiler/report","/profiler/summary","/profiler/requests","/profiler/flame","/profiler/archive":
 		if r.Method!=http.MethodGet{http.Error(w,"Method not allowed",405);return}
 		st,err:=s.exchange(r.Context(),command{action:"state"})
 		if err!=nil || st.Report==nil{http.Error(w,"No completed report",404);return}
@@ -309,6 +311,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter,r *http.Request){
 		if r.URL.Path=="/profiler/archive"{name="pelora-profile.zip";contentType="application/zip"}
 		if r.URL.Path=="/profiler/summary"{name="summary.md"}
 		if r.URL.Path=="/profiler/requests"{name="requests.json";contentType="application/json"}
+		if r.URL.Path=="/profiler/flame"{name="flame.json";contentType="application/json"}
 		file,err:=root.Open(name)
 		if err!=nil{http.Error(w,"Report no longer available",404);return}
 		defer file.Close()
@@ -323,7 +326,8 @@ func (s *Service) respond(w http.ResponseWriter,r *http.Request,c command){
 	if err!=nil{http.Error(w,"Profiler unavailable",503);return}
 	w.Header().Set("Content-Type","application/json")
 	if c.action=="record" && st.Error!=""{w.WriteHeader(http.StatusConflict)}
-	_ = json.NewEncoder(w).Encode(struct{Busy,Ready bool;Started time.Time;Seconds int;Error string}{st.Busy,st.Report!=nil,st.Started,st.Seconds,st.Error})
+	var finished time.Time;if st.Report!=nil{finished=st.Report.Finished}
+	_ = json.NewEncoder(w).Encode(struct{Busy,Ready bool;Started,Finished,ServerNow time.Time;Seconds int;Error string}{st.Busy,st.Report!=nil,st.Started,finished,time.Now(),st.Seconds,st.Error})
 }
 
 // persistRecord builds the downloadable archive on disk before publishing the
@@ -339,7 +343,7 @@ func persistRecord(r *record) error {
 	file,err:=root.OpenFile("pelora-profile.zip",os.O_CREATE|os.O_EXCL|os.O_WRONLY,0600)
 	if err!=nil{return err}
 	z:=zip.NewWriter(file)
-	for _,name:=range []string{"report.md","summary.md","requests.json","system.json","cpu.pprof","heap.pprof","allocs.pprof","goroutine.pprof","block.pprof","mutex.pprof","threadcreate.pprof","runtime.trace"}{
+	for _,name:=range []string{"report.md","summary.md","requests.json","system.json","flame.json","cpu.pprof","heap.pprof","allocs.pprof","goroutine.pprof","block.pprof","mutex.pprof","threadcreate.pprof","runtime.trace"}{
 		source,err:=root.Open(name)
 		if errors.Is(err,os.ErrNotExist)&&name!="report.md"{continue}
 		if err!=nil{_ = z.Close();_ = file.Close();return err}
@@ -497,7 +501,10 @@ recording:
 	if data,err:=json.Marshal(system);err==nil{if err=root.WriteFile("system.json",data,0600);err!=nil{fmt.Fprintf(&b,"System sample storage failed: %v\n",err)}}
 	if err:=cpu.finish(root,"cpu.pprof");err!=nil{fmt.Fprintf(&b,"CPU profile omitted: %v\n",err)}
 	if traceFile!=nil{if err:=traceFile.finish(root,"runtime.trace");err!=nil{fmt.Fprintf(&b,"Trace omitted: %v\n",err)}}
-	if data,err:=root.ReadFile("cpu.pprof");err==nil{b.WriteString(analyze("cpu",data))}
+	if data,err:=root.ReadFile("cpu.pprof");err==nil{
+		b.WriteString(analyze("cpu",data))
+		if graph,err:=flameData(data);err==nil{if err=root.WriteFile("flame.json",graph,0600);err!=nil{fmt.Fprintf(&b,"Flame graph storage failed: %v\n",err)}}
+	}
 	for _,name:=range []string{"heap","allocs","goroutine","block","mutex","threadcreate"}{
 		data,err:=snapshot(name)
 		if err!=nil{fmt.Fprintf(&b,"%s: %v\n",name,err);continue}

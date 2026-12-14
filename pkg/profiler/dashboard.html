@@ -11,7 +11,7 @@ button,select,a.download{font:inherit;padding:.5rem .85rem;border:1px solid #888
 button:disabled{opacity:.5;cursor:default}
 progress{width:100%;height:1rem}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid #8886;border-radius:.5rem;padding:1rem;max-height:65vh;overflow:auto;font:12px/1.5 ui-monospace,monospace}
-#status{font-weight:600}a{color:inherit}small{opacity:.8}
+#flameRows>div{display:flex;height:28px;gap:1px}#flameRows button{padding:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-radius:2px;font-size:12px;min-width:0;background:#dc964f;color:#111}#flame h2{font-size:1.15rem}#status{font-weight:600}a{color:inherit}small{opacity:.8}
 #hotspots{overflow:auto}#hotspots table{border-collapse:collapse;width:100%;font-size:13px}#hotspots td,#hotspots th{padding:5px;text-align:left;border-bottom:1px solid #8884}#hotspots td:first-child{overflow-wrap:anywhere;max-width:45vw}#hotspots meter{width:7rem}#hotspots h2{font-size:1.15rem}
 </style>
 <h1>Pelora Performance Profiler</h1>
@@ -20,27 +20,44 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid #8886;border-ra
 <label><input id="trace" type="checkbox"> Include 5-second runtime trace</label>
 <button id="record">Record profile</button><a href="/" target="_blank" rel="noopener">Open map</a></div>
 <progress id="progress" value="0" max="180"></progress><p id="status" role="status">Connecting…</p>
-<div class="controls"><button id="copy" disabled>Copy full report for AI</button><button id="download" disabled>Download profiling archive</button><button id="text" disabled>Download report with browser data</button></div>
+<div class="controls"><button id="summary" disabled>Copy AI summary</button><button id="copy" disabled>Copy full report for AI</button><button id="download" disabled>Download profiling archive</button><button id="text" disabled>Download report with browser data</button></div>
 <small>Public diagnostic mode: anyone who can reach this server can record or download profiles. Disable --profiler after testing. Only the most recent recording is saved in a temporary directory, until the next test or server shutdown. Do not share reports containing private source paths. Browser transfer sizes may be unavailable for cross-origin resources.</small>
 <section id="hotspots" hidden><h2>CPU hotspots — top cumulative cost</h2><table><thead><tr><th>Function</th><th>Self</th><th>Inclusive</th><th>Share</th></tr></thead><tbody id="hotspotRows"></tbody></table></section>
+<section id="flame" hidden><h2>CPU flame graph</h2><p>Top 120 sampled paths; other paths are grouped. Click a block to zoom; widths represent sampled CPU, not latency.</p><button id="flameReset">Reset zoom</button><div id="flameRows"></div></section>
 <pre id="report" tabindex="0">No report yet.</pre>
 <script>
 const $=id=>document.getElementById(id);
-let report='', lastStarted='', running=false, captureStart=0, captureEnd=0;
+let report='', summary='', lastStarted='', running=false, captureStart=0, captureEnd=0, clockOffset=0, flameRoot=null;
 const browser=new Map();
 const channel=typeof BroadcastChannel==='undefined'?null:new BroadcastChannel('pelora-profiler-v1');
 if(channel)channel.onmessage=event=>{
   const data=event.data;
-  if(data?.type!=='browser'||typeof data.pageID!=='string'||!Number.isFinite(data.timeOrigin)||!captureStart)return;
-  if(data.timeOrigin<captureStart-1000||captureEnd&&data.timeOrigin>captureEnd)return;
+  if(data?.type!=='browser'||data.captureID!==lastStarted||typeof data.pageID!=='string'||!Number.isFinite(data.timeOrigin)||!captureStart)return;
   if(browser.size>=20&&!browser.has(data.pageID))return;
   browser.set(data.pageID,data);
   if(report)show();
 };
-function combined(){
-  return report+'\n\n## Browser diagnostics (milliseconds; each page measured from navigation start)\n'+
-    (browser.size?JSON.stringify([...browser.values()],null,2):'No correlated browser navigation captured. Open or reload a map tab during recording.');
+function combined(compact=false){
+  return (compact?summary:report)+'\n\n## Browser diagnostics (capture-filtered; page-relative milliseconds; clock alignment approximate)\n'+
+    (browser.size?JSON.stringify([...browser.values()].map(data=>compact?{...data,timeline:data.timeline?.slice(-160),slowResources:data.slowResources?.slice(0,12)}:data),null,2):'No correlated browser samples. Keep a map tab open during recording.')+'\n\nInterpretation: 3d-requested to 3d-first-frame measures switching; 3d-marker-primitive-frame is not proof of visibility. Cesium active frame intervals exclude idle gaps; not continuous display FPS. Counters are approximate one-second buckets. Missing browser metrics are unavailable, not zero. Cached Server-Timing IDs may refer to an earlier response. Compare request IDs only when the server sample is present.\n';
 }
+function snapshot(){channel?.postMessage({type:'snapshot',id:lastStarted,start:captureStart-clockOffset,end:(captureEnd||Date.now()+clockOffset)-clockOffset});}
+function drawFlame(node){
+  const root=$('flameRows');root.replaceChildren();if(!node||!node.Value)return;
+  let level=[{node,width:100}];
+  for(let depth=0;level.length&&depth<32;depth++){
+    const row=document.createElement('div'),next=[];
+    for(const item of level){
+      const button=document.createElement('button');button.style.width=item.width+'%';
+      button.textContent=item.node.Name.split('/').pop();button.title=item.node.Name+' — '+(item.node.Value/1e9).toFixed(3)+' CPU s';button.onclick=()=>drawFlame(item.node);row.append(button);
+      let used=0;for(const child of item.node.Children||[]){const width=item.width*child.Value/item.node.Value;used+=width;next.push({node:child,width});}
+      if(item.width-used>0.001)next.push({node:{Name:'Self / remainder',Value:Math.max(1,item.node.Value-(item.node.Children||[]).reduce((a,c)=>a+c.Value,0))},width:item.width-used,blank:true});
+    }
+    root.append(row);if(!level.some(item=>item.node.Children?.length))break;
+    level=next;
+  }
+}
+$('flameReset').onclick=()=>drawFlame(flameRoot);
 function show(){
   $('report').textContent=combined();
   const cpu=report.split('\n## cpu:')[1]?.split('\n## ')[0];
@@ -60,27 +77,33 @@ function show(){
   }
   $('hotspots').hidden=!table.rows.length;
 }
-function enable(ready){for(const id of ['copy','download','text'])$(id).disabled=!ready;}
+function enable(ready){for(const id of ['summary','copy','download','text'])$(id).disabled=!ready;}
 async function refresh(){
   try{
+    const pollStart=Date.now();
     const response=await fetch('/profiler/state',{cache:'no-store'});
     if(!response.ok)throw Error('HTTP '+response.status);
     const s=await response.json();
+    if(s.ServerNow)clockOffset=Date.parse(s.ServerNow)-(pollStart+Date.now())/2;
     $('record').disabled=s.Busy;
     if(s.Busy){
-      if(lastStarted!==s.Started){browser.clear();captureStart=Date.parse(s.Started);captureEnd=0;lastStarted=s.Started;report='';$('report').textContent='Recording…';$('hotspots').hidden=true;enable(false);}
-      running=true;channel?.postMessage({type:'snapshot'});
-      const elapsed=Math.max(0,Math.floor((Date.now()-Date.parse(s.Started))/1000));
+      if(lastStarted!==s.Started){browser.clear();captureStart=Date.parse(s.Started);captureEnd=0;lastStarted=s.Started;report='';summary='';$('report').textContent='Recording…';$('hotspots').hidden=true;$('flame').hidden=true;enable(false);}
+      running=true;snapshot();
+      const elapsed=Math.max(0,Math.floor((Date.now()+clockOffset-Date.parse(s.Started))/1000));
       $('progress').max=s.Seconds;$('progress').value=Math.min(elapsed,s.Seconds);
       $('status').textContent='Recording… '+Math.min(elapsed,s.Seconds)+' / '+s.Seconds+' seconds';
     }else if(s.Ready){
       if(running||!report||lastStarted!==s.Started){
         if(lastStarted!==s.Started){browser.clear();}
-        running=false;captureStart=Date.parse(s.Started);captureEnd=Date.now();lastStarted=s.Started;
-        channel?.postMessage({type:'snapshot'});
+        running=false;captureStart=Date.parse(s.Started);captureEnd=Date.parse(s.Finished);lastStarted=s.Started;
+        snapshot();
         const response=await fetch('/profiler/report',{cache:'no-store'});
         if(!response.ok)throw Error('Report unavailable');
-        report=await response.text();show();enable(true);
+        report=await response.text();
+        const [short,graph]=await Promise.all([fetch('/profiler/summary',{cache:'no-store'}),fetch('/profiler/flame',{cache:'no-store'})]);
+        summary=short.ok?await short.text():report;
+        flameRoot=graph.ok?await graph.json():null;
+        $('flame').hidden=!flameRoot;drawFlame(flameRoot);show();enable(true);
       }
       $('progress').value=$('progress').max;
       $('status').textContent=s.Error?'Recording finished with error: '+s.Error:'Recording complete';
@@ -95,21 +118,25 @@ $('record').onclick=async()=>{
     await refresh();
   }catch(e){$('status').textContent=e.message;$('record').disabled=false;}
 };
-$('copy').onclick=async()=>{
+async function copyReport(compact){
+  const content=combined(compact);
   // The modern Clipboard API requires a secure context in most browsers.
   if(navigator.clipboard?.writeText){
-    try{await navigator.clipboard.writeText(combined());$('status').textContent='Report copied';return;}catch(_){}
+    try{await navigator.clipboard.writeText(content);$('status').textContent='Report copied';return;}catch(_){}
   }
   // HTTP: select the actual report and attempt the legacy copy command.
   const selection=window.getSelection();
   if(selection){
     const range=document.createRange();
+    $('report').textContent=content;
     range.selectNodeContents($('report'));
     selection.removeAllRanges();selection.addRange(range);
     try{if(document.execCommand('copy')){$('status').textContent='Report copied';return;}}catch(_){}
     $('status').textContent='Report selected. Press Ctrl+C / Cmd+C, or download the report.';
   }else{$('status').textContent='Clipboard unavailable; download the report.';}
-};
+}
+$('copy').onclick=()=>copyReport(false);
+$('summary').onclick=()=>copyReport(true);
 $('download').onclick=()=>{location.href='/profiler/archive';};
 $('text').onclick=()=>{const url=URL.createObjectURL(new Blob([combined()],{type:'text/markdown'}));const a=document.createElement('a');a.href=url;a.download='pelora-profile-with-browser.md';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
 (async function poll(){await refresh();setTimeout(poll,1000);})();

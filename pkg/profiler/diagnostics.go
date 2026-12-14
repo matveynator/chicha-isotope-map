@@ -52,6 +52,11 @@ func (w *measuredWriter) FlushError()error{
 	return err
 }
 
+func validRequestID(id string)bool{
+	if len(id)<8||len(id)>64{return false}
+	for _,c:=range id{if !(c>='a'&&c<='z'||c>='A'&&c<='Z'||c>='0'&&c<='9'||c=='-'){return false}}
+	return true
+}
 func traceableRoute(route string)bool{
 	switch route{case "/","/static/*","/api/cesium-terrain/*","/stream_markers","/stream_filtered_markers","/api/*","/stream_playback","/get_markers":return true}
 	return false

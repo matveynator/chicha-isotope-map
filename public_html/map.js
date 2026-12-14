@@ -633,37 +633,118 @@ let profilerChannel = null;
 if (window.peloraProfilerEnabled && typeof BroadcastChannel !== 'undefined') {
   profilerChannel = new BroadcastChannel('pelora-profiler-v1');
   const pageID = Math.random().toString(36).slice(2);
-  let longTasks = 0, longTaskMS = 0;
-  let observer;
+  let sequence = 0, events = [], buckets = new Map(), lostEvents = 0, bufferFull = false;
+  let capture = null;
+  let longTaskSupported = false;
   try {
-    observer = new PerformanceObserver(list => {
-      for (const entry of list.getEntries()) { longTasks++; longTaskMS += entry.duration; }
+    performance.setResourceTimingBufferSize(4000);
+    performance.addEventListener('resourcetimingbufferfull', () => { bufferFull = true; });
+    const observer = new PerformanceObserver(list => {
+      for (const entry of list.getEntries()) {
+        recordEvent('long-task', {durationMS:Math.round(entry.duration)}, entry.startTime);
+      }
     });
-    observer.observe({type: 'longtask', buffered: true});
+    observer.observe({type:'longtask',buffered:true});
+    longTaskSupported = true;
   } catch (_) { /* Optional browser metric. */ }
-  function sendProfilerSnapshot() {
-    const nav = performance.getEntriesByType('navigation')[0];
-    const resources = {};
-    for (const entry of performance.getEntriesByType('resource')) {
-      const kind = entry.initiatorType || 'other';
-      const stat = resources[kind] ||= {count:0, transferBytes:0, totalMS:0, maxMS:0};
-      stat.count++; stat.transferBytes += entry.transferSize || 0;
-      stat.totalMS += entry.duration; stat.maxMS = Math.max(stat.maxMS, entry.duration);
-    }
-    const marks = Object.fromEntries(performance.getEntriesByType('mark')
-      .filter(entry => mapStartupMarks.has(entry.name)).map(entry => [entry.name, Math.round(entry.startTime)]));
-    profilerChannel.postMessage({type:'browser', pageID, timeOrigin:performance.timeOrigin, marks, resources,
-      navigation: nav ? {dnsMS:nav.domainLookupEnd-nav.domainLookupStart, tcpMS:nav.connectEnd-nav.connectStart,
-        tlsMS:nav.secureConnectionStart ? nav.connectEnd-nav.secureConnectionStart : null,
-        ttfbMS:nav.responseStart-nav.requestStart, responseMS:nav.responseEnd-nav.responseStart,
-        domInteractiveMS:nav.domInteractive} : null,
-      longTasks, longTaskMS:Math.round(longTaskMS)});
+  function recordEvent(name, detail = {}, at = performance.now()) {
+    if (events.length >= 1000) { events.shift(); lostEvents++; }
+    events.push({name, atMS:Math.round(at), ...detail});
   }
-  profilerChannel.onmessage = event => { if (event.data?.type === 'snapshot') sendProfilerSnapshot(); };
-  window.addEventListener('pagehide', sendProfilerSnapshot);
-  window.addEventListener('load', sendProfilerSnapshot, {once:true});
-  // Startup milestones are sent immediately; no URLs, coordinates or credentials leave this browser.
-  window.peloraProfilerSnapshot = sendProfilerSnapshot;
+  window.peloraProfilerEvent = recordEvent;
+  window.peloraProfilerCount = (name, value = 1, peak = false) => {
+    const second = Math.floor(performance.now()/1000);
+    if (!buckets.has(second)) {
+      if (buckets.size >= 330) buckets.delete(buckets.keys().next().value);
+      buckets.set(second,{});
+    }
+    const row = buckets.get(second);
+    row[name] = peak ? Math.max(row[name]||0,value) : (row[name]||0)+value;
+  };
+  window.peloraProfilerID = () => pageID+'-'+(++sequence);
+  function resourceDetail(entry) {
+    let name='external '+(entry.initiatorType||'resource');
+    try {
+      const url=new URL(entry.name,location.href);
+      if(url.origin===location.origin) {
+        if(url.pathname.startsWith('/static/')) name=url.pathname.split('/').pop().replace(/[^a-zA-Z0-9._-]/g,'').slice(0,100);
+        else if(url.pathname.startsWith('/api/cesium-terrain/')) name='/api/cesium-terrain/*';
+        else if(url.pathname==='/stream_markers'||url.pathname==='/stream_filtered_markers')name=url.pathname;
+        else name=url.pathname.startsWith('/api/')?'/api/*':'same-origin resource';
+      }
+    } catch (_) {}
+    return {name,kind:entry.initiatorType||'other',id:entry.serverTiming?.find(t=>t.name==='pelora')?.description||null,
+      startMS:Math.round(entry.startTime),durationMS:Math.round(entry.duration),
+      protocol:entry.nextHopProtocol||null,ttfbMS:entry.responseStart&&entry.requestStart?Math.round(entry.responseStart-entry.requestStart):null,
+      downloadMS:entry.responseStart?Math.round(entry.responseEnd-entry.responseStart):null,
+      transferBytes:entry.transferSize||null,encodedBytes:entry.encodedBodySize||null,decodedBytes:entry.decodedBodySize||null,
+      status:entry.responseStatus||null};
+  }
+  function sendProfilerSnapshot() {
+    if(!capture)return;
+    const nav = performance.getEntriesByType('navigation')[0];
+    const start=capture.start-performance.timeOrigin, end=capture.end-performance.timeOrigin;
+    const resources = {};
+    const entries = performance.getEntriesByType('resource').filter(entry=>entry.startTime<=end&&entry.responseEnd>=start);
+    const details=entries.map(resourceDetail);
+    for(const entry of details){
+      const stat=resources[entry.kind]||={count:0,knownTransferBytes:0,unknownTransferCount:0,totalMS:0,maxMS:0};
+      stat.count++;stat.knownTransferBytes+=entry.transferBytes||0;if(entry.transferBytes===null)stat.unknownTransferCount++;
+      stat.totalMS+=entry.durationMS;stat.maxMS=Math.max(stat.maxMS,entry.durationMS);
+    }
+    const counters={};
+    for(const [second,values] of buckets){if(second*1000>end||second*1000+1000<start)continue;for(const [key,value] of Object.entries(values)){counters[key]=key.endsWith('-peak')?Math.max(counters[key]||0,value):(counters[key]||0)+value;}}
+    const timeline=events.filter(e=>e.atMS>=start&&e.atMS<=end);
+    const marks = Object.fromEntries(performance.getEntriesByType('mark')
+      .filter(entry=>mapStartupMarks.has(entry.name)).map(entry=>[entry.name,Math.round(entry.startTime)]));
+    profilerChannel.postMessage({type:'browser',captureID:capture.id,pageID,timeOrigin:performance.timeOrigin,
+      captureWindowMS:[Math.round(start),Math.round(end)],marks,timeline,counters,lostEvents,bufferFull,longTaskSupported,
+      resourceCount:details.length,resources,slowResources:details.sort((a,b)=>b.durationMS-a.durationMS).slice(0,35),
+      navigation:nav?{dnsMS:nav.domainLookupEnd-nav.domainLookupStart,tcpMS:nav.connectEnd-nav.connectStart,
+        tlsMS:nav.secureConnectionStart?nav.connectEnd-nav.secureConnectionStart:null,ttfbMS:nav.responseStart-nav.requestStart,
+        responseMS:nav.responseEnd-nav.responseStart,domInteractiveMS:nav.domInteractive,protocol:nav.nextHopProtocol||null}:null,
+      browserMemory:performance.memory?{usedJSHeapBytes:performance.memory.usedJSHeapSize,totalJSHeapBytes:performance.memory.totalJSHeapSize}:null});
+  }
+  profilerChannel.onmessage=event=>{
+    const data=event.data;
+    if(data?.type==='snapshot'&&typeof data.id==='string'&&Number.isFinite(data.start)&&Number.isFinite(data.end)){
+      capture={id:data.id,start:data.start,end:data.end};
+      sendProfilerSnapshot();
+    }
+  };
+  window.addEventListener('pagehide',sendProfilerSnapshot);
+  window.addEventListener('load',sendProfilerSnapshot,{once:true});
+  window.peloraProfilerSnapshot=sendProfilerSnapshot;
+}
+
+// Tag only diagnostics-enabled streams; application cache keys stay unchanged.
+function openProfiledEventSource(endpoint, params) {
+  if (!window.peloraProfilerID) return new EventSource(endpoint+'?'+params.toString());
+  const id=window.peloraProfilerID();
+  const url=new URLSearchParams(params);
+  url.set('pelora_profile_id',id);
+  const source=new EventSource(endpoint+'?'+url.toString());
+  const started=performance.now();
+  let finished=false,failed=false,first=false,closed=false;
+  window.peloraProfilerEvent('sse-start',{id,route:endpoint});
+  window.peloraProfilerCount('sse-started');
+  source.addEventListener('open',()=>window.peloraProfilerEvent('sse-open',{id,elapsedMS:Math.round(performance.now()-started)}));
+  const firstMarker=()=>{if(!first){first=true;window.peloraProfilerEvent('sse-first-message',{id,elapsedMS:Math.round(performance.now()-started)});}};
+  source.addEventListener('message',firstMarker);
+  source.addEventListener('markers',firstMarker);
+  source.addEventListener('done',()=>{finished=true;});
+  source.addEventListener('error',()=>{failed=true;});
+  const close=source.close.bind(source);
+  source.close=()=>{
+    if(!closed){
+      closed=true;
+      const outcome=finished?'done':failed?'error':'cancelled';
+      window.peloraProfilerCount('sse-'+outcome);
+      window.peloraProfilerEvent('sse-close',{id,outcome,elapsedMS:Math.round(performance.now()-started)});
+    }
+    close();
+  };
+  return source;
 }
 
 const mapStartupMarks = new Set();
@@ -673,7 +754,7 @@ function markMapStartup(name) {
   if (!measureMapStartup || mapStartupMarks.has(name)) return;
   mapStartupMarks.add(name);
   performance.mark(name);
-  window.peloraProfilerSnapshot?.();
+  window.peloraProfilerEvent?.(name);
 }
 
 function markFirstMarkerFrame() {
@@ -2382,6 +2463,7 @@ function useSpatialViewport(camera) {
 }
 
 function spatialMapFailed(error) {
+  window.peloraProfilerEvent?.("cesium-failed");
   console.error('Cesium map:', error);
   mapViewModeExplicit = true;
   syncSpatialMap(false);
@@ -2390,6 +2472,7 @@ function spatialMapFailed(error) {
 
 function syncSpatialMap(enabled) {
   if (enabled === spatialMapWanted || !spatialImagery) return;
+  window.peloraProfilerEvent?.(enabled ? "3d-requested" : "2d-requested");
   spatialMapWanted = enabled;
   document.getElementById('mapViewModeButton')?.setAttribute('aria-pressed', String(enabled));
   const generation = ++spatialMapGeneration;
@@ -2419,6 +2502,7 @@ function syncSpatialMap(enabled) {
   }
   spatialAssets.then(function() {
     if (generation !== spatialMapGeneration) return;
+    window.peloraProfilerEvent?.("cesium-assets-ready");
     const layer = spatialInitialLayer || getActiveBaseLayerName();
     spatialInitialLayer = null;
     [osmLayer, googleSatellite, mapboxSatellite].forEach(function(baseLayer) {
@@ -2436,9 +2520,12 @@ function syncSpatialMap(enabled) {
           if (generation !== spatialMapGeneration) return;
           surface.removeAttribute('aria-busy');
           markMapStartup('cesium-first-frame');
+          window.peloraProfilerEvent?.('3d-first-frame');
         },
         measurementsLoading: function() { return initialMeasurementsPending; },
-        markerFrame: function() { markMapStartup('cesium-marker-frame'); },
+        markerFrame: function() { markMapStartup('cesium-marker-frame'); window.peloraProfilerEvent?.('3d-marker-primitive-frame'); },
+        diagnostics: window.peloraProfilerEvent,
+        counter: window.peloraProfilerCount,
         moved: useSpatialViewport
       });
     } catch (error) {
@@ -2451,6 +2538,7 @@ function syncSpatialMap(enabled) {
     pendingSpatialSurface = null;
     spatialMapSession = {surface, layer: null, view, flatSetView, handlers, viewport: null};
     markMapStartup('cesium-initialized');
+    window.peloraProfilerEvent?.('3d-scene-created');
     updateMapAttributionPrefix();
     map.setView = function(center, zoom, options) {
       const result = flatSetView.call(map, center, zoom, options);
@@ -6432,7 +6520,7 @@ function startMarkerLayerStream(layerName, params, viewKey, handlers, refreshCac
       const url = new URLSearchParams(streamParams);
       url.set('batch', '1');
       if (measureMapStartup) url.set('perf', '1');
-      const source = new EventSource(endpoint + '?' + url.toString());
+      const source = openProfiledEventSource(endpoint,url);
       const markers = new Map();
       const superseded = new Set();
       let bytes = 0;
@@ -6462,6 +6550,7 @@ function startMarkerLayerStream(layerName, params, viewKey, handlers, refreshCac
           return;
         }
         markMapStartup('marker-received');
+        window.peloraProfilerCount?.('markers-received',records.length);
         if (supportsCache && bytes <= markerCacheMaxResponseBytes) {
           // UTF-16 length times three bounds the UTF-8 bytes without re-encoding.
           bytes += event.data.length * 3 + 1;
@@ -6505,6 +6594,7 @@ function startMarkerLayerStream(layerName, params, viewKey, handlers, refreshCac
     if (closed) return;
     const newerCoverage = [];
     let firstCachedMarker = true;
+    if (supportsCache) window.peloraProfilerCount?.(cached.length?'marker-cache-hit':'marker-cache-miss');
     if (cached.length) markMapStartup('marker-cache-hit');
     for (const entry of cached) {
       const fresh = !online || (!refreshCache && Date.now() - entry.savedAt < markerCacheFreshMilliseconds);
@@ -6766,6 +6856,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
   function enqueueMarkerRender(entry) {
     renderQueue.push(entry);
     pendingRenderItems += 1;
+    window.peloraProfilerCount?.('render-queue-peak',pendingRenderItems,true);
     if (!renderScheduled) {
       renderScheduled = true;
       requestAnimationFrame(drainRenderQueue);
@@ -6805,6 +6896,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
   }
 
   function renderQueuedMarker(m, layerName, provisional, replacesCache, requestRegion) {
+    window.peloraProfilerCount?.('marker-render-submissions');
     const group = markerLayerGroups[layerName];
     if (!group) {
       return;
@@ -7281,6 +7373,7 @@ function updateMarkers(forceReload, retainTrackPreview){
     }
     renderQueue.push(marker);
     pendingRenderItems += 1;
+    window.peloraProfilerCount?.('render-queue-peak',pendingRenderItems,true);
     if (!renderScheduled) {
       renderScheduled = true;
       requestAnimationFrame(drainRenderQueue);
@@ -7312,12 +7405,13 @@ function updateMarkers(forceReload, retainTrackPreview){
   }
 
   function renderQueuedMarker(marker) {
+    window.peloraProfilerCount?.('marker-render-submissions');
     renderTrackViewMarker(marker, map.getZoom(), marker.id || markerRenderKey(marker));
     markFirstMarkerFrame();
   }
 
   if (measureMapStartup) params.perf = '1';
-  const es = new EventSource('/stream_markers?' + new URLSearchParams(params));
+  const es = openProfiledEventSource('/stream_markers',new URLSearchParams(params));
   es.addEventListener('open', function() { markMapStartup('sse-open'); }, {once: true});
   markerStreamSource = es;
 
@@ -7342,6 +7436,7 @@ function updateMarkers(forceReload, retainTrackPreview){
     if (!mapViewModeExplicit && !spatialMapWanted && marker.trackType === 'plane') syncSpatialMap(true);
     markMapStartup('marker-received');
     trackViewMarkers.push(marker);
+    window.peloraProfilerCount?.('track-markers-accepted');
     enqueueMarker(marker);
   };
 

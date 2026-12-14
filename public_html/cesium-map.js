@@ -24,9 +24,12 @@ function createPeloraCesiumScene(container, options) {
     const concurrency = options.measurementsLoading?.() ? 1 : 4;
     if (requestsInFlight >= concurrency) return undefined;
     requestsInFlight++;
+    options.counter?.('terrain-requested');
+    options.counter?.('terrain-inflight-peak',requestsInFlight,true);
     return fetch('/api/cesium-terrain/' + level + '/' + x + '/' + y, {signal: abort.signal})
       .then(async function(response) {
         const heights = new Float32Array(65 * 65);
+        options.counter?.('terrain-http-'+response.status);
         if (response.status === 204) {
           if (emptyTerrainTiles.size >= 512) emptyTerrainTiles.delete(emptyTerrainTiles.values().next().value);
           emptyTerrainTiles.add(level + '/' + x + '/' + y);
@@ -47,7 +50,7 @@ function createPeloraCesiumScene(container, options) {
         if (tileCoverage.size >= 512) tileCoverage.delete(tileCoverage.keys().next().value);
         tileCoverage.set(level + '/' + x + '/' + y, coverage);
         return geometry(heights, level);
-      }).finally(function() { requestsInFlight--; });
+      }).catch(function(error){options.counter?.(error.name==='AbortError'?'terrain-cancelled':'terrain-failed');throw error;}).finally(function() { requestsInFlight--; });
   };
 
   function coveredByTerrain(cartographic) {
@@ -71,6 +74,22 @@ function createPeloraCesiumScene(container, options) {
     showRenderLoopErrors: false, msaaSamples: 1
   });
   const scene = widget.scene;
+  // Count actual Cesium render callbacks, not display refresh FPS. In
+  // request-render mode long gaps can be intentional idle time.
+  let previousFrame=0;
+  const stopDiagnostics=options.counter?scene.postRender.addEventListener(function(){
+    const now=performance.now();
+    options.counter('cesium-rendered-frames');
+    if(previousFrame&&now-previousFrame<250){
+      options.counter('cesium-active-frame-interval-count');
+      options.counter('cesium-active-frame-interval-ms',now-previousFrame);
+      options.counter('cesium-active-frame-interval-peak',now-previousFrame,true);
+    }
+    previousFrame=now;
+    options.counter('cesium-primitives-peak',primitiveByMarker.size,true);
+    options.counter('cesium-pending-peak',pending.size,true);
+    options.counter('cesium-awaiting-terrain-peak',awaitingTerrain.size,true);
+  }):null;
   const stopFirstFrame = scene.postRender.addEventListener(function() {
     stopFirstFrame();
     options.ready?.();
@@ -575,6 +594,8 @@ function createPeloraCesiumScene(container, options) {
     }
   }, CesiumAPI.ScreenSpaceEventType.LEFT_CLICK);
   const stopTerrain = scene.globe.tileLoadProgressEvent.addEventListener(function(remaining) {
+    options.counter?.('cesium-terrain-queue-peak',remaining,true);
+    if(remaining===0)options.diagnostics?.('cesium-terrain-queue-empty');
     if (remaining !== 0) return;
     if (terrainZoom !== undefined) zoomBy(terrainZoom, false);
     for (const marker of awaitingTerrain) {
@@ -607,6 +628,7 @@ function createPeloraCesiumScene(container, options) {
   }
 
   const stopCamera = scene.camera.moveEnd.addEventListener(function() {
+    options.diagnostics?.('cesium-camera-move-end');
     if (!zoomFrame) viewportChanged();
   });
   const cancelPointerZoom = () => cancelZoom();
@@ -620,7 +642,7 @@ function createPeloraCesiumScene(container, options) {
   resizeObserver.observe(container.parentElement);
   const stopRenderError = scene.renderError.addEventListener(function(sceneWithError, error) {
     queueMicrotask(function() {
-      if (!disposed) options.failed(error);
+      if (!disposed) { options.counter?.('cesium-render-errors'); options.failed(error); }
     });
   });
   return {
@@ -641,6 +663,7 @@ function createPeloraCesiumScene(container, options) {
       abort.abort();
       cancelZoom();
       stopFirstFrame();
+      stopDiagnostics?.();
       scene.canvas.removeEventListener('pointerdown', cancelPointerZoom);
       scene.canvas.removeEventListener('wheel', cancelPointerZoom);
       stopCamera();
