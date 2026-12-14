@@ -21,7 +21,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid #8886;border-ra
 <button id="record">Record profile</button><a href="/" target="_blank" rel="noopener">Open map</a></div>
 <progress id="progress" value="0" max="180"></progress><p id="status" role="status">Connecting…</p>
 <div class="controls"><button id="copy" disabled>Copy full report for AI</button><button id="download" disabled>Download profiling archive</button><button id="text" disabled>Download report with browser data</button></div>
-<small>Public diagnostic mode: anyone who can reach this server can record or download profiles. Disable --profiler after testing. Only the most recent recording is retained for 10 minutes. Do not share reports containing private source paths. Browser transfer sizes may be unavailable for cross-origin resources.</small>
+<small>Public diagnostic mode: anyone who can reach this server can record or download profiles. Disable --profiler after testing. Only the most recent recording is saved in a temporary directory, until the next test or server shutdown. Do not share reports containing private source paths. Browser transfer sizes may be unavailable for cross-origin resources.</small>
 <section id="hotspots" hidden><h2>CPU hotspots — top cumulative cost</h2><table><thead><tr><th>Function</th><th>Self</th><th>Inclusive</th><th>Share</th></tr></thead><tbody id="hotspotRows"></tbody></table></section>
 <pre id="report" tabindex="0">No report yet.</pre>
 <script>
@@ -68,13 +68,14 @@ async function refresh(){
     const s=await response.json();
     $('record').disabled=s.Busy;
     if(s.Busy){
-      if(lastStarted!==s.Started){browser.clear();captureStart=Date.parse(s.Started);captureEnd=0;lastStarted=s.Started;report='';$('hotspots').hidden=true;enable(false);}
+      if(lastStarted!==s.Started){browser.clear();captureStart=Date.parse(s.Started);captureEnd=0;lastStarted=s.Started;report='';$('report').textContent='Recording…';$('hotspots').hidden=true;enable(false);}
       running=true;channel?.postMessage({type:'snapshot'});
       const elapsed=Math.max(0,Math.floor((Date.now()-Date.parse(s.Started))/1000));
       $('progress').max=s.Seconds;$('progress').value=Math.min(elapsed,s.Seconds);
       $('status').textContent='Recording… '+Math.min(elapsed,s.Seconds)+' / '+s.Seconds+' seconds';
     }else if(s.Ready){
       if(running||!report||lastStarted!==s.Started){
+        if(lastStarted!==s.Started){browser.clear();}
         running=false;captureStart=Date.parse(s.Started);captureEnd=Date.now();lastStarted=s.Started;
         channel?.postMessage({type:'snapshot'});
         const response=await fetch('/profiler/report',{cache:'no-store'});

@@ -13,6 +13,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
@@ -31,9 +32,9 @@ import (
 var dashboard []byte
 
 const profileLimit = 8 << 20
-const retention = 10 * time.Minute
 
 type Service struct {
+	directory string
 	version, driver string
 	db *sql.DB
 	commands chan command
@@ -56,8 +57,8 @@ type state struct {
 }
 type record struct {
 	Started, Finished time.Time
-	Text string
-	Files map[string][]byte
+	Directory string
+	Text string // Transient until the report is written to disk.
 	Error string
 }
 type observation struct {
@@ -79,8 +80,14 @@ var latencyBounds = [...]time.Duration{
 // New starts the diagnostic owner. The caller must explicitly enable the public
 // profiler; there is no password or transport restriction on its endpoints.
 func New(version, driver string, db *sql.DB) (*Service, error) {
-	log.Print("WARNING: Profiler enabled at /profiler/ (public access, no authentication). Disable --profiler after testing.")
-	s := &Service{version:version, driver:driver, db:db,
+	// Use a private, process-specific directory to avoid symlink races or deleting
+	// another Pelora instance's recordings. Windows has no standard /tmp.
+	parent := "/tmp"
+	if runtime.GOOS == "windows" { parent = os.TempDir() }
+	directory, err := os.MkdirTemp(parent, "pelora-profiler-")
+	if err != nil { return nil, fmt.Errorf("profiler temporary directory: %w", err) }
+	log.Printf("WARNING: Profiler enabled at /profiler/ (public access, no authentication); recordings: %s. Disable --profiler after testing.", directory)
+	s := &Service{directory:directory, version:version, driver:driver, db:db,
 		commands:make(chan command), timings:make(chan observation, 2048), stop:make(chan struct{}), done:make(chan struct{})}
 	go s.run()
 	return s,nil
@@ -94,11 +101,11 @@ func (s *Service) Close() {
 // Only the session owner mutates state. Capture workers publish immutable results.
 func (s *Service) run() {
 	defer close(s.done)
+	defer func(){if err:=os.RemoveAll(s.directory);err!=nil{log.Printf("profiler cleanup: %v",err)}}()
 	var current state
+	var activeDirectory string
 	var routes map[string]*routeStats
 	finished := make(chan *record, 1)
-	expiry := time.NewTicker(time.Minute)
-	defer expiry.Stop()
 	for {
 		select {
 		case c := <-s.commands:
@@ -112,11 +119,32 @@ func (s *Service) run() {
 					c.reply <- state{Busy:true, Error:"A recording is already running"}
 					continue
 				}
+				// Invalidate and remove the previous test before starting another.
+				// Each test has a unique path so concurrent HTTP readers can never
+				// accidentally read a replacement recording.
+				current = state{}
+				if activeDirectory != "" {
+					if err := os.RemoveAll(activeDirectory); err != nil {
+						current.Error = "Cannot remove previous profiler test"
+						log.Printf("profiler cleanup: %v",err)
+						c.reply <- current
+						continue
+					}
+					activeDirectory = ""
+				}
+				directory,err:=os.MkdirTemp(s.directory,"test-")
+				if err!=nil{
+					current.Error="Cannot create profiler test directory"
+					log.Printf("profiler storage: %v",err)
+					c.reply<-current
+					continue
+				}
+				activeDirectory=directory
 				current = state{Busy:true, Started:time.Now(), Seconds:c.seconds}
 				routes = make(map[string]*routeStats)
-				go func(started time.Time, seconds int, tracing bool) {
-					finished <- s.capture(started, time.Duration(seconds)*time.Second, tracing)
-				}(current.Started,c.seconds,c.trace)
+				go func(started time.Time, seconds int, tracing bool, directory string) {
+					finished <- s.capture(started, time.Duration(seconds)*time.Second, tracing,directory)
+				}(current.Started,c.seconds,c.trace,directory)
 			}
 			c.reply <- current
 		case event := <-s.timings:
@@ -140,11 +168,17 @@ func (s *Service) run() {
 			}
 			result.Text += formatRoutes(routes)
 			current.Busy=false
-			current.Report=result
 			current.Error=result.Error
+			if err:=persistRecord(result);err!=nil{
+				current.Error="Cannot save profiler report"
+				log.Printf("profiler storage: %v",err)
+				if cleanupErr:=os.RemoveAll(activeDirectory);cleanupErr!=nil{log.Printf("profiler cleanup: %v",cleanupErr)}else{activeDirectory=""}
+			}else{
+				// Only metadata remains in memory after the capture.
+				result.Text=""
+				current.Report=result
+			}
 			routes=nil
-		case <-expiry.C:
-			if current.Report!=nil && time.Since(current.Report.Finished)>retention {current=state{}}
 		}
 	}
 }
@@ -244,16 +278,18 @@ func (s *Service) ServeHTTP(w http.ResponseWriter,r *http.Request){
 		if r.Method!=http.MethodGet{http.Error(w,"Method not allowed",405);return}
 		st,err:=s.exchange(r.Context(),command{action:"state"})
 		if err!=nil || st.Report==nil{http.Error(w,"No completed report",404);return}
-		if r.URL.Path=="/profiler/report"{
-			w.Header().Set("Content-Type","text/plain; charset=utf-8")
-			_,_=io.WriteString(w,st.Report.Text);return
-		}
-		w.Header().Set("Content-Type","application/zip")
-		w.Header().Set("Content-Disposition","attachment; filename=pelora-profile.zip")
-		z:=zip.NewWriter(w)
-		if f,e:=z.Create("report.md");e==nil{_,_=io.WriteString(f,st.Report.Text)}
-		for name,data:=range st.Report.Files{if f,e:=z.Create(name);e==nil{_,_=f.Write(data)}}
-		_ = z.Close()
+		root,err:=os.OpenRoot(st.Report.Directory)
+		if err!=nil{http.Error(w,"Report no longer available",404);return}
+		defer root.Close()
+		name:="report.md"
+		contentType:="text/plain; charset=utf-8"
+		if r.URL.Path=="/profiler/archive"{name="pelora-profile.zip";contentType="application/zip"}
+		file,err:=root.Open(name)
+		if err!=nil{http.Error(w,"Report no longer available",404);return}
+		defer file.Close()
+		w.Header().Set("Content-Type",contentType)
+		if name=="pelora-profile.zip"{w.Header().Set("Content-Disposition","attachment; filename=pelora-profile.zip")}
+		http.ServeContent(w,r,name,time.Time{},file)
 	default:http.NotFound(w,r)
 	}
 }
@@ -263,6 +299,54 @@ func (s *Service) respond(w http.ResponseWriter,r *http.Request,c command){
 	w.Header().Set("Content-Type","application/json")
 	if c.action=="record" && st.Error!=""{w.WriteHeader(http.StatusConflict)}
 	_ = json.NewEncoder(w).Encode(struct{Busy,Ready bool;Started time.Time;Seconds int;Error string}{st.Busy,st.Report!=nil,st.Started,st.Seconds,st.Error})
+}
+
+// persistRecord builds the downloadable archive on disk before publishing the
+// recording. Opening the finished archive avoids mixing two tests during downloads.
+func persistRecord(r *record) error {
+	root,err:=os.OpenRoot(r.Directory)
+	if err!=nil{return err}
+	defer root.Close()
+	if err:=root.WriteFile("report.md",[]byte(r.Text),0600);err!=nil{return err}
+	file,err:=root.OpenFile("pelora-profile.zip",os.O_CREATE|os.O_EXCL|os.O_WRONLY,0600)
+	if err!=nil{return err}
+	z:=zip.NewWriter(file)
+	for _,name:=range []string{"report.md","cpu.pprof","heap.pprof","allocs.pprof","goroutine.pprof","block.pprof","mutex.pprof","threadcreate.pprof","runtime.trace"}{
+		source,err:=root.Open(name)
+		if errors.Is(err,os.ErrNotExist)&&name!="report.md"{continue}
+		if err!=nil{_ = z.Close();_ = file.Close();return err}
+		entry,err:=z.Create(name)
+		if err==nil{_,err=io.Copy(entry,source)}
+		err=errors.Join(err,source.Close())
+		if err!=nil{_ = z.Close();_ = file.Close();return err}
+	}
+	return errors.Join(z.Close(),file.Close())
+}
+
+// CPU and trace streams are written directly to disk, with the same per-profile
+// bound as the transient buffers used for Go snapshot parsing.
+type limitedFile struct{
+	file *os.File
+	size int
+	err error
+}
+func createLimitedFile(root *os.Root,name string)(*limitedFile,error){
+	f,err:=root.OpenFile(name,os.O_CREATE|os.O_EXCL|os.O_WRONLY,0600)
+	if err!=nil{return nil,err}
+	return &limitedFile{file:f},nil
+}
+func(f *limitedFile)Write(p []byte)(int,error){
+	if f.err!=nil{return 0,f.err}
+	if len(p)>profileLimit-f.size{f.err=errors.New("profile size limit exceeded");return 0,f.err}
+	n,err:=f.file.Write(p);f.size+=n
+	if err!=nil{f.err=err}
+	return n,err
+}
+func(f *limitedFile)finish(root *os.Root,name string)error{
+	err:=errors.Join(f.err,f.file.Close())
+	if err==nil&&f.size==0{err=errors.New("empty profile")}
+	if err!=nil{err=errors.Join(err,root.Remove(name))}
+	return err
 }
 
 // Retain complete profiles only; a full buffer cannot grow without bound.
@@ -319,8 +403,8 @@ func schedulerSummary(before []uint64)string{
 	}
 	return b.String()+"\n"
 }
-func (s *Service) capture(start time.Time,duration time.Duration,tracing bool)*record{
-	r:=&record{Started:start,Files:make(map[string][]byte)}
+func (s *Service) capture(start time.Time,duration time.Duration,tracing bool,directory string)*record{
+	r:=&record{Started:start,Directory:directory}
 	var b strings.Builder
 	fmt.Fprintf(&b,"# Pelora performance report\n\nVersion: %s\nGo: %s\nPlatform: %s/%s\nDatabase: %s\nCPU count: %d\nGOMAXPROCS: %d\nStarted: %s\nRequested seconds: %.0f\n",s.version,runtime.Version(),runtime.GOOS,runtime.GOARCH,s.driver,runtime.NumCPU(),runtime.GOMAXPROCS(0),start.UTC().Format(time.RFC3339),duration.Seconds())
 	if info,ok:=debug.ReadBuildInfo();ok{for _,v:=range info.Settings{if v.Key=="vcs.revision"||v.Key=="vcs.modified"{fmt.Fprintf(&b,"%s: %s\n",v.Key,v.Value)}}}
@@ -328,16 +412,32 @@ func (s *Service) capture(start time.Time,duration time.Duration,tracing bool)*r
 	before:=make(map[string][]byte)
 	for _,name:=range []string{"allocs","block","mutex"}{if data,err:=snapshot(name);err==nil{before[name]=data}}
 	schedulerBefore,_:=schedulerCounts()
-	var cpu,traceBuf limitedBuffer
-	if err:=pprof.StartCPUProfile(&cpu);err!=nil{r.Error=err.Error();r.Text=b.String()+"\nCPU profile failed: "+r.Error;r.Finished=time.Now();return r}
+	root,err:=os.OpenRoot(directory)
+	if err!=nil{r.Error=err.Error();r.Text=b.String()+"\nProfiler storage failed: "+r.Error;r.Finished=time.Now();return r}
+	defer root.Close()
+	cpu,err:=createLimitedFile(root,"cpu.pprof")
+	if err!=nil{r.Error=err.Error();r.Text=b.String()+"\nCPU profile file failed: "+r.Error;r.Finished=time.Now();return r}
+	if err:=pprof.StartCPUProfile(cpu);err!=nil{
+		_ = cpu.file.Close();_ = root.Remove("cpu.pprof")
+		r.Error=err.Error();r.Text=b.String()+"\nCPU profile failed: "+r.Error;r.Finished=time.Now();return r
+	}
 	// Pelora has no other block profiler; restore the normal disabled rate.
 	runtime.SetBlockProfileRate(1000000)
 	oldMutex:=runtime.SetMutexProfileFraction(10)
 	var traceTimer *time.Timer
 	var traceEnd <-chan time.Time
 	traceActive:=false
+	var traceFile *limitedFile
 	if tracing {
-		if err:=trace.Start(&traceBuf);err==nil{traceActive=true;traceTimer=time.NewTimer(5*time.Second);traceEnd=traceTimer.C}else{fmt.Fprintf(&b,"Trace unavailable: %v\n",err)}
+		traceFile,err=createLimitedFile(root,"runtime.trace")
+		if err==nil{
+			if err=trace.Start(traceFile);err==nil{
+				traceActive=true;traceTimer=time.NewTimer(5*time.Second);traceEnd=traceTimer.C
+			}else{
+				_ = traceFile.file.Close();_ = root.Remove("runtime.trace");traceFile=nil
+			}
+		}
+		if err!=nil{fmt.Fprintf(&b,"Trace unavailable: %v\n",err)}
 	}
 	timer:=time.NewTimer(duration)
 	ticker:=time.NewTicker(5*time.Second)
@@ -359,9 +459,9 @@ recording:
 	r.Finished=time.Now()
 	fmt.Fprintf(&b,"After: %s\nActual seconds: %.2f\n",s.runtimeSnapshot(),r.Finished.Sub(start).Seconds())
 	b.WriteString(schedulerSummary(schedulerBefore))
-	if !cpu.exceeded && cpu.Len()>0{r.Files["cpu.pprof"]=cpu.Bytes()}else{b.WriteString("CPU profile exceeded limit or was empty.\n")}
-	if tracing && !traceBuf.exceeded && traceBuf.Len()>0{r.Files["runtime.trace"]=traceBuf.Bytes()}
-	if tracing && traceBuf.exceeded{b.WriteString("Trace exceeded size limit; omitted.\n")}
+	if err:=cpu.finish(root,"cpu.pprof");err!=nil{fmt.Fprintf(&b,"CPU profile omitted: %v\n",err)}
+	if traceFile!=nil{if err:=traceFile.finish(root,"runtime.trace");err!=nil{fmt.Fprintf(&b,"Trace omitted: %v\n",err)}}
+	if data,err:=root.ReadFile("cpu.pprof");err==nil{b.WriteString(analyze("cpu",data))}
 	for _,name:=range []string{"heap","allocs","goroutine","block","mutex","threadcreate"}{
 		data,err:=snapshot(name)
 		if err!=nil{fmt.Fprintf(&b,"%s: %v\n",name,err);continue}
@@ -369,10 +469,11 @@ recording:
 			diff,err:=deltaProfile(initial,data)
 			if err!=nil{fmt.Fprintf(&b,"%s delta unavailable: %v; cumulative snapshot follows\n",name,err)}else{data=diff}
 		}
-		r.Files[name+".pprof"]=data
-	}
-	for _,name:=range []string{"cpu","heap","allocs","block","mutex","goroutine","threadcreate"}{
-		if data:=r.Files[name+".pprof"];len(data)>0{b.WriteString(analyze(name,data))}
+		if err:=root.WriteFile(name+".pprof",data,0600);err!=nil{
+			_ = root.Remove(name+".pprof")
+			fmt.Fprintf(&b,"%s storage: %v\n",name,err);continue
+		}
+		b.WriteString(analyze(name,data))
 	}
 	b.WriteString("\nInterpretation: sampled inclusive CPU/blocked time is not wall-clock latency or exact call count. Concurrent waits can exceed elapsed time. Heap and goroutines are end snapshots. Block/mutex sampling is approximate. Browser timings are separate local observations.\n")
 	r.Text=b.String()

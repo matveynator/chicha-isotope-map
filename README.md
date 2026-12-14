@@ -273,7 +273,12 @@ on a trusted network or restrict access externally; disable it after testing.
 The recording POST still checks the browser origin host and custom header.
 On ordinary HTTP, the copy button falls back to selecting and copying the
 report; downloading the report works even when clipboard access is unavailable.
-Only the latest capture is kept in process memory for 10 minutes. CPU, heap,
+Only one capture is stored per running Pelora instance, in a private directory
+`/tmp/pelora-profiler-*` (Windows: system temporary directory). The previous
+recording is deleted before a new one begins, and the temporary directory is
+removed on normal server shutdown. There is no automatic 10-minute expiry.
+CPU and trace streams are written directly to disk; snapshot analysis uses
+bounded transient memory. CPU, heap,
 allocations, goroutines, block and mutex samples, optional five-second runtime
 trace, SQL pool counters, runtime snapshots and per-route wall-clock statistics
 are included. Block and mutex sampling adds overhead while recording. Browser

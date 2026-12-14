@@ -1,9 +1,12 @@
 package profiler
 
 import (
+	"archive/zip"
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -55,21 +58,60 @@ func TestPublicHTTPAndHTTPS(t *testing.T) {
 		t.Fatalf("public HTTP recording: %d", w.Code)
 	}
 }
-func TestProfileCaptureAndReport(t *testing.T){
-	s,err:=New("test","sqlite",nil);if err!=nil{t.Fatal(err)};defer s.Close()
-	st,err:=s.exchange(context.Background(),command{action:"record",seconds:1});if err!=nil||!st.Busy{t.Fatal(st,err)}
-	st,err=s.exchange(context.Background(),command{action:"record",seconds:1});if err!=nil||st.Error==""{t.Fatal("overlapping capture accepted")}
-	deadline:=time.Now().Add(10*time.Second)
-	for time.Now().Before(deadline){
-		st,err=s.exchange(context.Background(),command{action:"state"});if err!=nil{t.Fatal(err)}
-		if st.Report!=nil{
-			if st.Report.Error!=""{t.Fatal(st.Report.Error)}
-			if len(st.Report.Files["cpu.pprof"])==0||!strings.Contains(st.Report.Text,"HTTP handler wall time"){t.Fatal("missing report")}
-			return
-		}
-		time.Sleep(25*time.Millisecond)
+func TestProfileCaptureAndReport(t *testing.T) {
+	s,err:=New("test","sqlite",nil)
+	if err!=nil{t.Fatal(err)}
+	defer s.Close()
+	ctx:=context.Background()
+	start:=func(){
+		st,err:=s.exchange(ctx,command{action:"record",seconds:1})
+		if err!=nil||!st.Busy||st.Error!=""{t.Fatal(st,err)}
 	}
-	t.Fatal("capture did not finish")
+	wait:=func()*record{
+		deadline:=time.Now().Add(10*time.Second)
+		for time.Now().Before(deadline){
+			st,err:=s.exchange(ctx,command{action:"state"})
+			if err!=nil{t.Fatal(err)}
+			if st.Report!=nil{
+				if st.Report.Error!=""{t.Fatal(st.Report.Error)}
+				return st.Report
+			}
+			if !st.Busy&&st.Error!=""{t.Fatal(st.Error)}
+			time.Sleep(25*time.Millisecond)
+		}
+		t.Fatal("capture did not finish")
+		return nil
+	}
+	start()
+	st,err:=s.exchange(ctx,command{action:"record",seconds:1})
+	if err!=nil||st.Error==""{t.Fatal("overlapping capture accepted")}
+	first:=wait()
+	info,err:=os.Stat(filepath.Join(first.Directory,"cpu.pprof"))
+	if err!=nil||info.Size()==0{t.Fatal("missing CPU profile",err)}
+	text,err:=os.ReadFile(filepath.Join(first.Directory,"report.md"))
+	if err!=nil||!strings.Contains(string(text),"HTTP handler wall time")||first.Text!=""{t.Fatal("missing disk report",err)}
+	z,err:=zip.OpenReader(filepath.Join(first.Directory,"pelora-profile.zip"))
+	if err!=nil{t.Fatal(err)}
+	names:=make(map[string]bool)
+	for _,file:=range z.File{names[file.Name]=true}
+	if err:=z.Close();err!=nil{t.Fatal(err)}
+	if !names["report.md"]||!names["cpu.pprof"]{t.Fatal("missing archive files")}
+	for _,path:=range []string{"/profiler/report","/profiler/archive"}{
+		w:=httptest.NewRecorder()
+		s.ServeHTTP(w,httptest.NewRequest("GET","http://example.com"+path,nil))
+		if w.Code!=http.StatusOK||w.Body.Len()==0{t.Fatal("missing download",path,w.Code)}
+	}
+	start()
+	if _,err:=os.Stat(first.Directory);!os.IsNotExist(err){t.Fatal("previous capture remains",err)}
+	w:=httptest.NewRecorder()
+	s.ServeHTTP(w,httptest.NewRequest("GET","http://example.com/profiler/report",nil))
+	if w.Code!=http.StatusNotFound{t.Fatal("old report still available",w.Code)}
+	second:=wait()
+	if first.Directory==second.Directory{t.Fatal("capture path was reused")}
+	entries,err:=os.ReadDir(s.directory)
+	if err!=nil||len(entries)!=1{t.Fatal("expected exactly one capture",entries,err)}
+	s.Close()
+	if _,err:=os.Stat(s.directory);!os.IsNotExist(err){t.Fatal("temporary directory remains after shutdown",err)}
 }
 func TestRoutesDoNotLeakParameters(t *testing.T){
 	if got:=routeName("/api/cesium-terrain/1/2/3");got!="/api/cesium-terrain/*"{t.Fatal(got)}
