@@ -25,6 +25,7 @@ function createPeloraCesiumScene(container, options) {
     if (requestsInFlight >= concurrency) return undefined;
     requestsInFlight++;
     options.counter?.('terrain-requested');
+    window.peloraProfilerRepeat?.('terrain',level+'/'+x+'/'+y);
     options.counter?.('terrain-inflight-peak',requestsInFlight,true);
     return fetch('/api/cesium-terrain/' + level + '/' + x + '/' + y, {signal: abort.signal})
       .then(async function(response) {

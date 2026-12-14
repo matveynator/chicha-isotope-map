@@ -48,9 +48,14 @@ function correlations(){
   }
   return matches.sort((a,b)=>b.server.DurationMS-a.server.DurationMS).slice(0,40);
 }
+function compactTimeline(events){
+  const milestones=events.filter(e=>/^(3d-|2d-|cesium-|viewport-|leaflet-|map-interface|visible-markers-complete|marker-frame)/.test(e.name));
+  const selected=new Set([...milestones.slice(0,35),...milestones.slice(-35),...events.slice(-25)]);
+  return [...selected].sort((a,b)=>a.atMS-b.atMS);
+}
 function combined(compact=false){
   return (compact?summary:report)+'\n\n## Browser diagnostics (capture-filtered; page-relative milliseconds; clock alignment approximate)\n'+
-    (browser.size?JSON.stringify([...browser.values()].map(data=>compact?{...data,timeline:data.timeline?.slice(-160),slowResources:data.slowResources?.slice(0,12)}:data),null,2):'No correlated browser samples. Keep a map tab open during recording.')+'\n\n## Matched server/browser requests (bounded, by request ID)\n'+JSON.stringify(correlations(),null,2)+'\n\nInterpretation: 3d-requested to 3d-first-frame measures switching; 3d-marker-primitive-frame is not proof of visibility. Cesium active frame intervals exclude idle gaps; not continuous display FPS. Counters are approximate one-second buckets. Missing browser metrics are unavailable, not zero. Cached Server-Timing IDs may refer to an earlier response. Compare request IDs only when the server sample is present.\n';
+    (browser.size?JSON.stringify([...browser.values()].map(data=>compact?{...data,timeline:compactTimeline(data.timeline||[]),timelineOriginalCount:data.timeline?.length||0,slowResources:data.slowResources?.slice(0,12)}:data),null,2):'No correlated browser samples. Keep a map tab open during recording.')+'\n\n## Matched server/browser requests (bounded, by request ID)\n'+JSON.stringify(correlations().slice(0,compact?15:40),null,2)+'\n\nInterpretation: 3d-requested to 3d-first-frame measures switching; 3d-marker-primitive-frame is not proof of visibility. Cesium active frame intervals exclude idle gaps; not continuous display FPS. Counters are approximate one-second buckets. Repeat counts compare anonymous page-local keys over the page lifetime (bounded history); repeated requests can be legitimate. Compact timeline is selected, not exhaustive. Missing browser metrics are unavailable, not zero. Cached Server-Timing IDs may refer to an earlier response. Compare request IDs only when the server sample is present.\n';
 }
 function snapshot(){channel?.postMessage({type:'snapshot',id:lastStarted,start:captureStart-clockOffset,end:(captureEnd||Date.now()+clockOffset)-clockOffset});}
 function drawFlame(node){

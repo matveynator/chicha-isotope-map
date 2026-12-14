@@ -635,6 +635,8 @@ if (window.peloraProfilerEnabled && typeof BroadcastChannel !== 'undefined') {
   const pageID = Math.random().toString(36).slice(2);
   let sequence = 0, events = [], buckets = new Map(), lostEvents = 0, bufferFull = false;
   let capture = null;
+  const seenRequests=new Map();
+  let requestSignature=0;
   let longTaskSupported = false;
   try {
     performance.setResourceTimingBufferSize(4000);
@@ -662,6 +664,13 @@ if (window.peloraProfilerEnabled && typeof BroadcastChannel !== 'undefined') {
     row[name] = peak ? Math.max(row[name]||0,value) : (row[name]||0)+value;
   };
   window.peloraProfilerID = () => pageID+'-'+(++sequence);
+  // Keys stay in browser memory. Export only a page-local sequence number.
+  window.peloraProfilerRepeat = (kind,key) => {
+    const local=kind+':'+key;
+    if(seenRequests.has(local)){window.peloraProfilerCount(kind+'-repeat');return seenRequests.get(local);}
+    if(seenRequests.size>=2048)seenRequests.delete(seenRequests.keys().next().value);
+    const signature=++requestSignature;seenRequests.set(local,signature);return signature;
+  };
   function resourceDetail(entry) {
     let name='external '+(entry.initiatorType||'resource');
     try {
@@ -673,7 +682,7 @@ if (window.peloraProfilerEnabled && typeof BroadcastChannel !== 'undefined') {
         else name=url.pathname.startsWith('/api/')?'/api/*':'same-origin resource';
       }
     } catch (_) {}
-    return {name,kind:entry.initiatorType||'other',id:entry.serverTiming?.find(t=>t.name==='pelora')?.description||null,
+    return {name,kind:entry.initiatorType||'other',deliveryType:entry.deliveryType||null,id:entry.serverTiming?.find(t=>t.name==='pelora')?.description||null,
       startMS:Math.round(entry.startTime),durationMS:Math.round(entry.duration),
       protocol:entry.nextHopProtocol||null,ttfbMS:entry.responseStart&&entry.requestStart?Math.round(entry.responseStart-entry.requestStart):null,
       downloadMS:entry.responseStart?Math.round(entry.responseEnd-entry.responseStart):null,
@@ -722,11 +731,12 @@ function openProfiledEventSource(endpoint, params) {
   if (!window.peloraProfilerID) return new EventSource(endpoint+'?'+params.toString());
   const id=window.peloraProfilerID();
   const url=new URLSearchParams(params);
+  const signature=window.peloraProfilerRepeat('sse',endpoint+'?'+url.toString());
   url.set('pelora_profile_id',id);
   const source=new EventSource(endpoint+'?'+url.toString());
   const started=performance.now();
   let finished=false,failed=false,first=false,closed=false;
-  window.peloraProfilerEvent('sse-start',{id,route:endpoint});
+  window.peloraProfilerEvent('sse-start',{id,route:endpoint,signature});
   window.peloraProfilerCount('sse-started');
   source.addEventListener('open',()=>window.peloraProfilerEvent('sse-open',{id,elapsedMS:Math.round(performance.now()-started)}));
   const firstMarker=()=>{if(!first){first=true;window.peloraProfilerEvent('sse-first-message',{id,elapsedMS:Math.round(performance.now()-started)});}};
@@ -6980,6 +6990,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
       return;
     }
     streamsFinalized = true;
+    window.peloraProfilerEvent?.('viewport-queue-complete',{load:loadToken});
     finishInitialMeasurements();
     const connection = navigator.connection;
     const slowConnection = connection && (connection.saveData || connection.rtt >= 200 || connection.downlink <= 3);
@@ -7270,6 +7281,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
 function updateMarkers(forceReload, retainTrackPreview){
   if (spatialMapWanted && spatialInitialLayer && !spatialMapSession) return;
   const loadToken = ++markerLoadToken;
+  window.peloraProfilerEvent?.('viewport-update-start',{load:loadToken,mode:spatialMapSession?'3d':'2d'});
   const loadingEl = document.getElementById('loadingOverlay');
   if (trackPlaybackActive || trackViewPlaybackActive) {
     if (forceReload && trackViewPlaybackActive) {
@@ -7351,6 +7363,7 @@ function updateMarkers(forceReload, retainTrackPreview){
       if (circleMarkers[key] === preview) removeMarkerByKey(key);
     });
     trackViewMarkersReady = true;
+    window.peloraProfilerEvent?.('viewport-queue-complete',{load:loadToken});
     finishInitialMeasurements();
     markerSettledToken = loadToken;
     if (loadingEl) loadingEl.style.display = 'none';

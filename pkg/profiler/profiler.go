@@ -32,6 +32,9 @@ import (
 //go:embed dashboard.html
 var dashboard []byte
 
+// BuildRevision is injected by release builds that disable automatic VCS metadata.
+var BuildRevision string
+
 const profileLimit = 8 << 20
 
 type Service struct {
@@ -440,9 +443,10 @@ func schedulerSummary(before []uint64)string{
 func (s *Service) capture(start time.Time,duration time.Duration,tracing bool,directory string)*record{
 	r:=&record{Started:start,Directory:directory}
 	var b strings.Builder
-	fmt.Fprintf(&b,"# Pelora performance report\n\nVersion: %s\nGo: %s\nPlatform: %s/%s\nDatabase: %s\nCPU count: %d\nGOMAXPROCS: %d\nStarted: %s\nRequested seconds: %.0f\n",s.version,runtime.Version(),runtime.GOOS,runtime.GOARCH,s.driver,runtime.NumCPU(),runtime.GOMAXPROCS(0),start.UTC().Format(time.RFC3339),duration.Seconds())
-	buildRevision:="unknown (build metadata unavailable)"
-	if info,ok:=debug.ReadBuildInfo();ok{for _,v:=range info.Settings{if v.Key=="vcs.revision"{buildRevision=v.Value};if v.Key=="vcs.modified"{fmt.Fprintf(&b,"%s: %s\n",v.Key,v.Value)}}}
+	fmt.Fprintf(&b,"# Pelora performance report\n\nReport schema: 2\nVersion: %s\nGo: %s\nPlatform: %s/%s\nDatabase: %s\nCPU count: %d\nGOMAXPROCS: %d\nStarted: %s\nRequested seconds: %.0f\n",s.version,runtime.Version(),runtime.GOOS,runtime.GOARCH,s.driver,runtime.NumCPU(),runtime.GOMAXPROCS(0),start.UTC().Format(time.RFC3339),duration.Seconds())
+	buildRevision:=BuildRevision
+	if buildRevision==""{buildRevision="unknown (build metadata unavailable)"}
+	if info,ok:=debug.ReadBuildInfo();ok{for _,v:=range info.Settings{if v.Key=="vcs.revision"&&v.Value!=""{buildRevision=v.Value};if v.Key=="vcs.modified"{fmt.Fprintf(&b,"%s: %s\n",v.Key,v.Value)}}}
 	fmt.Fprintf(&b,"Git revision: %s\nDEM model: %s\n",buildRevision,s.model)
 	fmt.Fprintf(&b,"\n## Runtime snapshots (DB wait and GC counters are cumulative)\nBefore: %s\n",s.runtimeSnapshot())
 	before:=make(map[string][]byte)
