@@ -3,6 +3,7 @@ package environment
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	_ "embed"
 	"encoding/binary"
 	"fmt"
@@ -12,6 +13,10 @@ import (
 
 //go:embed egm96-15.pgm.gz
 var compressedEGM96 string
+
+func EGM96Revision() string {
+	return fmt.Sprintf("egm96-15-%x", sha256.Sum256([]byte(compressedEGM96)))
+}
 
 // EGM96 loads the public-domain NGA grid distributed by GeographicLib.
 func EGM96() (func(Location) *float64, error) {

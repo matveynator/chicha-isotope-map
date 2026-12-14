@@ -83,7 +83,7 @@ type observation struct {
 type routeStats struct {
 	count uint64
 	cancelled, failed uint64
-	value uint64
+	value, maximumValue uint64
 	total, maximum time.Duration
 	bins [13]uint64
 }
@@ -244,17 +244,25 @@ func Enabled(ctx context.Context) bool {
 	_,ok:=ctx.Value(serviceKey{}).(*Service)
 	return ok
 }
-func Stage(ctx context.Context,name string,start time.Time,elapsed time.Duration){
-	if ctx==nil{return}
-	s,ok:=ctx.Value(serviceKey{}).(*Service)
-	if !ok||elapsed<=0{return}
-	switch name{
-	case "markers/first-send","markers/sql-query","markers/sql-first-row","markers/sql-first-page","markers/cards",
-		"filtered/first-send","filtered/sql-query","filtered/sql-first-row","filtered/sql-first-page","filtered/cards",
-		"dem/queue","dem/render","dem/raster-load","sse/flush","sse/gzip-flush","sse/transport-flush","api/cache-load":
-	default:return
+func Stage(ctx context.Context, name string, start time.Time, elapsed time.Duration) {
+	if ctx == nil {
+		return
 	}
-	select{case s.timings<-observation{route:"stage:"+name,start:start,elapsed:elapsed}:default:}
+	s, ok := ctx.Value(serviceKey{}).(*Service)
+	if !ok || elapsed <= 0 {
+		return
+	}
+	switch name {
+	case "markers/first-send", "markers/sql-query", "markers/sql-first-row", "markers/sql-first-page", "markers/cards",
+		"filtered/first-send", "filtered/sql-query", "filtered/sql-first-row", "filtered/sql-first-page", "filtered/cards",
+		"dem/queue", "dem/render", "dem/raster-load", "database/queue", "sse/serialize", "sse/flush", "sse/gzip-flush", "sse/transport-flush", "api/cache-load":
+	default:
+		return
+	}
+	select {
+	case s.timings <- observation{route: "stage:" + name, start: start, elapsed: elapsed}:
+	default:
+	}
 }
 func routeName(path string)string{
 	switch path {

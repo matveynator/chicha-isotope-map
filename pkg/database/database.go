@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/matveynator/chicha-isotope-map/pkg/profiler"
 )
 
 // Database represents the interface for interacting with the database.
@@ -230,9 +232,18 @@ func (db *Database) withSerializedConnectionFor(ctx context.Context, kind Worklo
 		return fn(ctx, db.DB)
 	}
 
+	var queued time.Time
+	if profiler.Enabled(ctx) {
+		queued = time.Now()
+	}
 	job := serializedJob{
-		ctx:    ctx,
-		fn:     func(c context.Context, conn *sql.DB) (any, error) { return nil, fn(c, conn) },
+		ctx: ctx,
+		fn: func(c context.Context, conn *sql.DB) (any, error) {
+			if !queued.IsZero() {
+				profiler.Stage(c, "database/queue", queued, time.Since(queued))
+			}
+			return nil, fn(c, conn)
+		},
 		result: make(chan serializedResult, 1),
 		kind:   kind,
 	}

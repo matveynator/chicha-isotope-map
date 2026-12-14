@@ -181,7 +181,8 @@ func readTIFFBytes(raw []byte, model Model, name string) (raster, error) {
 	if !(math.Abs(westSample-west) <= 2*scale[0] && math.Abs(northSample-(south+1)) <= 2*scale[1]) {
 		return raster{}, fmt.Errorf("TIFF coordinates disagree with tile %s", name)
 	}
-	output := raster{samples: make([]byte, width*height*2), width: width, height: height,
+	samples := make([]byte, width*height*2)
+	output := raster{width: width, height: height,
 		rowSteps: 1 / scale[1], columnSteps: 1 / scale[0], rowOffset: (northSample - (south + 1)) / scale[1], columnOffset: (west - westSample) / scale[0]}
 	bytesPerSample := bits / 8
 	blockWidth, blockHeight := directory.integer(322, 0), directory.integer(323, 0)
@@ -244,10 +245,11 @@ func readTIFFBytes(raw []byte, model Model, name string) (raster, error) {
 					// #nosec G115 -- rounded is bounded by the validated elevation range.
 					encoded = uint16(rounded)
 				}
-				binary.BigEndian.PutUint16(output.samples[((y0+y)*width+x0+x)*2:], encoded)
+				binary.BigEndian.PutUint16(samples[((y0+y)*width+x0+x)*2:], encoded)
 			}
 		}
 	}
+	output.samples = string(samples)
 	return output, nil
 }
 

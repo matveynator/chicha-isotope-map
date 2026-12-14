@@ -140,22 +140,33 @@ type EnvironmentRecord struct {
 
 // SaveEnvironmentRecords keeps provider I/O outside the serialized database lane.
 func (db *Database) SaveEnvironmentRecords(ctx context.Context, kind string, records []EnvironmentRecord) error {
-	if len(records) == 0 {
+	return db.saveEnvironmentGroups(ctx, environmentRecordGroup{kind, records})
+}
+
+type environmentRecordGroup struct {
+	kind    string
+	records []EnvironmentRecord
+}
+
+func (db *Database) saveEnvironmentGroups(ctx context.Context, groups ...environmentRecordGroup) error {
+	next := newPlaceholderGenerator(db.Driver)
+	var placeholders []string
+	var args []any
+	version := time.Now().UnixNano()
+	for _, group := range groups {
+		for _, record := range group.records {
+			payload, err := json.Marshal(record.Payload)
+			if err != nil {
+				return err
+			}
+			placeholders = append(placeholders, "("+next()+","+next()+","+next()+","+next()+")")
+			args = append(args, group.kind, record.Key, string(payload), version)
+		}
+	}
+	if len(args) == 0 {
 		return nil
 	}
-	next := newPlaceholderGenerator(db.Driver)
-	groups := make([]string, 0, len(records))
-	args := make([]any, 0, 4*len(records))
-	version := time.Now().UnixNano()
-	for _, record := range records {
-		payload, err := json.Marshal(record.Payload)
-		if err != nil {
-			return err
-		}
-		groups = append(groups, "("+next()+","+next()+","+next()+","+next()+")")
-		args = append(args, kind, record.Key, string(payload), version)
-	}
-	query := formatSQL("INSERT INTO environment_records (kind,record_key,payload,version) VALUES %s", strings.Join(groups, ","))
+	query := formatSQL("INSERT INTO environment_records (kind,record_key,payload,version) VALUES %s", strings.Join(placeholders, ","))
 	if db.Driver != "clickhouse" {
 		query += " ON CONFLICT (kind,record_key) DO UPDATE SET payload=excluded.payload,version=excluded.version WHERE environment_records.version <= excluded.version"
 	}

@@ -242,7 +242,7 @@ func refreshTrackPage(stop <-chan struct{}, db *database.Database, cfg Config, w
 		return RefreshResult{After: after, Err: err}
 	}
 	if len(markers) == 0 {
-		err := projectTrackAircraft(stop, cfg.Aircraft, track)
+		err := projectTrackAircraft(stop, cfg.Aircraft, track, false)
 		return RefreshResult{After: after, Complete: err == nil, Err: err}
 	}
 	if err := refreshObservations(stop, db, cfg, weatherJobs, terrainJobs, markers, time.Now().UTC(), true); err != nil {
@@ -453,11 +453,7 @@ func getDetails(db *database.Database, markers []database.Marker) ([]environment
 }
 
 func saveDetails(db *database.Database, markers []database.Marker, details []environment.Details) error {
-	records := make([]database.EnvironmentRecord, len(markers))
-	for index, marker := range markers {
-		records[index] = database.EnvironmentRecord{Key: key(marker), Payload: details[index]}
-	}
-	return db.SaveEnvironmentRecords(context.Background(), "measurement", records)
+	return db.SaveMeasurementDetails(context.Background(), markers, details)
 }
 
 func point(marker database.Marker, details environment.Details) environment.Point {

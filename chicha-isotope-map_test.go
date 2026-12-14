@@ -17,6 +17,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -733,6 +734,31 @@ func TestEnvironmentNetworkDatabase(t *testing.T) {
 			}
 			if altitude := markers[0].Original.Altitude; altitude == nil || *altitude != 0 {
 				t.Fatalf("lost original altitude: %+v", markers[0].Original)
+			}
+			if err := store.SaveAircraftInputs(ctx, database.LocalTerrainKind, []database.EnvironmentRecord{
+				{Key: database.EnvironmentMarkerKey(markers[0]), Payload: environment.Terrain{Relative: environment.Number("20")}},
+			}, map[string]struct{}{raw.TrackID: {}}); err != nil {
+				t.Fatal(err)
+			}
+			revision, err := store.AircraftTrackRevision(ctx, raw.TrackID)
+			if err != nil || revision.Count != 1 || revision.Altitude == "" {
+				t.Fatalf("aircraft revision: %+v %v", revision, err)
+			}
+			page, err := store.AircraftSamples(ctx, raw.TrackID, 0, revision.LastID, nil)
+			if err != nil || len(page) != 1 || !page[0].Known || !page[0].Above {
+				t.Fatalf("aircraft sample: %+v %v", page, err)
+			}
+			dirty, err := store.DirtyAircraftTracks(ctx, "", 100)
+			if err != nil || !slices.Contains(dirty, raw.TrackID) {
+				t.Fatalf("pending altitude revision: %v %v", dirty, err)
+			}
+			plane := true
+			if err := store.SaveAircraftClassification(ctx, raw.TrackID, &plane, revision, revision.Altitude); err != nil {
+				t.Fatal(err)
+			}
+			dirty, err = store.DirtyAircraftTracks(ctx, "", 100)
+			if err != nil || slices.Contains(dirty, raw.TrackID) {
+				t.Fatalf("persisted review left dirty revision: %v %v", dirty, err)
 			}
 			for _, status := range []string{"unknown", "airborne"} {
 				err = store.SaveEnvironmentRecords(ctx, "flight", []database.EnvironmentRecord{{Key: database.EnvironmentMarkerKey(markers[0]), Payload: environment.Flight{Status: status}}})

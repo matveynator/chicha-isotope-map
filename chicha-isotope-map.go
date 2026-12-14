@@ -3642,8 +3642,10 @@ func recoverOriginalMeasurements(done <-chan struct{}, db *database.Database, tr
 				updates = append(updates, database.EnvironmentRecord{Key: keys[index], Payload: original})
 			}
 		}
-		if err := db.SaveEnvironmentRecords(context.Background(), "recovered-original", updates); err != nil {
-			return recovered, err
+		if len(updates) != 0 {
+			if err := db.SaveAircraftInputs(context.Background(), "recovered-original", updates, map[string]struct{}{trackID: {}}); err != nil {
+				return recovered, err
+			}
 		}
 		recovered += len(updates)
 	}
@@ -8106,11 +8108,7 @@ func filteredMarkersSSE(store *database.Database, geoid markerGeoid) http.Handle
 		streamFilteredMarkers(boundary, store, request.URL.Query(), geoid, func(message environmentMessage) error {
 			switch message.Event {
 			case "marker":
-				encoded, err := json.Marshal(message.Marker)
-				if err != nil {
-					return err
-				}
-				return transfer.SendMarker(encoded)
+				return transfer.SendJSONMarker(message.Marker)
 			case "meta":
 				encoded, err := json.Marshal(message.Summary)
 				if err != nil {
@@ -8478,18 +8476,22 @@ func aggregateMarkerCells(ctx context.Context, base <-chan database.Marker, upda
 	out := make(chan database.Marker)
 	go func() {
 		defer close(out)
-		cells := make(map[string]database.Marker)
+		type cell struct {
+			lat, lon int
+			height   string
+		}
+		cells := make(map[cell]database.Marker)
 		scale := math.Pow(2, float64(zoom))
 		baseCh := base
 		updateCh := updates
 
 		emit := func(m database.Marker) {
-			key := fmt.Sprintf("%d:%d", int(m.Lat*scale), int(m.Lon*scale))
+			key := cell{lat: int(m.Lat * scale), lon: int(m.Lon * scale)}
 			if spatial {
-				key += flightHeightCell(m, scale)
+				key.height = flightHeightCell(m, scale)
 			}
 			if prev, ok := cells[key]; !ok || markerDoseWinner(m, prev) {
-				m.AggregateKey = key
+				m.AggregateKey = strconv.Itoa(key.lat) + ":" + strconv.Itoa(key.lon) + key.height
 				cells[key] = m
 				select {
 				case out <- m:
@@ -8599,8 +8601,7 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 			if r.Context().Err() != nil {
 				return
 			}
-			encoded, err := json.Marshal(marker)
-			if err != nil || transfer.SendMarker(encoded) != nil {
+			if transfer.SendJSONMarker(marker) != nil {
 				return
 			}
 		}
@@ -8745,11 +8746,7 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 		if trackID != "" && (q.Get("spatial") == "1" || (q.Get("spatialHeight") == "1" && marker.TrackType == "plane")) {
 			attachEllipsoidHeight(&marker, geoid)
 		}
-		encoded, err := json.Marshal(marker)
-		if err != nil {
-			return err
-		}
-		if err := transfer.SendMarker(encoded); err != nil {
+		if err := transfer.SendJSONMarker(marker); err != nil {
 			return err
 		}
 		if cardTiming != nil && firstSent == 0 {
@@ -9617,7 +9614,7 @@ func trackEnrichmentConfig(refresh <-chan enrichment.RefreshRequest, aircraft ch
 		Providers: environment.Providers{Archive: *environmentWeatherArchive, Forecast: *environmentWeatherForecast, Elevation: *environmentElevation, APIKey: os.Getenv("CHICHA_WEATHER_API_KEY"), Client: httpClient}}
 }
 
-func startLocalDEM(stop <-chan struct{}, config *enrichment.Config) (<-chan struct{}, <-chan struct{}) {
+func startLocalDEM(stop <-chan struct{}, config *enrichment.Config, geoid func(environment.Location) *float64) (http.Handler, <-chan struct{}, <-chan struct{}) {
 	model, err := dem.ParseModel(*demModel)
 	if err != nil {
 		log.Fatal(err)
@@ -9628,10 +9625,17 @@ func startLocalDEM(stop <-chan struct{}, config *enrichment.Config) (<-chan stru
 	}
 	log.Printf("DEM %s: %s", model, directory)
 	priority, coverage, complete, downloadDone := dem.StartDownloader(stop, directory, model, log.Printf)
-	requests, serviceDone := dem.Start(stop, directory, model, priority, coverage, complete)
+	requests, terrain, serviceDone := dem.StartMap(stop, directory, model, priority, coverage, complete, func(point dem.Point) (float64, bool) {
+		if geoid != nil {
+			if offset := geoid(environment.Location{Lat: point.Lat, Lon: point.Lon}); offset != nil {
+				return *offset, true
+			}
+		}
+		return 0, false
+	}, environment.EGM96Revision(), log.Printf)
 	config.DEM = requests
 	config.DEMModel = model
-	return serviceDone, downloadDone
+	return terrain, serviceDone, downloadDone
 }
 
 func newSyncRunner(store *database.Database, refresh chan<- enrichment.RefreshRequest, safecastClient *safecastimport.Client, atomClient *atomfastimport.Client) tracksync.Runner {
@@ -9648,14 +9652,14 @@ func runStandaloneSync(stop <-chan struct{}, store *database.Database, mode stri
 	weatherHTTP, weatherDone := importhttp.NewClient(workersStop, 2*time.Second)
 	refresh := make(chan enrichment.RefreshRequest)
 	aircraft := make(chan enrichment.AircraftRequest)
-	aircraftDone := enrichment.StartAircraft(workersStop, store, aircraft, false, log.Printf)
+	aircraftDone := enrichment.StartAircraft(workersStop, store, aircraft, false, log.Printf, enrichment.AircraftConfig{Model: *demModel})
 	geoid, err := environment.EGM96()
 	if err != nil {
 		log.Printf("environmental geoid: %v", err)
 	}
 	config := trackEnrichmentConfig(refresh, aircraft, weatherHTTP, geoid)
 	config.ExplicitOnly = true
-	demDone, downloadDone := startLocalDEM(workersStop, &config)
+	_, demDone, downloadDone := startLocalDEM(workersStop, &config, geoid)
 	done := enrichment.Start(workersStop, store, config)
 	defer func() {
 		close(workersStop)
@@ -10049,29 +10053,27 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 	if geoidErr != nil {
 		log.Printf("environmental geoid: %v", geoidErr)
 	}
+	var diagnostics *profiler.Service
+	var countAircraft func(string, uint64)
+	if *profilerEnabled {
+		var err error
+		diagnostics, err = profiler.New(resolveDisplayVersion(), *dbType, db.DB, *demModel)
+		if err != nil {
+			log.Fatalf("profiler: %v", err)
+		}
+		defer diagnostics.Close()
+		countAircraft = diagnostics.Counter
+	}
 	environmentStop := make(chan struct{})
 	aircraft := make(chan enrichment.AircraftRequest)
-	aircraftDone := enrichment.StartAircraft(environmentStop, db, aircraft, true, log.Printf)
+	aircraftDone := enrichment.StartAircraft(environmentStop, db, aircraft, true, log.Printf, enrichment.AircraftConfig{Model: *demModel, Count: countAircraft})
 	weatherHTTP, weatherDone := importhttp.NewClient(environmentStop, 2*time.Second)
 	refresh := make(chan enrichment.RefreshRequest)
 	config := trackEnrichmentConfig(refresh, aircraft, weatherHTTP, geoid)
 	config.ExplicitOnly = !*environmentEnabled
 	config.Recover = func(track string) error { return recoverUpstream(db, track, safecastClient, atomFastClient) }
-	demDone, downloadDone := startLocalDEM(environmentStop, &config)
-	terrainDirectory, terrainError := dem.Directory(*desktopMode, config.DEMModel)
-	var terrainDone <-chan struct{}
-	if terrainError == nil {
-		var heightmap http.Handler
-		heightmap, terrainDone = dem.HeightmapHandler(environmentStop, terrainDirectory, config.DEMModel, func(point dem.Point) (float64, bool) {
-			if geoid != nil {
-				if offset := geoid(environment.Location{Lat: point.Lat, Lon: point.Lon}); offset != nil {
-					return *offset, true
-				}
-			}
-			return 0, false
-		})
-		http.Handle(dem.HeightmapPrefix, heightmap)
-	}
+	terrain, demDone, downloadDone := startLocalDEM(environmentStop, &config, geoid)
+	http.Handle(dem.HeightmapPrefix, terrain)
 	environmentDone := enrichment.Start(environmentStop, db, config)
 	var syncDone <-chan struct{}
 	if controlErr == nil {
@@ -10090,9 +10092,6 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 		<-weatherDone
 		<-demDone
 		<-downloadDone
-		if terrainDone != nil {
-			<-terrainDone
-		}
 	}()
 
 	http.Handle("/ws/environment", websocketEnvironmentHandler(db, geoid))
@@ -10125,12 +10124,7 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 	if analyticsService != nil {
 		rootHandler = analyticsService.Middleware(rootHandler)
 	}
-	if *profilerEnabled {
-		diagnostics, err := profiler.New(resolveDisplayVersion(), *dbType, db.DB, string(config.DEMModel))
-		if err != nil {
-			log.Fatalf("profiler: %v", err)
-		}
-		defer diagnostics.Close()
+	if diagnostics != nil {
 		http.Handle("/profiler/", diagnostics)
 		rootHandler = diagnostics.Observe(rootHandler)
 	} else {

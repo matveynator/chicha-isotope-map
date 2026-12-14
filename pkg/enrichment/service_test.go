@@ -388,11 +388,11 @@ func TestTerrainCardReusesStoredHeightsOnRepeat(t *testing.T) {
 		}
 	}()
 	cfg := Config{DEM: requests, DEMModel: dem.SRTM90}
-	if _, clearance, err := saveLocalTerrain(stop, store, cfg, markers, 0, false); err != nil || clearance != 1 {
+	if _, clearance, err := saveLocalTerrain(stop, store, cfg, markers, 0, false, false); err != nil || clearance != 1 {
 		t.Fatalf("first terrain calculation: %d, %v", clearance, err)
 	}
 	close(stop)
-	if _, clearance, err := saveLocalTerrain(stop, store, cfg, markers, 0, false); err != nil || clearance != 1 {
+	if _, clearance, err := saveLocalTerrain(stop, store, cfg, markers, 0, false, false); err != nil || clearance != 1 {
 		t.Fatalf("stored terrain was not reused: %d, %v", clearance, err)
 	}
 	if err := store.LoadMarkerCards(boundary, markers); err != nil {
@@ -531,11 +531,11 @@ func TestTerrainRefreshReanalyzesStoredWeatherAfterTileArrives(t *testing.T) {
 		t.Fatalf("classified before the tile arrived: %d, %v", len(airborne), err)
 	}
 
-	result := refreshLocalTrack(stop, store, cfg, track, 0)
+	result := refreshLocalTrack(stop, store, cfg, track, 0, true)
 	if result.Err != nil || result.After == 0 {
 		t.Fatalf("saved the terrain page: %+v", result)
 	}
-	result = refreshLocalTrack(stop, store, cfg, track, result.After)
+	result = refreshLocalTrack(stop, store, cfg, track, result.After, true)
 	if result.Err != nil || !result.Complete {
 		t.Fatalf("finished the terrain job: %+v", result)
 	}
@@ -552,5 +552,100 @@ func TestTerrainRefreshReanalyzesStoredWeatherAfterTileArrives(t *testing.T) {
 	}
 	if weather := markers[0].Environmental.Environment; weather == nil || environment.Value(weather.AirTemperature) != -2 {
 		t.Fatalf("stored weather was lost: %+v", weather)
+	}
+}
+
+func TestAircraftReviewIsDurableAndReactsToEvidence(t *testing.T) {
+	for _, driver := range []string{"sqlite", "chai"} {
+		t.Run(driver, func(t *testing.T) { testAircraftReview(t, driver) })
+	}
+}
+
+func testAircraftReview(t *testing.T, driver string) {
+	t.Helper()
+	config := database.Config{DBType: driver, DBPath: filepath.Join(t.TempDir(), "review.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { store.DB.Close() }()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	const track = "incremental-aircraft"
+	ctx := t.Context()
+	markers := make([]database.Marker, 10)
+	for index := range markers {
+		markers[index] = database.Marker{TrackID: track, Date: int64(index + 1), Lat: 45, Lon: 10,
+			Original: &environment.Original{Altitude: environment.Number("20"), Datum: "AGL"}}
+	}
+	if err := store.InsertMarkersBulk(ctx, nil, markers, store.Driver, 100, nil, database.WorkloadUserUpload); err != nil {
+		t.Fatal(err)
+	}
+	page, err := store.EnvironmentMarkers(ctx, track, 0, 100)
+	if err != nil || len(page) != len(markers) {
+		t.Fatalf("fixture markers: %d %v", len(page), err)
+	}
+
+	check := func(want database.AircraftStatus) {
+		t.Helper()
+		if err := reviewAircraftTrack(nil, store, ctx, track, "srtm90", false, nil); err != nil {
+			t.Fatal(err)
+		}
+		status, err := store.TrackAircraftStatuses(ctx, []string{track})
+		if err != nil || status[track] != want {
+			t.Fatalf("classification %v, want %v (%v)", status, want, err)
+		}
+	}
+	version := func() int64 {
+		t.Helper()
+		var version int64
+		if err := store.DB.QueryRow("SELECT version FROM environment_records WHERE kind='plane-review-v1' AND record_key=?", track).Scan(&version); err != nil {
+			t.Fatal(err)
+		}
+		return version
+	}
+
+	check(database.AircraftConfirmed)
+	first := version()
+	if err := store.DB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(database.AircraftConfirmed)
+	if version() != first {
+		t.Fatal("restart reclassified unchanged evidence")
+	}
+
+	terrain := make([]database.EnvironmentRecord, 2)
+	for index := range terrain {
+		terrain[index] = database.EnvironmentRecord{Key: key(page[index]), Payload: environment.Terrain{Relative: environment.Number("10")}}
+	}
+	if err := store.SaveAircraftInputs(ctx, database.LocalTerrainKind, terrain, map[string]struct{}{track: {}}); err != nil {
+		t.Fatal(err)
+	}
+	dirty, err := store.DirtyAircraftTracks(ctx, "", 8)
+	if err != nil || len(dirty) != 1 || dirty[0] != track {
+		t.Fatalf("new altitude revision was not queued: %v, %v", dirty, err)
+	}
+	check(database.AircraftGround)
+	dirty, err = store.DirtyAircraftTracks(ctx, "", 8)
+	if err != nil || len(dirty) != 0 {
+		t.Fatalf("reviewed altitude revision remained queued: %v, %v", dirty, err)
+	}
+
+	if _, err := store.DB.Exec("DELETE FROM markers WHERE id=?", page[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	check(database.AircraftConfirmed)
+	if err := reviewAircraftTrack(nil, store, ctx, track, "copernicus30", false, nil); err != nil {
+		t.Fatal(err)
+	}
+	reviews, err := store.EnvironmentRecords(ctx, "plane-review-v1", []string{track}, database.WorkloadEnvironment)
+	if err != nil || !strings.Contains(string(reviews[track]), "copernicus30") {
+		t.Fatalf("DEM model did not invalidate review: %v %v", reviews, err)
 	}
 }

@@ -2,14 +2,11 @@
 package dem
 
 import (
-	"archive/zip"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
-	"path/filepath"
 )
 
 var ErrDownloading = errors.New("DEM tile not yet available")
@@ -35,23 +32,31 @@ type Result struct {
 	Err        error
 }
 
-type cachedTile struct {
-	name    string
-	samples raster
-}
-
-// Start gives one goroutine exclusive ownership of the decompressed tile cache.
-// The downloader publishes immutable compressed files by rename, never modifying them.
+// Start provides an elevation-only service for callers without a terrain endpoint.
 func Start(stop <-chan struct{}, directory string, model Model, priority chan<- string, coverage <-chan map[string]struct{}, downloaded <-chan struct{}) (chan<- Request, <-chan struct{}) {
-	requests := make(chan Request)
+	cacheStop := make(chan struct{})
+	cache := startRasterCache(cacheStop, directory, model, nil)
+	requests, elevationDone := startElevation(stop, cache, priority, coverage, downloaded)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		cacheLimit := 8
-		if model != SRTM90 {
-			cacheLimit = 2
+		select {
+		case <-stop:
+		case <-elevationDone:
 		}
-		cache := make([]cachedTile, 0, cacheLimit)
+		close(cacheStop)
+		<-cache.done
+		<-elevationDone
+	}()
+	return requests, done
+}
+
+func startElevation(stop <-chan struct{}, cache rasterCache, priority chan<- string, coverage <-chan map[string]struct{}, downloaded <-chan struct{}) (chan<- Request, <-chan struct{}) {
+	requests := make(chan Request)
+	done := make(chan struct{})
+	model := cache.model
+	go func() {
+		defer close(done)
 		var geoid *geoidGrid
 		var coveredTiles map[string]struct{}
 		for {
@@ -71,21 +76,30 @@ func Start(stop <-chan struct{}, directory string, model Model, priority chan<- 
 					continue
 				}
 				result := Result{Elevations: make([]Elevation, len(request.Points))}
-				missing := make(map[string]struct{})
+				missing := make(map[rasterCoordinate]struct{})
+				var lastCoordinate rasterCoordinate
+				lastValid := false
+				var samples raster
 				for index, point := range request.Points {
 					if cancelled(stop, request.Session) {
 						break
 					}
-					name, row, column, valid := tilePosition(point, model)
+					coordinate, row, column, valid := locateRaster(point, model)
 					if !valid {
 						continue
 					}
-					if _, seen := missing[name]; seen {
+					if _, seen := missing[coordinate]; seen {
 						continue
 					}
-					samples, err := cachedSamples(directory, name, model, cacheLimit, &cache)
+					var err error
+					var name string
+					if !lastValid || coordinate != lastCoordinate {
+						lastValid = false
+						name = coordinate.name()
+						samples, err = cache.load(request.Session, name, rasterEnrichment, nil)
+					}
 					if errors.Is(err, os.ErrNotExist) {
-						missing[name] = struct{}{}
+						missing[coordinate] = struct{}{}
 						_, covered := coveredTiles[name]
 						if downloaded != nil && (coveredTiles == nil || covered) {
 							select {
@@ -106,15 +120,13 @@ func Start(stop <-chan struct{}, directory string, model Model, priority chan<- 
 						result.Err = err
 						break
 					}
+					lastCoordinate, lastValid = coordinate, true
 					height := samples.at(row/float64(model.side()-1), column/float64(model.side()-1))
 					if height.Valid && model == Copernicus30 {
 						if geoid == nil {
-							geoid, err = loadGeoid(directory)
-							if err != nil {
-								result.Err = fmt.Errorf("Copernicus geoid: %w", err)
-								if errors.Is(err, os.ErrNotExist) {
-									result.Err = ErrDownloading
-								}
+							geoid = requestTerrainGeoid(stop, request.Session, cache.geoid)
+							if geoid == nil {
+								result.Err = ErrDownloading
 								continue
 							}
 						}
@@ -147,9 +159,17 @@ func cancelled(stop, session <-chan struct{}) bool {
 }
 
 func tilePosition(point Point, model Model) (string, float64, float64, bool) {
+	coordinate, row, column, valid := locateRaster(point, model)
+	if !valid {
+		return "", 0, 0, false
+	}
+	return coordinate.name(), row, column, true
+}
+
+func locateRaster(point Point, model Model) (rasterCoordinate, float64, float64, bool) {
 	if math.IsNaN(point.Lat) || math.IsNaN(point.Lon) ||
 		point.Lat < -90 || point.Lat > 90 || !model.covers(point.Lat) || point.Lon < -180 || point.Lon > 180 {
-		return "", 0, 0, false
+		return rasterCoordinate{}, 0, 0, false
 	}
 	if point.Lat == 90 {
 		point.Lat = math.Nextafter(90, 0)
@@ -158,6 +178,12 @@ func tilePosition(point Point, model Model) (string, float64, float64, bool) {
 		point.Lon = -180
 	}
 	south, west := int(math.Floor(point.Lat)), int(math.Floor(point.Lon))
+	steps := float64(model.side() - 1)
+	return rasterCoordinate{south, west}, (float64(south+1) - point.Lat) * steps, (point.Lon - float64(west)) * steps, true
+}
+
+func (coordinate rasterCoordinate) name() string {
+	south, west := coordinate.south, coordinate.west
 	latPrefix, lonPrefix := 'N', 'E'
 	latDegrees, lonDegrees := south, west
 	if south < 0 {
@@ -166,97 +192,46 @@ func tilePosition(point Point, model Model) (string, float64, float64, bool) {
 	if west < 0 {
 		lonPrefix, lonDegrees = 'W', -west
 	}
-	name := fmt.Sprintf("%c%02d%c%03d", latPrefix, latDegrees, lonPrefix, lonDegrees)
-	steps := float64(model.side() - 1)
-	return name, (float64(south+1) - point.Lat) * steps, (point.Lon - float64(west)) * steps, true
+	return fmt.Sprintf("%c%02d%c%03d", latPrefix, latDegrees, lonPrefix, lonDegrees)
 }
 
-func cachedSamples(directory, name string, model Model, cacheLimit int, cache *[]cachedTile) (raster, error) {
-	for index, tile := range *cache {
-		if tile.name == name {
-			copy((*cache)[index:], (*cache)[index+1:])
-			(*cache)[len(*cache)-1] = tile
-			return tile.samples, nil
-		}
-	}
-	samples, err := readTile(filepath.Join(directory, tileFilename(name, model)), name, model)
-	if err != nil {
-		return raster{}, err
-	}
-	if len(*cache) == cacheLimit {
-		copy(*cache, (*cache)[1:])
-		*cache = (*cache)[:cacheLimit-1]
-	}
-	*cache = append(*cache, cachedTile{name, samples})
-	return samples, nil
-}
-
-// readTile only accepts a path chosen by the local cache or downloader and
-// validates the decoded raster before it can enter the cache.
+// readTile validates incoming downloads before publishing them.
 func readTile(path, name string, model Model) (raster, error) {
-	if model != SRTM90 {
-		// #nosec G304 -- path is a generated tile filename or private temporary download.
-		file, err := os.Open(path)
-		if err != nil {
-			return raster{}, err
-		}
-		result, readErr := readTIFF(file, model, name)
-		return result, errors.Join(readErr, file.Close())
+	if model == SRTM90 {
+		samples, _, err := loadSRTM90(path, name, "")
+		return srtm90Raster(samples), err
 	}
-	// #nosec G304 -- paths are generated from validated coordinates or CreateTemp.
-	archive, err := zip.OpenReader(path)
+	// #nosec G304 -- path is a generated tile filename or private temporary download.
+	file, err := os.Open(path)
 	if err != nil {
 		return raster{}, err
 	}
-	var result raster
-	var readErr error = fmt.Errorf("DEM archive lacks elevation raster for %s", name)
-	for _, entry := range archive.File {
-		filename := filepath.Base(entry.Name)
-		if filename != name+".hgt" {
-			continue
-		}
-		const tileBytes = 1201 * 1201 * 2
-		if entry.UncompressedSize64 != tileBytes {
-			readErr = fmt.Errorf("invalid SRTM90 tile size: %s", name)
-			break
-		}
-		reader, err := entry.Open()
-		if err != nil {
-			readErr = err
-			break
-		}
-		samples, err := readSamples(reader, tileBytes, name)
-		readErr = errors.Join(err, reader.Close())
-		result = raster{samples: samples, width: 1201, height: 1201, rowSteps: 1200, columnSteps: 1200}
-		break
-	}
-	return result, errors.Join(readErr, archive.Close())
+	result, readErr := readTIFF(file, model, name)
+	return result, errors.Join(readErr, file.Close())
+}
+
+func srtm90Raster(samples string) raster {
+	return raster{samples: samples, width: srtm90Side, height: srtm90Side, rowSteps: srtm90Side - 1, columnSteps: srtm90Side - 1}
 }
 
 func readSamples(reader io.Reader, tileBytes int, name string) ([]byte, error) {
-	samples, err := io.ReadAll(io.LimitReader(reader, int64(tileBytes)+1))
-	if err != nil {
+	samples := make([]byte, tileBytes)
+	if _, err := io.ReadFull(reader, samples); err != nil {
 		return nil, err
 	}
-	if len(samples) != tileBytes {
-		return nil, fmt.Errorf("invalid DEM tile size: %s", name)
+	// Reading to EOF is required for archive/zip to verify the checksum.
+	var trailing [1]byte
+	if count, err := io.ReadFull(reader, trailing[:]); count != 0 || !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("invalid DEM tile %s: unexpected trailing data or checksum failure (%v)", name, err)
 	}
 	return samples, nil
 }
 
 func interpolate(samples []byte, row, column float64, side int) Elevation {
-	return interpolateRaster(samples, row, column, side, side)
+	return interpolateRaster(string(samples), row, column, side, side)
 }
 
-func signedHeight(sample []byte) int {
-	value := int(binary.BigEndian.Uint16(sample))
-	if value >= 32768 {
-		return value - 65536
-	}
-	return value
-}
-
-func interpolateRaster(samples []byte, row, column float64, width, height int) Elevation {
+func interpolateRaster(samples string, row, column float64, width, height int) Elevation {
 	row = math.Max(0, math.Min(float64(height-1), row))
 	column = math.Max(0, math.Min(float64(width-1), column))
 	y, x := min(int(row), height-2), min(int(column), width-2)
@@ -268,7 +243,7 @@ func interpolateRaster(samples []byte, row, column float64, width, height int) E
 		if weights[index] == 0 {
 			continue
 		}
-		height := signedHeight(samples[offset*2:])
+		height := int(int16(uint16(samples[offset*2])<<8 | uint16(samples[offset*2+1]))) // #nosec G115 -- use the signed HGT sample's exact bit representation.
 		if height == -32768 {
 			return Elevation{}
 		}
@@ -278,7 +253,7 @@ func interpolateRaster(samples []byte, row, column float64, width, height int) E
 }
 
 type raster struct {
-	samples                 []byte
+	samples                 string
 	width, height           int
 	rowSteps, columnSteps   float64
 	rowOffset, columnOffset float64
