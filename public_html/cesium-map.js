@@ -130,8 +130,10 @@ function createPeloraCesiumScene(container, options) {
   let sharedFrame;
   let zoomFrame = 0;
   let terrainZoom;
+  let viewportGroundHeight = 0;
   const markerPerspective = new CesiumAPI.NearFarScalar(500, 1, 2000000, 0.85);
-  const markerDistanceDisplay = new CesiumAPI.DistanceDisplayCondition(0, 2000);
+  const minimumMarkerDistance = 2000;
+  const markerDistanceDisplay = new CesiumAPI.DistanceDisplayCondition(0, minimumMarkerDistance);
 
   function markerDiameter(marker) {
     return marker.options.radius * 2;
@@ -206,12 +208,19 @@ function createPeloraCesiumScene(container, options) {
     scene.requestRender();
   }
 
+  function nearbyTerrainHeight() {
+    const position = scene.camera.positionCartographic;
+    const height = scene.globe.getHeight(position) ?? 0;
+    const clearance = position.height - height;
+    return clearance > 0 && clearance <= minimumMarkerDistance ? height : 0;
+  }
+
   // Allow a wider footprint than a top-down view while keeping low, shallow
   // views from querying the full tangent distance to the Earth's horizon.
   function markerDistanceLimit() {
     const camera = scene.camera;
     const footprintScale = 5 + 6 * Math.tan(camera.frustum.fovy / 2);
-    return Math.max(2000, camera.positionCartographic.height * footprintScale);
+    return Math.max(minimumMarkerDistance, camera.positionCartographic.height * footprintScale);
   }
 
   function groundWithinMarkerRange(pixel, ellipsoid, distanceSquared) {
@@ -359,7 +368,7 @@ function createPeloraCesiumScene(container, options) {
       if (direction > 0) rectangle.north = latitude;
       else rectangle.south = latitude;
     }
-    return rectangle;
+    return {rectangle, anchorHit};
   }
 
   function footprintBounds(rectangle) {
@@ -418,14 +427,14 @@ function createPeloraCesiumScene(container, options) {
     if (farDepth < 1.4 * nearDepth) {
       // A near-vertical view has effectively the same scale across the frame.
       if (samples[median].resolution <= 16) {
-        const rectangle = sampleVisibleRectangle(ellipsoid, width, height, limit ** 2);
-        if (rectangle) return [{bounds: footprintBounds(rectangle), zoom: 20, raw: true}];
+        const footprint = sampleVisibleRectangle(ellipsoid, width, height, limit ** 2);
+        if (footprint) return [{bounds: footprintBounds(footprint.rectangle), zoom: 20, raw: true}];
       }
       return [];
     }
     const details = [];
     function appendRegion(sample, zoom, raw) {
-      const rectangle = sampleVisibleRectangle(ellipsoid, width, height, sample.distance ** 2);
+      const rectangle = sampleVisibleRectangle(ellipsoid, width, height, sample.distance ** 2)?.rectangle;
       if (rectangle?.width > 0 && rectangle.height > 0) details.push({bounds: footprintBounds(rectangle), zoom, raw});
     }
     const rawSample = samples.slice(0, median + 1).filter(sample => sample.resolution <= 16).at(-1);
@@ -439,31 +448,50 @@ function createPeloraCesiumScene(container, options) {
     return details;
   }
 
-  function cameraView() {
+  function cameraView(groundHeight = nearbyTerrainHeight()) {
     const camera = scene.camera;
     const ellipsoid = scene.globe.ellipsoid;
     const width = scene.canvas.clientWidth;
     const height = scene.canvas.clientHeight;
-    if (!width || !height || !camera.computeViewRectangle(ellipsoid)) return null;
+    if (!width || !height) return null;
     const limit = markerDistanceLimit();
-    const rectangle = sampleVisibleRectangle(ellipsoid, width, height, limit ** 2);
+    // At low altitude a ray can meet the terrain well before sea level.
+    // Sample at the local terrain height without raycasting the terrain mesh
+    // for every footprint and resolution sample.
+    const {x, y, z} = ellipsoid.radii;
+    const surfaceEllipsoid = groundHeight
+      ? new CesiumAPI.Ellipsoid(x + groundHeight, y + groundHeight, z + groundHeight)
+      : ellipsoid;
+    const footprint = sampleVisibleRectangle(surfaceEllipsoid, width, height, limit ** 2);
+    const rectangle = footprint?.rectangle;
     if (!rectangle || rectangle.width <= 0 || rectangle.height <= 0) return null;
-    const surface = groundWithinMarkerRange(new CesiumAPI.Cartesian2(width / 2, height / 2), ellipsoid, limit ** 2);
-    const center = surface ? ellipsoid.cartesianToCartographic(surface) : CesiumAPI.Rectangle.center(rectangle);
-    const distance = CesiumAPI.Cartesian3.distance(surface || ellipsoid.cartographicToCartesian(center), camera.positionWC);
+    const centerPixel = new CesiumAPI.Cartesian2(width / 2, height / 2);
+    const aim = groundHeight ? scene.globe.pick(camera.getPickRay(centerPixel), scene) : undefined;
+    const target = aim && CesiumAPI.Cartesian3.distanceSquared(aim, camera.positionWC) <= limit ** 2
+      ? aim : groundWithinMarkerRange(centerPixel, surfaceEllipsoid, limit ** 2);
+    const center = target ? ellipsoid.cartesianToCartographic(target) : camera.positionCartographic;
+    if (target && !CesiumAPI.Rectangle.contains(rectangle, center)) {
+      // Local relief can put the real crosshair hit outside the reference
+      // surface's footprint. Include that visible point in the query.
+      CesiumAPI.Rectangle.union(rectangle, CesiumAPI.Rectangle.fromCartographicArray([center]), rectangle);
+    }
+    const distance = CesiumAPI.Cartesian3.distance(target || footprint.anchorHit, camera.positionWC);
     const [referenceWidth, referenceHeight] = sharedFrame || [width, height];
     const equivalentZoom = Math.round(Math.log2(rangeForZoom(0, center.latitude) / Math.max(1, distance)));
+    // Keep the 2D view near the camera if the crosshair points into the sky.
+    const flatZoom = target ? equivalentZoom
+      : Math.round(Math.log2(rangeForZoom(0, center.latitude) / Math.max(1, center.height - groundHeight)));
     const nearlyVertical = camera.pitch <= -CesiumAPI.Math.toRadians(80);
     const overviewZoom = nearlyVertical ? equivalentZoom : footprintZoom(rectangle, referenceWidth, referenceHeight, distance, center.latitude);
     const measurementZoom = Math.min(20, Math.max(1, overviewZoom + 1));
     const degrees = CesiumAPI.Math.toDegrees;
     const view = {
       lat: degrees(center.latitude), lon: degrees(center.longitude),
-      zoom: Math.min(20, Math.max(1, equivalentZoom)),
+      zoom: Math.min(20, Math.max(1, flatZoom)),
       measurementZoom,
       bounds: footprintBounds(rectangle)
     };
-    view.details = perspectiveDetails(ellipsoid, width, height, limit, referenceWidth, referenceHeight, measurementZoom);
+    view.details = perspectiveDetails(surfaceEllipsoid, width, height, limit, referenceWidth, referenceHeight, measurementZoom);
     return view;
   }
 
@@ -599,6 +627,7 @@ function createPeloraCesiumScene(container, options) {
     if(remaining===0)options.diagnostics?.('cesium-terrain-queue-empty');
     if (remaining !== 0) return;
     if (terrainZoom !== undefined) zoomBy(terrainZoom, false);
+    else if (!zoomFrame && Math.abs(nearbyTerrainHeight() - viewportGroundHeight) > 2) viewportChanged();
     for (const marker of awaitingTerrain) {
       const measurement = marker.sourceMarker;
       if (!coveredByTerrain(CesiumAPI.Cartographic.fromDegrees(measurement.lon, measurement.lat))) continue;
@@ -624,8 +653,9 @@ function createPeloraCesiumScene(container, options) {
   }
 
   function viewportChanged() {
+    viewportGroundHeight = nearbyTerrainHeight();
     updateMarkerDistanceLimit();
-    options.moved(cameraView());
+    options.moved(cameraView(viewportGroundHeight));
   }
 
   const stopCamera = scene.camera.moveEnd.addEventListener(function() {

@@ -777,6 +777,60 @@ try {
   const approachingZooms = approachingRequests.map(request => Number(request.searchParams.get('zoom')));
   assert(Math.max(...approachingZooms) > Math.max(...tiltZooms), 'Moving closer did not request a higher-detail marker layer');
   console.log('Tilt viewport: '+tiltZooms.join(',')+' -> '+approachingZooms.join(',')+'; north edge '+tiltMaxLatitude+'°');
+
+  await open('view=2d&speed=ped&from=1700029999&to=1700030001');
+  await run('map.setView([49.41, 14.41], 18, {animate:false})');
+  const walkingMarker = "Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackID === 'walking')";
+  await until(`(${walkingMarker}) && markerSettledToken === markerLoadToken &&
+    markerRequestViewportKey === measurementRequestKey() &&
+    [...markerDownloads.values()].some(download => download.state === 'ready' && download.query.zoom === 18 &&
+      [...download.markers.values()].some(marker => marker.trackID === 'walking'))`, 'The close 2D viewport did not cache its measurement');
+  const cachedCloseView = await run(`[...markerDownloads.values()].find(download =>
+    download.state === 'ready' && download.query.zoom === 18 &&
+    [...download.markers.values()].some(marker => marker.trackID === 'walking')).query`);
+  const flatFocus = await run('map.getCenter()');
+  await run("document.querySelector('#mapViewModeButton').click()");
+  await until(`spatialMapSession && window.testCesiumScene?.globe.getHeight(Cesium.Cartographic.fromDegrees(14.41, 49.41)) > 400`,
+    'The close 3D viewport did not load the local terrain');
+  await run(`(() => {
+    const scene = testCesiumScene;
+    const groundPoint = Cesium.Cartographic.fromDegrees(14.41, 49.41);
+    groundPoint.height = scene.globe.getHeight(groundPoint);
+    const target = scene.globe.ellipsoid.cartographicToCartesian(groundPoint);
+    scene.camera.lookAt(target, new Cesium.HeadingPitchRange(0, Cesium.Math.toRadians(-3), 400));
+    scene.camera.lookAtTransform(Cesium.Matrix4.IDENTITY);
+    scene.camera.moveEnd.raiseEvent();
+  })()`);
+  const terrainFocus = 'spatialMapSession.viewport && boundsContainPoint(spatialMapSession.viewport.bounds, 49.41, 14.41)';
+  const walkingBillboard = `testGroundBillboards?.get('walking')?.show &&
+    Object.values(circleMarkers).includes(testGroundBillboards.get('walking').id)`;
+  assert(await run(terrainFocus), 'The near-horizon viewport omitted the actual point under the camera crosshair');
+  const tiltPose = await run('spatialMapSession.view.cameraState()');
+  await run("document.querySelector('.leaflet-control-zoom-out').click()");
+  await until(`spatialMapSession.view.cameraState()[2] > ${tiltPose[2]} + 15 &&
+    markerRequestViewportKey === measurementRequestKey() && markerSettledToken === markerLoadToken`,
+    'Zooming out from the horizon did not settle');
+  await until(`(${terrainFocus}) && (${walkingBillboard})`, 'The nearby marker disappeared after zooming out');
+  await run("document.querySelector('.leaflet-control-zoom-in').click()");
+  await until(`Math.abs(spatialMapSession.view.cameraState()[2] - ${tiltPose[2]}) < 10 &&
+    markerRequestViewportKey === measurementRequestKey() && markerSettledToken === markerLoadToken`,
+    'Zooming back in toward the original point did not settle');
+  await until(`(${terrainFocus}) && (${walkingBillboard})`, 'The nearby marker disappeared after zooming back in');
+  const cachedCloseMeasurement = await call('Runtime.evaluate', {
+    expression:`(async () => {
+      const query = ${JSON.stringify(cachedCloseView)};
+      const entries = await loadCachedMarkerRegions(query, unwrapMarkerBounds(query), false);
+      return entries.some(entry => entry.markers.some(marker => marker.trackID === 'walking'));
+    })()`, awaitPromise:true, returnByValue:true
+  });
+  assert(cachedCloseMeasurement.result?.value, 'The close 2D measurement was lost from IndexedDB');
+  await run("document.querySelector('#mapViewModeButton').click()");
+  await until(`!spatialMapSession && markerSettledToken === markerLoadToken && (${walkingMarker})`,
+    'Returning to 2D lost the nearby marker');
+  const roundTripDistance = await run(`map.distance(map.getCenter(), ${JSON.stringify(flatFocus)})`);
+  assert(roundTripDistance < 75, 'The return to 2D moved toward the horizon by ' + roundTripDistance + ' m');
+  console.log('Close 2D → tilted 3D → 2D: marker retained, camera return was ' + roundTripDistance.toFixed(2) + ' m');
+
   assert(!errors.length && !failed.length, JSON.stringify({errors,failed}));
   console.log('Cesium full page: all filter combinations, 3D terrain, airborne and orbital-height primitives passed');
   }
