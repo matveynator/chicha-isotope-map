@@ -31,6 +31,7 @@ try {
   const measurementRequests = [];
   let markerHTTPRequests = 0;
   let markerTraffic = null;
+  let onRequestPaused = null;
   const markerPacketBinding = 'testRecordMarkerPacket';
   function recordMarkerPacket(markers) {
     if (!markerTraffic) return;
@@ -50,6 +51,7 @@ try {
     if(resolve){waiting.delete(reply.id);resolve(reply.result||reply.error);}
     if(reply.method==='Runtime.exceptionThrown') errors.push(reply.params.exceptionDetails.exception?.description);
     if(reply.method==='Runtime.consoleAPICalled' && reply.params.type==='error') errors.push(reply.params.args.map(a=>a.description||a.value).join(' '));
+    if (reply.method === 'Fetch.requestPaused') onRequestPaused?.(reply.params.requestId);
     if (reply.method === 'Network.requestWillBeSent') {
       const request = reply.params.request;
       const url = new URL(request.url);
@@ -88,9 +90,13 @@ try {
     const response=await call('Runtime.evaluate',{expression,returnByValue:true});
     return response.result?.value;
   }
-  async function until(expression,message,timeout=14000){
+  async function until(condition,message,timeout=14000){
     const ends=Date.now()+timeout;
-    do {const result=await run(expression);if(result)return result;await delay(40);} while(Date.now()<ends);
+    do {
+      const result = typeof condition === 'function' ? condition() : await run(condition);
+      if (result) return result;
+      await delay(40);
+    } while (Date.now() < ends);
     throw new Error(message+'; '+JSON.stringify({errors,failed}));
   }
   await call('Runtime.enable');
@@ -670,12 +676,18 @@ try {
     })()`, awaitPromise:true, returnByValue:true});
   assert(staleCacheWrite.result?.value, 'Could not store the obsolete viewport revision in IndexedDB');
   await call('Fetch.enable', {patterns:[{urlPattern:'*'+markerRegionRoute, requestStage:'Request'}]});
+  let pausedRefresh = null;
+  onRequestPaused = requestID => { pausedRefresh = requestID; };
   const staleRequestStart = measurementRequests.length;
   try {
     await open(seamQuery);
     await until(`Object.values(circleMarkers).some(marker => marker.sourceMarker?.id === -200 && marker.provisionalCache)`,
       'The obsolete snapshot was not displayed while the refresh was pending');
+    const requestId = await until(() => pausedRefresh, 'The viewport refresh did not start');
+    const continuation = await call('Fetch.continueRequest', {requestId});
+    assert(!continuation?.message, continuation?.message);
   } finally {
+    onRequestPaused = null;
     await call('Fetch.disable');
   }
   await until(`markerSettledToken === markerLoadToken && Object.keys(circleMarkers).length === 2 &&
