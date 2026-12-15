@@ -258,7 +258,7 @@ func Stage(ctx context.Context, name string, start time.Time, elapsed time.Durat
 		return
 	}
 	switch name {
-	case "markers/first-send", "markers/sql-query", "markers/sql-first-row", "markers/sql-first-page", "markers/cards",
+	case "markers/first-send", "markers/sql-query", "markers/sql-first-row", "markers/sql-first-page", "markers/sql-next-page", "markers/sql-summary-page", "markers/cards",
 		"filtered/first-send", "filtered/sql-query", "filtered/sql-first-row", "filtered/sql-first-page", "filtered/cards",
 		"dem/queue", "dem/render", "dem/raster-load", "database/queue", "sse/serialize", "sse/flush", "sse/gzip-flush", "sse/transport-flush", "api/cache-load":
 	default:

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/matveynator/chicha-isotope-map/pkg/environment"
+	"github.com/matveynator/chicha-isotope-map/pkg/profiler"
 )
 
 const MarkerCardTerrainKind = "marker-card-terrain"
@@ -38,18 +39,21 @@ func MarkerCardKey(marker Marker) string {
 }
 
 // LoadMarkerCards attaches stored readings to the page before it can reach
-// the browser. The two workers own independent projections of the same card.
+// the browser from the independently written terrain and weather projections.
 func (db *Database) LoadMarkerCards(ctx context.Context, markers []Marker) error {
+	if len(markers) == 0 {
+		return nil
+	}
 	keys := make([]string, len(markers))
 	for index, marker := range markers {
 		keys[index] = MarkerCardKey(marker)
 	}
 	type cardPayloads struct {
-		terrain string
-		weather string
+		terrain  string
+		weather  string
+		altitude *environment.MarkerAltitude
 	}
 	payloads := make(map[string]cardPayloads, len(keys))
-	decoded := make(map[string]*environment.MarkerAltitude, len(keys))
 	err := db.readEnvironmentRecords(ctx, []string{MarkerCardTerrainKind, MarkerCardWeatherKind}, keys, WorkloadWebRead, func(kind, key, payload string) {
 		card := payloads[key]
 		if kind == MarkerCardWeatherKind {
@@ -69,8 +73,8 @@ func (db *Database) LoadMarkerCards(ctx context.Context, markers []Marker) error
 		if !found || (card.terrain == "" && card.weather == "") {
 			continue
 		}
-		if altitude, found := decoded[key]; found {
-			markers[index].PopupAltitude = altitude
+		if card.altitude != nil {
+			markers[index].PopupAltitude = card.altitude
 			continue
 		}
 		altitude := new(environment.MarkerAltitude)
@@ -87,7 +91,8 @@ func (db *Database) LoadMarkerCards(ctx context.Context, markers []Marker) error
 		if altitude.AirTemperature != nil {
 			altitude.DeviceTemperature = nil
 		}
-		decoded[key] = altitude
+		card.altitude = altitude
+		payloads[key] = card
 		markers[index].PopupAltitude = altitude
 	}
 	return nil
@@ -156,8 +161,27 @@ func (db *Database) streamMarkerCards(ctx context.Context, track string, zoom in
 		if len(timing) > 0 && timing[0] != nil {
 			sample = &MarkerCardTiming{}
 		}
+		// Rows are sent by value. The scan destination and page stay with
+		// the producer and can be reused after the last row is delivered.
+		var scanTarget Marker
+		page := make([]Marker, 0, pageSize)
+		profiling := profiler.Enabled(ctx)
+		firstPage := true
 		for {
-			page, err := db.markerCardPage(ctx, query, pageArgs, pageSize, summary, sample)
+			var pageStarted time.Time
+			if profiling && (summary || !firstPage) {
+				pageStarted = time.Now()
+			}
+			var err error
+			page, err = db.markerCardPage(ctx, query, pageArgs, page, &scanTarget, summary, sample)
+			if !pageStarted.IsZero() {
+				stage := "markers/sql-next-page"
+				if summary {
+					stage = "markers/sql-summary-page"
+				}
+				profiler.Stage(ctx, stage, pageStarted, time.Since(pageStarted))
+			}
+			firstPage = false
 			if err == nil && !summary {
 				if sample == nil {
 					err = db.LoadMarkerCards(ctx, page)
@@ -189,12 +213,17 @@ func (db *Database) streamMarkerCards(ctx context.Context, track string, zoom in
 			last := page[len(page)-1]
 			query, pageSize = nextPage, nextPageSize
 			pageArgs = append(args, last.Date, last.Date, last.ID)
+			clear(page)
+			page = page[:0]
+			if cap(page) < pageSize {
+				page = make([]Marker, 0, pageSize)
+			}
 		}
 	}()
 	return out, failures
 }
 
-func (db *Database) markerCardPage(ctx context.Context, query string, args []any, pageSize int, summary bool, timing *MarkerCardTiming) ([]Marker, error) {
+func (db *Database) markerCardPage(ctx context.Context, query string, args []any, page []Marker, marker *Marker, summary bool, timing *MarkerCardTiming) ([]Marker, error) {
 	var started time.Time
 	if timing != nil {
 		started = time.Now()
@@ -207,9 +236,7 @@ func (db *Database) markerCardPage(ctx context.Context, query string, args []any
 	if timing != nil {
 		timing.Query = time.Since(started)
 	}
-	page := make([]Marker, 0, pageSize)
 	for rows.Next() {
-		var marker Marker
 		var err error
 		if summary {
 			err = rows.Scan(&marker.ID, &marker.Date, &marker.Lon, &marker.Lat, &marker.TrackID)
@@ -223,7 +250,7 @@ func (db *Database) markerCardPage(ctx context.Context, query string, args []any
 		if timing != nil && len(page) == 0 {
 			timing.FirstRow = time.Since(started)
 		}
-		page = append(page, marker)
+		page = append(page, *marker)
 	}
 	if timing != nil {
 		timing.Page = time.Since(started)

@@ -8269,7 +8269,9 @@ func writeVersionedMarkerRegion(store *database.Database, request *http.Request,
 		_ = emit("done", "unchanged", "")
 		return true
 	}
-	transfer := webdelivery.NewKeysetRegionStream(emit)
+	transfer := webdelivery.NewKeysetRegionStream(boundary, emit, func(date, id int64) string {
+		return signMarkerRegionCursor(secret, markerRegionCursor{Scope: scope, Revision: revision, Date: date, ID: id})
+	})
 	defer transfer.Stop()
 	zoom := parseMarkerStreamZoom(query.Get("zoom"))
 	stagePrefix := "markers/"
@@ -8356,8 +8358,7 @@ func writeVersionedMarkerRegion(store *database.Database, request *http.Request,
 			if spatial {
 				attachEllipsoidHeight(&marker, geoid)
 			}
-			cursor := signMarkerRegionCursor(secret, markerRegionCursor{Scope: scope, Revision: revision, Date: marker.Date, ID: marker.ID})
-			if transfer.SendKeysetMarker(marker, cursor) != nil {
+			if transfer.SendKeysetMarker(marker, marker.Date, marker.ID) != nil {
 				return true
 			}
 			if !firstSent && cardTiming != nil {
@@ -8385,7 +8386,11 @@ func writeVersionedMarkerRegion(store *database.Database, request *http.Request,
 // queries and can only hand complete events to the writer.
 func markerRegionsHandler(store *database.Database, geoid markerGeoid, pool webdelivery.CompressorPool) http.HandlerFunc {
 	var secret [32]byte
-	cryptorand.Read(secret[:])
+	if _, err := cryptorand.Read(secret[:]); err != nil {
+		return func(writer http.ResponseWriter, _ *http.Request) {
+			http.Error(writer, "Marker regions unavailable", http.StatusServiceUnavailable)
+		}
+	}
 	return func(writer http.ResponseWriter, request *http.Request) {
 		if request.Method != http.MethodPost {
 			writer.Header().Set("Allow", http.MethodPost)
@@ -8499,20 +8504,75 @@ func markerRegionsHandler(store *database.Database, geoid markerGeoid, pool webd
 				}
 			}()
 		}
-		writeEvent := func(event markerRegionEvent) error {
-			payload, err := json.Marshal(event)
-			if err != nil {
-				return err
+		rawMarkers := request.Header.Get("X-Pelora-Marker-Format") == "json"
+		firstMarker := make(map[int]bool, workers)
+		var frame []byte
+		var flushTimer *time.Timer
+		var flushDue <-chan time.Time
+		pendingBytes := 0
+		defer func() {
+			if flushTimer != nil {
+				flushTimer.Stop()
 			}
-			if err := transfer.Send("region", string(payload)); err != nil {
-				return err
+		}()
+		flush := func() error {
+			if flushDue != nil {
+				flushTimer.Stop()
+				flushDue = nil
 			}
+			pendingBytes = 0
 			return transfer.Flush()
+		}
+		writeEvent := func(event markerRegionEvent) error {
+			markers := event.Event == "" || event.Event == "markers"
+			if markers && rawMarkers {
+				// Marker events already contain a JSON object or array produced by EventStream.
+				frame = append(frame[:0], `{"regionID":`...)
+				frame = strconv.AppendInt(frame, int64(event.ID), 10)
+				frame = append(frame, `,"event":`...)
+				frame = strconv.AppendQuote(frame, event.Event)
+				frame = append(frame, `,"cursor":`...)
+				frame = strconv.AppendQuote(frame, event.Cursor)
+				frame = append(frame, `,"payload":`...)
+				frame = append(frame, event.Data...)
+				frame = append(frame, '}')
+			} else {
+				encoded, err := json.Marshal(event)
+				if err != nil {
+					return err
+				}
+				frame = encoded
+			}
+			if err := transfer.SendBytes("region", frame); err != nil {
+				return err
+			}
+			pendingBytes += len(frame)
+			if markers && !firstMarker[event.ID] {
+				firstMarker[event.ID] = true
+				return flush()
+			}
+			if event.Event == "done" || pendingBytes >= 32<<10 {
+				return flush()
+			}
+			if flushDue == nil {
+				const flushInterval = 8 * time.Millisecond
+				if flushTimer == nil {
+					flushTimer = time.NewTimer(flushInterval)
+				} else {
+					flushTimer.Reset(flushInterval)
+				}
+				flushDue = flushTimer.C
+			}
+			return nil
 		}
 		for workers != 0 {
 			select {
 			case <-boundary.Done():
 				return
+			case <-flushDue:
+				if flush() != nil {
+					return
+				}
 			case event := <-events:
 				if writeEvent(event) != nil {
 					return

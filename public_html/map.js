@@ -1850,15 +1850,31 @@ let markerHistoryHead = null;
 let markerRevisionCheck = null;
 let markerRevisionCheckedAt = 0;
 
+function rememberMarkerStreamHead(head) {
+  const received = typeof head === 'string' && /^(.*):(\d+)$/.exec(head);
+  if (!received) return;
+  if (!markerHistoryHead) {
+    markerHistoryHead = head;
+    return;
+  }
+  const current = /^(.*):(\d+)$/.exec(markerHistoryHead);
+  if (current && received[1] === current[1] && BigInt(received[2]) > BigInt(current[2])) {
+    markerHistoryHead = head;
+  }
+}
+
 function checkMarkerHistory(force = false) {
   if (!navigator.onLine) return Promise.resolve(null);
   if (markerRevisionCheck) return markerRevisionCheck;
   if (!force && Date.now() - markerRevisionCheckedAt < markerCacheFreshMilliseconds) return Promise.resolve(markerHistoryHead);
+  const sentHead = markerHistoryHead;
   markerRevisionCheck = fetch('/api/marker-revision', {cache:'no-store', headers:
-    markerHistoryHead ? {'If-None-Match':JSON.stringify(markerHistoryHead)} : {}
+    sentHead ? {'If-None-Match':JSON.stringify(sentHead)} : {}
   }).then(async function(response) {
     if (response.status === 304) return markerHistoryHead;
-    markerHistoryHead = response.ok && response.status !== 204 ? await response.json() : null;
+    const head = response.ok && response.status !== 204 ? await response.json() : null;
+    if (markerHistoryHead === sentHead) markerHistoryHead = head;
+    else if (head) rememberMarkerStreamHead(head);
     return markerHistoryHead;
   }).catch(function(error) {
     console.warn('marker revision check failed:', error);
@@ -2039,7 +2055,7 @@ const offlineCacheStorage = {
       request.onsuccess = function() {
         const manifest = request.result;
         if (manifest?.revision === entry.revision && manifest.generation === entry.generation) {
-          store.put({...manifest, head});
+          store.put({...manifest, head, savedAt:Date.now()});
         }
       };
       tx.oncomplete = resolve;
@@ -6730,7 +6746,8 @@ let markerRegionTransportAvailable = typeof ReadableStream === 'function' && typ
 function scheduleMarkerDownloads() {
   if (markerDownloadScheduled || activeMarkerDownloads >= markerDownloadLimit) return;
   markerDownloadScheduled = true;
-  queueMicrotask(function() {
+  // IndexedDB completions and adjacent layers enqueue in separate tasks.
+  setTimeout(function() {
     markerDownloadScheduled = false;
     const queued = [...markerDownloads.values()].filter(download => download.state === 'queued' && download.listeners.size);
     queued.sort((first, second) => Number(first.peripheral) - Number(second.peripheral));
@@ -6743,7 +6760,7 @@ function scheduleMarkerDownloads() {
     for (const download of selected) {
       if (download.state === 'queued') startMarkerDownload(download);
     }
-  });
+  }, markerRegionTransportAvailable ? 8 : 0);
 }
 
 function markerDownloadParams(download) {
@@ -6765,13 +6782,13 @@ function openMarkerRegionStreams(downloads) {
     source.addEventListener('error', event => source.onerror?.(event));
     source.close = function() {
       sources.delete(regionID);
-      if (!sources.size) controller.abort();
+      if (!sources.size && terminalRegions !== regions.length) controller.abort();
     };
     sources.set(regionID, source);
     startMarkerDownload(download, source);
     return {regionID, layer: download.query.layerName, query: markerDownloadParams(download).toString()};
   });
-  const headers = {'Content-Type':'application/json'};
+  const headers = {'Content-Type':'application/json', 'X-Pelora-Marker-Format':'json'};
   const route = '/api/marker-regions/stream';
   const id = window.peloraProfilerID?.();
   const started = performance.now();
@@ -6797,7 +6814,7 @@ function openMarkerRegionStreams(downloads) {
     const decoder = new TextDecoder();
     let pending = '';
     try {
-      while (sources.size) {
+      while (!controller.signal.aborted) {
         const {value: chunk, done} = await reader.read();
         if (done) break;
         pending += decoder.decode(chunk, {stream:true});
@@ -6805,21 +6822,27 @@ function openMarkerRegionStreams(downloads) {
         while (end !== -1) {
           const frame = pending.slice(0, end);
           pending = pending.slice(end + 2);
-          const dataLine = frame.split('\n').find(line => line.startsWith('data: '));
-          if (dataLine) {
-            const packet = JSON.parse(dataLine.slice(6));
+          const dataStart = frame.indexOf('\ndata: ');
+          if (dataStart >= 0) {
+            const payloadLine = frame.slice(dataStart + 7);
+            const packet = JSON.parse(payloadLine);
             const source = sources.get(packet.regionID);
+            const markers = !packet.event || packet.event === 'markers';
             if (source && packet.event === 'done') {
               terminalRegions++;
-              failed ||= packet.payload === 'error';
+              failed ||= !['end', 'unchanged', 'reset'].includes(packet.payload);
             }
-            if (source && !firstMarker && (!packet.event || packet.event === 'markers')) {
+            if (source && !firstMarker && markers) {
               firstMarker = true;
               noteLifecycle('sse-first-message');
             }
-            source?.dispatchEvent(new MessageEvent(packet.event || 'message', {
-              data:packet.payload, lastEventId:packet.cursor || ''
-            }));
+            if (source) {
+              const payload = markers && typeof packet.payload !== 'string' ?
+                {records:packet.payload, bytes:markerPacketBytes(payloadLine)} : packet.payload;
+              source.dispatchEvent(new MessageEvent(packet.event || 'message', {
+                data:payload, lastEventId:packet.cursor || ''
+              }));
+            }
           }
           end = pending.indexOf('\n\n');
         }
@@ -6929,6 +6952,7 @@ function startMarkerDownload(download, regionSource) {
     download.byteSize = 0;
     download.cursor = '';
     download.revision = null;
+    download.head = null;
     for (const listener of download.listeners) listener.reset(previous);
   }
   const source = regionSource || openProfiledEventSource(download.endpoint, markerDownloadParams(download));
@@ -6955,6 +6979,7 @@ function startMarkerDownload(download, regionSource) {
       download.byteSize = download.validation.byteSize;
       download.cursor = download.validation.cursor;
     }
+    if (success) rememberMarkerStreamHead(download.head);
     const ready = success && download.cacheable && (!unchanged || download.validation?.memoryMarkers);
     download.state = ready ? 'ready' : !success && download.cursor ? 'partial' : 'failed';
     download.savedAt = Date.now();
@@ -6999,8 +7024,9 @@ function startMarkerDownload(download, regionSource) {
     const recording = window.peloraProfilerCollecting?.();
     const started = recording && performance.now();
     let records;
+    const packed = typeof event.data !== 'string';
     try {
-      const decoded = JSON.parse(event.data);
+      const decoded = packed ? event.data.records : JSON.parse(event.data);
       records = event.type === 'markers' ? decoded : [decoded];
       if (!Array.isArray(records) || records.some(marker => !marker || !Number.isFinite(marker.lat) || !Number.isFinite(marker.lon))) {
         throw new Error('Invalid marker records');
@@ -7013,7 +7039,7 @@ function startMarkerDownload(download, regionSource) {
     markMapStartup('marker-received');
     window.peloraProfilerCount?.('markers-received', records.length);
     if (started) window.peloraProfilerCount('markers-decode-ms', performance.now() - started);
-    download.byteSize += markerPacketBytes(event.data) + 1;
+    download.byteSize += packed ? event.data.bytes : markerPacketBytes(event.data) + 1;
     if (download.byteSize > markerCacheMaxResponseBytes && download.cacheable) {
       if (!window.desktopWebViewMode && window.indexedDB) {
         partWriter = startMarkerPartWriter(download);
@@ -7074,6 +7100,7 @@ function startMarkerDownload(download, regionSource) {
       download.cursor = '';
       download.validation = null;
       download.revision = null;
+      download.head = null;
       const replacedMarkers = download.markers;
       download.markers = new Map();
       download.byteSize = 0;
@@ -7685,6 +7712,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
   syncMarkerLayerVisibility(state);
 
   const renderQueue = [];
+  const queuedAggregateCells = new Map();
   let renderQueueIndex = 0;
   let renderScheduled = false;
   let pendingRenderItems = 0;
@@ -7720,10 +7748,28 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
       });
       return;
     }
-    enqueueMarkerRender({marker, layerName, provisional, replacesCache, requestRegion});
+    const entry = {marker, layerName, provisional, replacesCache, requestRegion};
+    if (marker.aggregateKey) {
+      const key = layerMarkerKey(marker, layerName, requestRegion.zoom);
+      if (provisional || replacesCache) {
+        queuedAggregateCells.delete(key);
+      } else {
+        const queued = queuedAggregateCells.get(key);
+        if (queued?.requestRegion === requestRegion) {
+          if (markerWinsCell(marker, queued.marker)) queued.marker = marker;
+          window.peloraProfilerCount?.('markers-render-coalesced');
+          return;
+        }
+        entry.cellKey = key;
+        queuedAggregateCells.set(key, entry);
+      }
+    }
+    enqueueMarkerRender(entry);
   }
 
   function enqueueMarkerRender(entry) {
+    // Reconciliation must see every marker queued before it.
+    if (entry.reconcile) queuedAggregateCells.clear();
     renderQueue.push(entry);
     pendingRenderItems += 1;
     window.peloraProfilerCount?.('render-queue-peak',pendingRenderItems,true);
@@ -7737,6 +7783,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
     renderScheduled = false;
     if (!isActiveLoad()) {
       renderQueue.length = 0;
+      queuedAggregateCells.clear();
       renderQueueIndex = 0;
       pendingRenderItems = 0;
       return;
@@ -7746,6 +7793,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
       const entry = renderQueue[renderQueueIndex];
       renderQueue[renderQueueIndex] = null;
       renderQueueIndex += 1;
+      if (entry.cellKey && queuedAggregateCells.get(entry.cellKey) === entry) queuedAggregateCells.delete(entry.cellKey);
       if (entry.reconcile) entry.reconcile();
       else renderQueuedMarker(entry.marker, entry.layerName, entry.provisional, entry.replacesCache, entry.requestRegion);
       pendingRenderItems -= 1;
