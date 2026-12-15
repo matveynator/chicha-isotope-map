@@ -1420,6 +1420,10 @@ ORDER BY (occurred_at, session_id);`,
 		return fmt.Errorf("environment schema: %w", err)
 	}
 
+	if err := db.initMarkerRevisions(); err != nil {
+		return fmt.Errorf("marker revision schema: %w", err)
+	}
+
 	return nil
 }
 
@@ -2145,7 +2149,7 @@ func (db *Database) InsertMarkersBulk(ctx context.Context, tx *sql.Tx, markers [
 			i = end
 			continue
 		}
-		if _, err := chunkExec.ExecContext(ctx, sb.String(), args...); err != nil {
+		if err := db.execMarkerChange(ctx, chunkExec, chunk, sb.String(), args...); err != nil {
 			return fmt.Errorf("bulk exec: %w", err)
 		}
 		done += len(chunk)
@@ -2390,7 +2394,7 @@ func (db *Database) SaveMarkerAtomic(
 
 	// ──────────────────────────── PostgreSQL (pgx) ───────────
 	case "pgx":
-		_, err := exec.ExecContext(ctx, `
+		err := db.execMarkerChange(ctx, exec, []Marker{m}, `
 INSERT INTO markers
       (doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country,original_metadata)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
@@ -2415,7 +2419,7 @@ ON CONFLICT ON CONSTRAINT markers_unique DO NOTHING`,
 		if m.ID == 0 {
 			m.ID = <-db.idGenerator
 		}
-		_, err = exec.ExecContext(ctx, `
+		err = db.execMarkerChange(ctx, exec, []Marker{m}, `
 INSERT INTO markers
       (id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country,original_metadata)
 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -2434,7 +2438,7 @@ VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			// берём следующий уникальный id из генератора
 			m.ID = <-db.idGenerator
 		}
-		_, err := exec.ExecContext(ctx, `
+		err := db.execMarkerChange(ctx, exec, []Marker{m}, `
 INSERT INTO markers
       (id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity,device_id,transport,device_name,tube,country,original_metadata)
 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -2807,7 +2811,7 @@ VALUES (%s)`, strings.Join(ph, ","))
 
 				markerID := <-db.idGenerator
 				trackID := "live:" + m.DeviceID
-				if _, err := exec.ExecContext(ctx, staleMarkerInsert,
+				if err := db.execMarkerChange(ctx, exec, []Marker{{Lat: m.Lat, Lon: m.Lon}}, staleMarkerInsert,
 					markerID, doseRate, m.MeasuredAt, m.Lon, m.Lat,
 					0, 0, -1, trackID,
 					nil, "", "", nil, nil,

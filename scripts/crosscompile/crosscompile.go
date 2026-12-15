@@ -78,6 +78,13 @@ func main() {
 		log.Fatalf("Error getting Git version: %v", err)
 	}
 	version := gitVersion
+	readRevision := exec.Command("git", "rev-parse", "HEAD")
+	readRevision.Dir = filepath.Dir(goSourceFile)
+	revisionOutput, err := readRevision.Output()
+	if err != nil {
+		log.Fatalf("Error reading Git revision: %v", err)
+	}
+	revision := strings.TrimSpace(string(revisionOutput))
 	fmt.Printf("Building version: %s\n", version)
 
 	// Get the root path of the Git repository
@@ -138,7 +145,7 @@ func main() {
 			results := make(chan buildResult, len(jobs))
 			for _, job := range jobs {
 				go func(j buildJob) {
-					err := buildBinary(j, goSourceFile, executionFile, binariesPath, version)
+					err := buildBinary(j, goSourceFile, executionFile, binariesPath, version, revision)
 					results <- buildResult{job: j, err: err}
 				}(job)
 			}
@@ -261,7 +268,7 @@ func runCommand(name string, args ...string) error {
 }
 
 // buildBinary compiles a single target and writes it into a variant-specific directory.
-func buildBinary(job buildJob, goSourceFile, executionFile, binariesPath, version string) error {
+func buildBinary(job buildJob, goSourceFile, executionFile, binariesPath, version string, revisions ...string) error {
 	targetOSName := job.osName
 	execFileName := executionFile
 
@@ -283,6 +290,9 @@ func buildBinary(job buildJob, goSourceFile, executionFile, binariesPath, versio
 
 	outputPath := filepath.Join(outputDir, execFileName)
 	ldflags := fmt.Sprintf("-X 'main.CompileVersion=%s'", version)
+	if len(revisions) != 0 && revisions[0] != "" {
+		ldflags += " -X github.com/matveynator/chicha-isotope-map/pkg/profiler.BuildRevision=" + revisions[0]
+	}
 	if job.desktop && job.osName == "windows" {
 		// Windows desktop builds hide the console window so users can launch by double-clicking the .exe.
 		ldflags = "-H windowsgui " + ldflags

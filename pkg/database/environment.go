@@ -149,11 +149,25 @@ type environmentRecordGroup struct {
 }
 
 func (db *Database) saveEnvironmentGroups(ctx context.Context, groups ...environmentRecordGroup) error {
+	return db.saveEnvironmentGroupsForMarkers(ctx, nil, groups...)
+}
+
+// SaveMarkerCardRecords publishes the card and invalidates the region in one transaction.
+func (db *Database) SaveMarkerCardRecords(ctx context.Context, kind string, records []EnvironmentRecord, markers []Marker) error {
+	return db.saveEnvironmentGroupsForMarkers(ctx, markers, environmentRecordGroup{kind, records})
+}
+
+func (db *Database) saveEnvironmentGroupsForMarkers(ctx context.Context, markers []Marker, groups ...environmentRecordGroup) error {
 	next := newPlaceholderGenerator(db.Driver)
 	var placeholders []string
 	var args []any
 	version := time.Now().UnixNano()
+	changesMarkers := false
 	for _, group := range groups {
+		switch group.kind {
+		case MarkerCardTerrainKind, MarkerCardWeatherKind, "plane-agl", "plane-confirmed":
+			changesMarkers = changesMarkers || len(group.records) != 0
+		}
 		for _, record := range group.records {
 			payload, err := json.Marshal(record.Payload)
 			if err != nil {
@@ -171,6 +185,9 @@ func (db *Database) saveEnvironmentGroups(ctx context.Context, groups ...environ
 		query += " ON CONFLICT (kind,record_key) DO UPDATE SET payload=excluded.payload,version=excluded.version WHERE environment_records.version <= excluded.version"
 	}
 	return db.withSerializedConnectionFor(ctx, WorkloadEnvironment, func(boundary context.Context, connection *sql.DB) error {
+		if changesMarkers {
+			return db.execMarkerChange(boundary, connection, markers, query, args...)
+		}
 		_, err := connection.ExecContext(boundary, query, args...)
 		return err
 	})

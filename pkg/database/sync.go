@@ -211,7 +211,7 @@ func (db *Database) ReplaceTrackLayers(ctx context.Context, track string, previo
 		if err := db.InsertMarkersBulk(run, tx, raw, db.Driver, 1000, nil, WorkloadArchive); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(run, query, track); err != nil {
+		if err := db.execMarkerChange(run, tx, previous, query, track); err != nil {
 			return err
 		}
 		if err := db.InsertMarkersBulk(run, tx, layers, db.Driver, 1000, nil, WorkloadArchive); err != nil {

@@ -103,8 +103,15 @@ func (db *Database) insertMarkersPostgreSQLCopy(ctx context.Context, chunk []Mar
  (doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity)
  SELECT doseRate,date,lon,lat,countRate,zoom,speed,trackID,altitude,detector,radiation,temperature,humidity FROM %s
  ON CONFLICT ON CONSTRAINT markers_unique DO NOTHING`, tempTable)
-		if _, err := tx.Exec(ctx, insertFromTemp); err != nil {
+		if result, err := tx.Exec(ctx, insertFromTemp); err != nil {
 			return fmt.Errorf("merge temp markers: %w", err)
+		} else if result.RowsAffected() != 0 {
+			if err := db.advanceMarkerRevisions(markerRevisionCells(chunk), func(statement string, args ...any) error {
+				_, err := tx.Exec(ctx, statement, args...)
+				return err
+			}); err != nil {
+				return err
+			}
 		}
 
 		if err := tx.Commit(ctx); err != nil {
@@ -191,6 +198,7 @@ func (db *Database) insertMarkersPostgreSQLCopyBatched(ctx context.Context, mark
 		truncateTemp := fmt.Sprintf(`TRUNCATE %s`, tempTable)
 
 		done := 0
+		changedCells := make(map[[2]int]struct{})
 		for start := 0; start < len(markers); start += batch {
 			select {
 			case <-ctx.Done():
@@ -228,8 +236,10 @@ func (db *Database) insertMarkersPostgreSQLCopyBatched(ctx context.Context, mark
 				return fmt.Errorf("copy markers into temp table: %w", err)
 			}
 
-			if _, err := tx.Exec(ctx, insertFromTemp); err != nil {
+			if result, err := tx.Exec(ctx, insertFromTemp); err != nil {
 				return fmt.Errorf("merge temp markers: %w", err)
+			} else if result.RowsAffected() != 0 {
+				addMarkerRevisionCells(changedCells, chunk)
 			}
 
 			if _, err := tx.Exec(ctx, truncateTemp); err != nil {
@@ -245,6 +255,14 @@ func (db *Database) insertMarkersPostgreSQLCopyBatched(ctx context.Context, mark
 			}
 		}
 
+		if len(changedCells) != 0 {
+			if err := db.advanceMarkerRevisions(changedCells, func(statement string, args ...any) error {
+				_, err := tx.Exec(ctx, statement, args...)
+				return err
+			}); err != nil {
+				return err
+			}
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return fmt.Errorf("commit temp markers: %w", err)
 		}

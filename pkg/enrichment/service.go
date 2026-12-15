@@ -374,7 +374,7 @@ func saveMarkerWeatherCards(db *database.Database, markers []database.Marker, de
 		}
 		cards = append(cards, database.EnvironmentRecord{Key: database.MarkerCardKey(marker), Payload: popup})
 	}
-	return db.SaveEnvironmentRecords(context.Background(), database.MarkerCardWeatherKind, cards)
+	return db.SaveMarkerCardRecords(context.Background(), database.MarkerCardWeatherKind, cards, markers)
 }
 
 func readCursor(db *database.Database) cursor {
