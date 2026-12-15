@@ -80,6 +80,7 @@ type observation struct {
 	elapsed time.Duration
 	value uint64
 	request *requestSample
+	marker markerTraceScope
 }
 type routeStats struct {
 	count uint64
@@ -135,6 +136,8 @@ func (s *Service) run() {
 	var routes map[string]*routeStats
 	var requests []requestSample
 	var omitted uint64
+	var markerTraces map[markerTraceScope]map[string]*routeStats
+	var markerTraceOmitted uint64
 	finished := make(chan *record, 1)
 	for {
 		select {
@@ -173,6 +176,8 @@ func (s *Service) run() {
 				current = state{Busy:true, Started:time.Now(), Seconds:c.seconds}
 				routes = make(map[string]*routeStats)
 				requests=nil; omitted=0
+				markerTraces = make(map[markerTraceScope]map[string]*routeStats)
+				markerTraceOmitted = 0
 				go func(started time.Time, seconds int, tracing bool, directory string) {
 					finished <- s.capture(started, time.Duration(seconds)*time.Second, tracing,directory)
 				}(current.Started,c.seconds,c.trace,directory)
@@ -181,6 +186,7 @@ func (s *Service) run() {
 		case event := <-s.timings:
 			if !current.Busy || !inObservationWindow(event,current.Started,current.Started.Add(time.Duration(current.Seconds)*time.Second)) { continue }
 			addObservation(routes,&requests,&omitted,event)
+			collectMarkerTrace(markerTraces, &markerTraceOmitted, event)
 
 		case result := <-finished:
 			// Include observations already queued before the recording completed.
@@ -188,10 +194,14 @@ func (s *Service) run() {
 				event:=<-s.timings
 				if !inObservationWindow(event,current.Started,current.Started.Add(time.Duration(current.Seconds)*time.Second)) { continue }
 				addObservation(routes,&requests,&omitted,event)
+			collectMarkerTrace(markerTraces, &markerTraceOmitted, event)
 			}
 			result.Requests=requests
 			result.Text += fmt.Sprintf("\nHTTP/counter observation window: %s to %s (requested interval; profile setup/teardown may differ).\n",current.Started.UTC().Format(time.RFC3339Nano),current.Started.Add(time.Duration(current.Seconds)*time.Second).UTC().Format(time.RFC3339Nano))+formatRoutes(routes)+formatDiagnostics(routes,requests,omitted)+aiGuide
-			result.Summary=aiSummary(result.Text,routes,requests,omitted)
+			markerReport := formatMarkerTraces(markerTraces, markerTraceOmitted)
+			result.Summary=aiSummary(result.Text,routes,requests,omitted) + formatMarkerTracesCompact(markerReport)
+			result.Text += markerReport
+			markerTraces = nil
 			current.Busy=false
 			current.Error=result.Error
 			if err:=persistRecord(result);err!=nil{
@@ -233,13 +243,16 @@ func (s *Service) Observe(next http.Handler) http.Handler {
 					id = candidate
 				}
 			}
+			if route == "/api/marker-regions/stream" {
+				ctx = context.WithValue(ctx, markerTraceKey{}, markerTraceScope{requestID: id, region: -1})
+			}
 			w.Header().Add("Server-Timing","pelora;desc=\""+id+"\"")
 			w.Header().Set("X-Pelora-Request-ID",id)
 			measured=&measuredWriter{ResponseWriter:w,start:start}
 			w=measured
 		}
 		defer func(){
-			event:=observation{route:route,start:start,elapsed:time.Since(start)}
+			event:=observation{route:route,start:start,elapsed:time.Since(start),marker:markerScope(ctx)}
 			if measured!=nil{
 				event.value=measured.bytes
 				event.request=&requestSample{ID:id,Route:route,Asset:safeAsset(r.URL.Path),Protocol:r.Proto,
@@ -271,12 +284,16 @@ func Stage(ctx context.Context, name string, start time.Time, elapsed time.Durat
 	switch name {
 	case "markers/first-send", "markers/sql-query", "markers/sql-first-row", "markers/sql-first-page", "markers/sql-next-page", "markers/sql-summary-page", "markers/cards",
 		"filtered/first-send", "filtered/sql-query", "filtered/sql-first-row", "filtered/sql-first-page", "filtered/cards",
+		"markers/sql-initial-page", "markers/sql-summary-query", "markers/sql-summary-scan",
+		"markers/cards-page", "markers/summary-compute", "markers/cell-compute", "markers/region-wall",
+		"markers/revision-query", "markers/dispatch-queue", "markers/event-channel", "markers/row-channel", "markers/summary-channel", "markers/prepared-queue",
+		"sse/write-frame", "sse/gzip-finish", "sse/transport-write",
 		"dem/queue", "dem/render", "dem/raster-load", "database/queue", "sse/serialize", "sse/flush", "sse/gzip-flush", "sse/transport-flush", "api/cache-load":
 	default:
 		return
 	}
 	select {
-	case s.timings <- observation{route: "stage:" + name, start: start, elapsed: elapsed}:
+	case s.timings <- observation{route: "stage:" + name, start: start, elapsed: elapsed, marker: markerScope(ctx)}:
 	default:
 	}
 }

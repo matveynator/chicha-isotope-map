@@ -14,7 +14,9 @@ import (
 
 const srtm90Side = 1201
 const srtm90Bytes = srtm90Side * srtm90Side * 2
-const diskReserve = 1 << 30
+const diskReserve = 8 << 30
+const derivedDEMCacheBudget int64 = 32 << 30
+const derivedHeightmapBudget int64 = 2 << 30
 
 type rasterSource struct {
 	path     string
@@ -118,7 +120,7 @@ func prepareSRTM90(stop <-chan struct{}, directory string, cache rasterCache, lo
 		return
 	}
 	var names []string
-	var compressed int64
+	var compressed, preparedBytes int64
 	for _, file := range files {
 		name, ok := strings.CutSuffix(file.Name(), ".hgt.zip")
 		if _, _, err := tileOrigin(name); !ok || err != nil {
@@ -126,21 +128,31 @@ func prepareSRTM90(stop <-chan struct{}, directory string, cache rasterCache, lo
 		}
 		if info, err := file.Info(); err == nil && info.Mode().IsRegular() {
 			compressed += info.Size()
+			rawPath := rawSRTM90Path(filepath.Join(directory, file.Name()))
+			if raw, err := os.Stat(rawPath); err == nil && raw.Mode().IsRegular() {
+				preparedBytes += raw.Size()
+				if raw.Size() == srtm90Bytes {
+					continue
+				}
+			}
 			names = append(names, name)
 		}
 	}
 	if logf != nil {
-		logf("DEM srtm90 inventory: %d ZIP files, %d compressed bytes, %d HGT bytes when prepared", len(names), compressed, int64(len(names))*srtm90Bytes)
+		logf("DEM srtm90 inventory: %d compressed bytes, %d prepared bytes, %d tiles to prepare", compressed, preparedBytes, len(names))
 	}
 	for _, name := range names {
-		if cancelled(stop, nil) || !diskSpaceAvailable(directory, diskReserve+srtm90Bytes) {
+		if cancelled(stop, nil) || preparedBytes+srtm90Bytes > derivedDEMCacheBudget-derivedHeightmapBudget ||
+			!diskSpaceAvailable(directory, diskReserve+srtm90Bytes) {
 			return
 		}
 		archive := filepath.Join(directory, tileFilename(name, SRTM90))
 		if info, err := os.Stat(rawSRTM90Path(archive)); err == nil && info.Mode().IsRegular() && info.Size() == srtm90Bytes {
 			continue
 		}
-		_, _ = cache.load(stop, name, rasterMaintenance, nil)
+		if _, err := cache.load(stop, name, rasterMaintenance, nil); err == nil {
+			preparedBytes += srtm90Bytes
+		}
 		select {
 		case <-stop:
 			return

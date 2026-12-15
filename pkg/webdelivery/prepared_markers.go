@@ -3,6 +3,7 @@ package webdelivery
 import (
 	"bytes"
 	"compress/gzip"
+	"container/list"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -16,7 +17,7 @@ import (
 
 const preparedMarkerLimit = 32 << 20
 const preparedMarkerBudget = 512 << 20
-const preparedMarkerMemoryBudget = 16 << 20
+const preparedMarkerPlain = 0x80
 const preparedMarkerMemoryFileLimit = 512 << 10
 const preparedMarkerHeader = 25 + sha256.Size
 
@@ -24,6 +25,7 @@ type PreparedMarkerBlock struct {
 	Kind     byte
 	Date, ID int64
 	RawBytes int
+	Plain    bool
 	Payload  []byte
 }
 
@@ -45,57 +47,47 @@ type preparedMarkerMemoryRequest struct {
 
 type preparedMarkerMemoryEntry struct {
 	key, packageBytes string
+	allocated         int64
 }
 
-type preparedMarkerPublication struct {
-	key, temporary string
-	result         chan error
-}
-
-// PreparedMarkerCache gives each key one producer. File access belongs to
-// request workers, except publication and eviction, which share one disk lane.
+// PreparedMarkerCache owns bounded RAM packages and reads compatible packages
+// left by previous versions. Only the cache goroutine mutates the index.
 type PreparedMarkerCache struct {
-	directory   string
-	stop        <-chan struct{}
-	request     chan preparedMarkerRequest
-	release     chan string
-	publishJobs chan preparedMarkerPublication
-	lookup      chan preparedMarkerMemoryRequest
-	remember    chan preparedMarkerMemoryEntry
+	directory string
+	stop      <-chan struct{}
+	budget    int64
+	request   chan preparedMarkerRequest
+	release   chan string
+	lookup    chan preparedMarkerMemoryRequest
+	remember  chan preparedMarkerMemoryEntry
 }
 
-func NewPreparedMarkerCache(directory string, stop <-chan struct{}) (*PreparedMarkerCache, error) {
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return nil, err
-	}
+func NewPreparedMarkerCache(directory string, budget int64, stop <-chan struct{}) *PreparedMarkerCache {
 	cache := &PreparedMarkerCache{
-		directory:   directory,
-		stop:        stop,
-		request:     make(chan preparedMarkerRequest),
-		release:     make(chan string),
-		publishJobs: make(chan preparedMarkerPublication),
-		lookup:      make(chan preparedMarkerMemoryRequest),
-		remember:    make(chan preparedMarkerMemoryEntry),
+		directory: directory,
+		stop:      stop,
+		budget:    budget,
+		request:   make(chan preparedMarkerRequest),
+		release:   make(chan string),
+		lookup:    make(chan preparedMarkerMemoryRequest),
+		remember:  make(chan preparedMarkerMemoryEntry),
 	}
 	go cache.run()
-	return cache, nil
+	go cache.pruneLegacyDisk()
+	return cache
 }
 
 func (cache *PreparedMarkerCache) run() {
 	pending := make(map[string]chan struct{})
-	memory := make(map[string]string)
-	var memoryOrder []string
-	var memoryBytes int
-	go func() {
-		for {
-			select {
-			case <-cache.stop:
-				return
-			case job := <-cache.publishJobs:
-				job.result <- cache.publish(job.key, job.temporary)
-			}
-		}
-	}()
+	memory := make(map[string]*list.Element)
+	lru := list.New()
+	var memoryBytes int64
+	evict := func(element *list.Element) {
+		entry := element.Value.(preparedMarkerMemoryEntry)
+		memoryBytes -= entry.allocated
+		delete(memory, entry.key)
+		lru.Remove(element)
+	}
 	for {
 		select {
 		case <-cache.stop:
@@ -104,32 +96,23 @@ func (cache *PreparedMarkerCache) run() {
 			}
 			return
 		case request := <-cache.lookup:
-			request.reply <- memory[request.key]
+			if element := memory[request.key]; element != nil {
+				lru.MoveToFront(element)
+				request.reply <- element.Value.(preparedMarkerMemoryEntry).packageBytes
+			} else {
+				request.reply <- ""
+			}
 		case entry := <-cache.remember:
-			previous := memory[entry.key]
-			if entry.packageBytes == "" {
-				if previous != "" {
-					for index, key := range memoryOrder {
-						if key == entry.key {
-							memoryOrder = append(memoryOrder[:index], memoryOrder[index+1:]...)
-							break
-						}
-					}
-					memoryBytes -= len(previous)
-					delete(memory, entry.key)
-				}
+			if previous := memory[entry.key]; previous != nil {
+				evict(previous)
+			}
+			if entry.packageBytes == "" || entry.allocated > cache.budget {
 				continue
 			}
-			if previous == "" {
-				memoryOrder = append(memoryOrder, entry.key)
-			}
-			memoryBytes += len(entry.packageBytes) - len(previous)
-			memory[entry.key] = entry.packageBytes
-			for memoryBytes > preparedMarkerMemoryBudget {
-				key := memoryOrder[0]
-				memoryOrder = memoryOrder[1:]
-				memoryBytes -= len(memory[key])
-				delete(memory, key)
+			memory[entry.key] = lru.PushFront(entry)
+			memoryBytes += entry.allocated
+			for memoryBytes > cache.budget || lru.Len() > 16384 {
+				evict(lru.Back())
 			}
 		case request := <-cache.request:
 			if existing := pending[request.key]; existing != nil {
@@ -151,6 +134,9 @@ func (cache *PreparedMarkerCache) run() {
 // Claim returns a wait channel for a concurrent producer, or the release
 // function for this producer. A nil pair means the cache lane is full.
 func (cache *PreparedMarkerCache) Claim(key string, stop <-chan struct{}) (<-chan struct{}, func()) {
+	if cache.budget == 0 {
+		return nil, nil
+	}
 	reply := make(chan (<-chan struct{}), 1)
 	select {
 	case cache.request <- preparedMarkerRequest{key: key, fence: reply}:
@@ -221,7 +207,7 @@ func (cache *PreparedMarkerCache) Remember(key string, reader *PreparedMarkerRea
 	if contents, ok := reader.Reader.(*bytes.Reader); ok {
 		_, _ = contents.Seek(0, io.SeekStart)
 		if encoded, err := io.ReadAll(contents); err == nil {
-			cache.rememberEntry(preparedMarkerMemoryEntry{key: key, packageBytes: string(encoded)})
+			cache.rememberEntry(preparedMarkerMemoryEntry{key: key, packageBytes: string(encoded), allocated: int64(len(encoded))})
 		}
 	}
 }
@@ -250,65 +236,36 @@ func (cache *PreparedMarkerCache) Remove(key string, reader *PreparedMarkerReade
 }
 
 type PreparedMarkerWriter struct {
-	file  *os.File
-	bytes int64
-	gzip  *gzip.Writer
-	block bytes.Buffer
+	contents strings.Builder
 }
 
-func (cache *PreparedMarkerCache) Create() (*PreparedMarkerWriter, error) {
-	file, err := os.CreateTemp(cache.directory, ".package-*")
-	if err != nil {
-		return nil, err
+func (cache *PreparedMarkerCache) Create() *PreparedMarkerWriter {
+	if cache.budget <= 0 {
+		return nil
 	}
-	return &PreparedMarkerWriter{file: file}, nil
-}
-
-func (writer *PreparedMarkerWriter) Discard() {
-	writer.file.Close()
-	_ = os.Remove(writer.file.Name())
+	return &PreparedMarkerWriter{}
 }
 
 func (writer *PreparedMarkerWriter) Add(kind byte, date, id int64, source string) error {
-	if len(source) > 4<<20 {
-		return errors.New("prepared marker frame exceeds limit")
-	}
-	writer.block.Reset()
-	if kind == PreparedMarker || kind == PreparedMarkers {
-		if writer.gzip == nil {
-			writer.gzip, _ = gzip.NewWriterLevel(&writer.block, gzip.BestSpeed)
-		} else {
-			writer.gzip.Reset(&writer.block)
-		}
-		if _, err := io.WriteString(writer.gzip, source); err != nil {
-			return err
-		}
-		if err := writer.gzip.Close(); err != nil {
-			return err
-		}
-	} else {
-		writer.block.WriteString(source)
-	}
-	size := int64(preparedMarkerHeader + writer.block.Len())
-	if writer.bytes+size > preparedMarkerLimit {
+	if len(source) > 4<<20 || writer.contents.Len()+preparedMarkerHeader+len(source) > preparedMarkerLimit {
 		return errors.New("prepared marker package exceeds limit")
 	}
 	var header [preparedMarkerHeader]byte
-	header[0] = kind
+	header[0] = kind | preparedMarkerPlain
 	binary.BigEndian.PutUint64(header[1:9], uint64(date))
 	binary.BigEndian.PutUint64(header[9:17], uint64(id))
 	binary.BigEndian.PutUint32(header[17:21], uint32(len(source)))
-	binary.BigEndian.PutUint32(header[21:25], uint32(writer.block.Len()))
-	digest := preparedMarkerDigest(header[:25], writer.block.Bytes())
-	copy(header[25:], digest[:])
-	if _, err := writer.file.Write(header[:]); err != nil {
-		return err
-	}
-	if _, err := writer.file.Write(writer.block.Bytes()); err != nil {
-		return err
-	}
-	writer.bytes += size
+	binary.BigEndian.PutUint32(header[21:25], uint32(len(source)))
+	writer.contents.Write(header[:])
+	writer.contents.WriteString(source)
 	return nil
+}
+
+// Commit hands the immutable serialized package to the cache owner.
+func (cache *PreparedMarkerCache) Commit(key string, writer *PreparedMarkerWriter) int {
+	contents := writer.contents.String()
+	cache.rememberEntry(preparedMarkerMemoryEntry{key: key, packageBytes: contents, allocated: int64(writer.contents.Cap())})
+	return len(contents)
 }
 
 func preparedMarkerDigest(header, payload []byte) [sha256.Size]byte {
@@ -320,81 +277,103 @@ func preparedMarkerDigest(header, payload []byte) [sha256.Size]byte {
 	return result
 }
 
-// Commit sends ownership of a closed staging file to the disk lane.
-func (cache *PreparedMarkerCache) Commit(key string, writer *PreparedMarkerWriter) (int64, error) {
-	if err := errors.Join(writer.file.Sync(), writer.file.Close()); err != nil {
-		return 0, err
-	}
-	job := preparedMarkerPublication{key: key, temporary: writer.file.Name(), result: make(chan error, 1)}
-	select {
-	case cache.publishJobs <- job:
-		return writer.bytes, <-job.result
-	case <-cache.stop:
-		return 0, errors.New("prepared marker cache stopped")
-	}
-}
-
-func (cache *PreparedMarkerCache) publish(key, temporary string) error {
-	info, err := os.Stat(temporary)
-	if err != nil {
-		return err
-	}
+// Old disk packages remain reusable. Since new revisions are only stored in RAM,
+// a startup pass suffices to age out and bound the legacy directory.
+func (cache *PreparedMarkerCache) pruneLegacyDisk() {
 	entries, err := os.ReadDir(cache.directory)
 	if err != nil {
-		return err
+		return
 	}
-	files := make([]os.FileInfo, 0, len(entries))
-	total := info.Size()
+	var files []os.FileInfo
+	var total int64
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), ".package-") && entry.Name() != filepath.Base(temporary) {
-			if old, err := entry.Info(); err == nil && time.Since(old.ModTime()) > 24*time.Hour {
+		select {
+		case <-cache.stop:
+			return
+		default:
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if strings.HasPrefix(entry.Name(), ".package-") {
+			if time.Since(info.ModTime()) > 24*time.Hour {
 				_ = os.Remove(filepath.Join(cache.directory, entry.Name()))
 			}
 			continue
 		}
-		if !strings.HasSuffix(entry.Name(), ".block") || entry.Name() == key+".block" {
+		if !strings.HasSuffix(entry.Name(), ".block") {
 			continue
 		}
-		item, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if item.Mode().IsRegular() {
-			total += item.Size()
-			files = append(files, item)
-		}
+		total += info.Size()
+		files = append(files, info)
 	}
 	sort.Slice(files, func(first, second int) bool { return files[first].ModTime().Before(files[second].ModTime()) })
 	for _, file := range files {
-		if total <= preparedMarkerBudget {
+		if total <= preparedMarkerBudget && time.Since(file.ModTime()) <= 7*24*time.Hour {
 			break
 		}
-		if err := os.Remove(filepath.Join(cache.directory, file.Name())); err != nil {
-			return err
+		if os.Remove(filepath.Join(cache.directory, file.Name())) == nil {
+			total -= file.Size()
 		}
-		total -= file.Size()
 	}
-	return os.Rename(temporary, filepath.Join(cache.directory, key+".block"))
 }
 
-func ReadPreparedMarkerBlock(reader io.Reader) (PreparedMarkerBlock, error) {
+func ReadPreparedMarkerBlock(reader *PreparedMarkerReader) (PreparedMarkerBlock, error) {
 	var header [preparedMarkerHeader]byte
 	if _, err := io.ReadFull(reader, header[:]); err != nil {
 		return PreparedMarkerBlock{}, err
 	}
 	rawBytes := binary.BigEndian.Uint32(header[17:21])
 	length := binary.BigEndian.Uint32(header[21:25])
-	if (header[0] != PreparedMarker && header[0] != PreparedMarkers && header[0] != PreparedSummary) || length > 5<<20 || rawBytes > 4<<20 {
+	kind := header[0] &^ preparedMarkerPlain
+	plain := header[0]&preparedMarkerPlain != 0
+	if plain && !reader.InMemory() {
+		return PreparedMarkerBlock{}, errors.New("invalid uncompressed disk marker block")
+	}
+	if (kind != PreparedMarker && kind != PreparedMarkers && kind != PreparedSummary) || length > 5<<20 || rawBytes > 4<<20 {
 		return PreparedMarkerBlock{}, errors.New("invalid prepared marker block length or kind")
 	}
 	payload := make([]byte, int(length))
 	if _, err := io.ReadFull(reader, payload); err != nil {
 		return PreparedMarkerBlock{}, err
 	}
-	digest := preparedMarkerDigest(header[:25], payload)
-	if !bytes.Equal(header[25:], digest[:]) {
-		return PreparedMarkerBlock{}, errors.New("invalid prepared marker block checksum")
+	if !plain {
+		digest := preparedMarkerDigest(header[:25], payload)
+		if !bytes.Equal(header[25:], digest[:]) {
+			return PreparedMarkerBlock{}, errors.New("invalid prepared marker block checksum")
+		}
 	}
-	return PreparedMarkerBlock{Kind: header[0], Date: int64(binary.BigEndian.Uint64(header[1:9])),
-		ID: int64(binary.BigEndian.Uint64(header[9:17])), RawBytes: int(rawBytes), Payload: payload}, nil
+	block := PreparedMarkerBlock{Kind: kind, Plain: plain, Date: int64(binary.BigEndian.Uint64(header[1:9])),
+		ID: int64(binary.BigEndian.Uint64(header[9:17])), RawBytes: int(rawBytes), Payload: payload}
+	if kind != PreparedSummary {
+		decoded, err := preparedMarkerPayload(block)
+		if err != nil {
+			return PreparedMarkerBlock{}, err
+		}
+		block.Payload = decoded
+		block.Plain = true
+	} else if len(payload) != int(rawBytes) {
+		return PreparedMarkerBlock{}, errors.New("invalid prepared marker summary size")
+	}
+	return block, nil
+}
+
+func preparedMarkerPayload(block PreparedMarkerBlock) ([]byte, error) {
+	payload := block.Payload
+	if !block.Plain {
+		decoded, err := gzip.NewReader(bytes.NewReader(block.Payload))
+		if err != nil {
+			return nil, err
+		}
+		payload, err = io.ReadAll(io.LimitReader(decoded, int64(block.RawBytes)+1))
+		decoded.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(payload) != block.RawBytes {
+		return nil, errors.New("invalid prepared marker payload size")
+	}
+	return payload, nil
 }

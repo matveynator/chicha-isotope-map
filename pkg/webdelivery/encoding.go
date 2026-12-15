@@ -1,7 +1,6 @@
 package webdelivery
 
 import (
-	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -126,6 +125,8 @@ func (pool CompressorPool) release(writer *gzip.Writer) {
 type EventStream struct {
 	diagnostics    context.Context
 	rawBytes       uint64
+	transportStart time.Time
+	transportTime  time.Duration
 	serializeStart time.Time
 	serializeTime  time.Duration
 	writer         http.ResponseWriter
@@ -172,7 +173,7 @@ func OpenEventStream(writer http.ResponseWriter, request *http.Request, pools ..
 	if encoding == "gzip" {
 		writer.Header().Set("Content-Encoding", "gzip")
 		if request.Method != http.MethodHead {
-			stream.compressed = stream.pool.acquire(writer)
+			stream.compressed = stream.pool.acquire(eventStreamWriter{stream})
 		}
 	}
 	if request.Method == http.MethodHead {
@@ -221,14 +222,39 @@ func (stream *EventStream) readLegacyCursor(query url.Values) {
 	}
 }
 
+// UseDiagnostics assigns the scope of the next frame to the HTTP writer.
+func (stream *EventStream) UseDiagnostics(boundary context.Context) {
+	stream.diagnostics = boundary
+}
+
+type eventStreamWriter struct{ stream *EventStream }
+
+func (destination eventStreamWriter) Write(payload []byte) (int, error) {
+	stream := destination.stream
+	if stream.diagnostics == nil {
+		return stream.writer.Write(payload)
+	}
+	start := time.Now()
+	written, err := stream.writer.Write(payload)
+	stream.transportTime += time.Since(start)
+	return written, err
+}
+
 func (stream *EventStream) beginWrite() {
 	if stream.controller != nil {
+		if stream.diagnostics != nil {
+			stream.transportStart = time.Now()
+			stream.transportTime = 0
+		}
 		_ = stream.controller.SetWriteDeadline(time.Now().Add(45 * time.Second))
 	}
 }
 
 func (stream *EventStream) endWrite() {
 	if stream.controller != nil {
+		if stream.diagnostics != nil {
+			profiler.Stage(stream.diagnostics, "sse/transport-write", stream.transportStart, stream.transportTime)
+		}
 		_ = stream.controller.SetWriteDeadline(time.Time{})
 	}
 }
@@ -274,7 +300,7 @@ func (stream *EventStream) writeEvent(event, payload string) error {
 }
 
 func (stream *EventStream) writeWireEvent(event string, payload []byte) error {
-	var destination io.Writer = stream.writer
+	var destination io.Writer = eventStreamWriter{stream}
 	if stream.compressed != nil {
 		destination = stream.compressed
 	}
@@ -301,7 +327,7 @@ func (stream *EventStream) writeMarkerEvent(event string, payload []byte) error 
 		}
 		return stream.emit(event, string(payload), cursor)
 	}
-	var destination io.Writer = stream.writer
+	var destination io.Writer = eventStreamWriter{stream}
 	if stream.compressed != nil {
 		destination = stream.compressed
 	}
@@ -400,7 +426,10 @@ func (stream *EventStream) Finish() error {
 		return nil
 	}
 	if stream.compressed != nil {
-		if err := stream.compressed.Close(); err != nil {
+		started := time.Now()
+		err := stream.compressed.Close()
+		profiler.Stage(stream.diagnostics, "sse/gzip-finish", started, time.Since(started))
+		if err != nil {
 			return err
 		}
 	}
@@ -513,42 +542,30 @@ func (stream *EventStream) stopTimer() {
 	}
 }
 
-// SendPreparedMarkers keeps the dynamic SSE envelope in the response's gzip
-// stream and splices in a complete member containing only the marker payload.
+// SendPreparedMarkers preserves one gzip member for the entire SSE response.
+// Cached payloads bypass JSON serialization. Legacy disk blocks are checked
+// before any part of their frame can reach the transport.
 func (stream *EventStream) SendPreparedMarkers(prefix []byte, block PreparedMarkerBlock) error {
+	payload, err := preparedMarkerPayload(block)
+	if err != nil {
+		return err
+	}
 	stream.beginWrite()
 	defer stream.endWrite()
-	const suffix = "}\n\n"
-	if stream.compressed == nil {
-		decoded, err := gzip.NewReader(bytes.NewReader(block.Payload))
-		if err != nil {
-			return err
-		}
-		defer decoded.Close()
-		if _, err := stream.writer.Write(prefix); err != nil {
-			return err
-		}
-		if _, err := io.Copy(stream.writer, io.LimitReader(decoded, int64(block.RawBytes))); err != nil {
-			return err
-		}
-		if _, err := io.WriteString(stream.writer, suffix); err != nil {
-			return err
-		}
-	} else {
-		if _, err := stream.compressed.Write(prefix); err != nil {
-			return err
-		}
-		if err := stream.compressed.Close(); err != nil {
-			return err
-		}
-		if _, err := stream.writer.Write(block.Payload); err != nil {
-			return err
-		}
-		stream.compressed.Reset(stream.writer)
-		if _, err := io.WriteString(stream.compressed, suffix); err != nil {
-			return err
-		}
+	var destination io.Writer = eventStreamWriter{stream}
+	if stream.compressed != nil {
+		destination = stream.compressed
 	}
-	stream.countBytes(len(prefix) + block.RawBytes + len(suffix))
+	const suffix = "}\n\n"
+	if _, err := destination.Write(prefix); err != nil {
+		return err
+	}
+	if _, err := destination.Write(payload); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(destination, suffix); err != nil {
+		return err
+	}
+	stream.countBytes(len(prefix) + len(payload) + len(suffix))
 	return nil
 }

@@ -79,12 +79,16 @@ func Count(ctx context.Context, name string, value uint64) {
 	}
 	s, ok := ctx.Value(serviceKey{}).(*Service)
 	if ok {
-		s.Counter(name, value)
+		s.counter(name, value, markerScope(ctx))
 	}
 }
 
 // Counter lets background subsystems report work without borrowing an HTTP request.
 func (s *Service) Counter(name string, value uint64) {
+	s.counter(name, value, markerTraceScope{})
+}
+
+func (s *Service) counter(name string, value uint64, marker markerTraceScope) {
 	if s == nil || value == 0 {
 		return
 	}
@@ -93,12 +97,15 @@ func (s *Service) Counter(name string, value uint64) {
 		"dem/raster-hit", "dem/raster-miss", "dem/raster-eviction", "dem/raster-error", "dem/raster-loaded-bytes", "dem/raster-inflight-reused",
 		"dem/raw-read", "dem/zip-decompress", "dem/zip-decompress-bytes", "dem/admission-rejected", "dem/raster-cache-bytes",
 		"aircraft/tracks-scanned", "aircraft/tracks-unchanged", "aircraft/tracks-reclassified", "aircraft/json-bytes-decoded",
+		"markers/region-revision-unchanged", "markers/region-revision-changed", "markers/region-completed", "markers/region-failed",
+		"markers/sql-rows-read", "markers/sql-summary-rows-read", "markers/sql-rows-delivered", "markers/card-keys", "markers/card-rows",
+		"markers/prepared-invalid", "markers/prepared-memory-hits", "markers/prepared-disk-hits", "markers/prepared-misses", "markers/prepared-generated-bytes",
 		"sse/raw-bytes", "sse/resumed-markers", "sse/resume-reset", "api/cache-hit", "api/cache-miss", "api/cache-expired":
 	default:
 		return
 	}
 	select {
-	case s.timings <- observation{route: "counter:" + name, start: time.Now(), value: value}:
+	case s.timings <- observation{route: "counter:" + name, start: time.Now(), value: value, marker: marker}:
 	default:
 	}
 }

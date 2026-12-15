@@ -45,6 +45,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"runtime/trace"
 	"slices"
 	"sort"
 	"strconv"
@@ -109,6 +110,7 @@ var preparedMapTemplate = template.Must(template.New("map.html").Funcs(template.
 var domain = flag.String("domain", "", "Serve HTTPS on 80/443 via Let's Encrypt when a domain is provided.")
 var dbType = flag.String("db-type", "sqlite", "Database driver: chai, sqlite, pgx (PostgreSQL), or clickhouse")
 var storagePath = flag.String("path", "", "Root directory for application data.")
+var markerCacheMiB = flag.Int("marker-cache-mib", 512, "RAM budget in MiB for prepared marker packages (0–2048).")
 var demPath = flag.String("dem-path", "", "Root directory for DEM files, with a subdirectory per model.")
 var dbPath = flag.String("db-path", "", "Filesystem path for chai/sqlite databases; defaults to the working directory.")
 var dbConn = flag.String("db-conn", "", "Connection URI for network databases.\n  PostgreSQL: postgres://user:pass@host:5432/<database>?sslmode=verify-full\n  ClickHouse: clickhouse://user:pass@host:9000/<database>?secure=true")
@@ -193,7 +195,7 @@ const (
 )
 
 var cliUsageSections = []usageSection{
-	{Key: cliSectionGeneral, Flags: []string{"version", "domain", "port", "desktop", "install", "uninstall", "setup", "profiler", "path"}},
+	{Key: cliSectionGeneral, Flags: []string{"version", "domain", "port", "desktop", "install", "uninstall", "setup", "profiler", "path", "marker-cache-mib"}},
 	{Key: cliSectionDatabase, Flags: []string{"db-type", "db-path", "db-conn"}},
 	{Key: cliSectionAppearance, Flags: []string{"default-lat", "default-lon", "default-zoom", "default-layer", "osm-vector-light-style-url", "osm-vector-dark-style-url", "auto-locate-default", "support-email", "logo-path", "logo-link"}},
 	{Key: cliSectionPlugins, Flags: []string{"safecast-realtime", "safecast-realtime-default", "dem", "dem-path"}},
@@ -8235,7 +8237,15 @@ func writeVersionedMarkerRegion(store *database.Database, request *http.Request,
 		return number
 	}
 	bounds := database.Bounds{MinLat: coordinate("minLat"), MinLon: coordinate("minLon"), MaxLat: coordinate("maxLat"), MaxLon: coordinate("maxLon")}
-	version, supported, err := store.MarkerHistoryRevision(boundary, &bounds)
+	profiling := profiler.Enabled(boundary)
+	readRevision := func() (database.MarkerHistoryVersion, bool, error) {
+		if profiling {
+			started := time.Now()
+			defer func() { profiler.Stage(boundary, "markers/revision-query", started, time.Since(started)) }()
+		}
+		return store.MarkerHistoryRevision(boundary, &bounds)
+	}
+	version, supported, err := readRevision()
 	if err != nil || !supported {
 		if strings.HasPrefix(query.Get("resume"), "v2.") {
 			_ = emit("done", "reset", "")
@@ -8296,15 +8306,15 @@ func writeVersionedMarkerRegion(store *database.Database, request *http.Request,
 					cache.Remove(preparedKey, file)
 					profiler.Count(boundary, "markers/prepared-invalid", 1)
 				}
-				if replayed {
-					_ = emit("done", "reset", "")
+				if replayed && !errors.Is(replayErr, errPreparedMarkerDelivery) {
+					_ = emit("done", "error", "")
 				}
 				return replayed
 			}
 			if !replayed {
 				return false
 			}
-			current, supported, err := store.MarkerHistoryRevision(boundary, &bounds)
+			current, supported, err := readRevision()
 			if err != nil || !supported || markerHistoryTag(current, current.Region) != revision {
 				_ = emit("done", "reset", "")
 				return true
@@ -8332,10 +8342,7 @@ func writeVersionedMarkerRegion(store *database.Database, request *http.Request,
 				if replay() {
 					return true
 				}
-				prepared, _ = cache.Create()
-				if prepared != nil {
-					defer prepared.Discard()
-				}
+				prepared = cache.Create()
 				break
 			}
 			if wait == nil {
@@ -8373,7 +8380,6 @@ func writeVersionedMarkerRegion(store *database.Database, request *http.Request,
 				summaryRecorded = err == nil
 			}
 			if err != nil {
-				prepared.Discard()
 				prepared = nil
 			}
 		}
@@ -8407,7 +8413,7 @@ func writeVersionedMarkerRegion(store *database.Database, request *http.Request,
 	var summaries <-chan markerStreamSummary
 	started := time.Now()
 	var cardTiming chan database.MarkerCardTiming
-	if profiler.Enabled(boundary) {
+	if profiling {
 		cardTiming = make(chan database.MarkerCardTiming, 1)
 		defer func() {
 			select {
@@ -8430,12 +8436,7 @@ func writeVersionedMarkerRegion(store *database.Database, request *http.Request,
 		// projection does not reload cards or encode the delivered prefix.
 		var projected <-chan database.Marker
 		projected, summaryFailures = store.StreamMarkerSummary(boundary, layerZoom, bounds, ranges, aircraft)
-		var discarded <-chan database.Marker
-		discarded, summaries = summarizeMarkerStream(boundary, projected, visibleBounds, dateFrom, dateTo)
-		go func() {
-			for range discarded {
-			}
-		}()
+		_, summaries = summarizeMarkerStream(boundary, projected, visibleBounds, dateFrom, dateTo, true)
 	}
 	if !raw {
 		markers = aggregateMarkerCells(boundary, markers, nil, zoom, spatial && aircraft == database.AircraftInclude)
@@ -8481,7 +8482,7 @@ func writeVersionedMarkerRegion(store *database.Database, request *http.Request,
 			}
 		}
 	}
-	current, supported, err := store.MarkerHistoryRevision(boundary, &bounds)
+	current, supported, err := readRevision()
 	if err != nil || !supported || markerHistoryTag(current, current.Region) != revision {
 		_ = emit("done", "reset", "")
 		return true
@@ -8493,18 +8494,15 @@ func writeVersionedMarkerRegion(store *database.Database, request *http.Request,
 		}
 	}
 	if transfer.Send("done", "end") == nil && prepared != nil && summaryRecorded {
-		if bytes, err := cache.Commit(preparedKey, prepared); err == nil {
-			profiler.Count(boundary, "markers/prepared-generated-bytes", uint64(bytes))
-		} else {
-			profiler.Count(boundary, "markers/prepared-write-errors", 1)
-		}
+		bytes := cache.Commit(preparedKey, prepared)
+		profiler.Count(boundary, "markers/prepared-generated-bytes", uint64(bytes))
 	}
 	return true
 }
 
 var errPreparedMarkerDelivery = errors.New("prepared marker delivery stopped")
 
-func replayPreparedRegion(stop <-chan struct{}, file io.Reader, after *database.MarkerCardPosition,
+func replayPreparedRegion(stop <-chan struct{}, file *webdelivery.PreparedMarkerReader, after *database.MarkerCardPosition,
 	emit func(event, data, cursor string) error, emitPrepared func(block webdelivery.PreparedMarkerBlock, cursor string) error,
 	sign func(date, id int64) string) (bool, error) {
 	found := after == nil
@@ -8628,6 +8626,78 @@ func markerRegionsHandler(store *database.Database, geoid markerGeoid, pool webd
 		exited := make(chan struct{}, 4)
 		workers := min(4, len(regions))
 		rawMarkers := request.Header.Get("X-Pelora-Marker-Format") == "json"
+		dispatchedAt := time.Now()
+		profiling := profiler.Enabled(boundary)
+		requestIDForTrace := writer.Header().Get("X-Pelora-Request-ID")
+		writeRegion := func(region markerRegionRequest) {
+			regionContext := profiler.MarkerRegion(boundary, region.ID)
+			if trace.IsEnabled() {
+				var task *trace.Task
+				regionContext, task = trace.NewTask(regionContext, "marker-region")
+				defer task.End()
+				trace.Log(regionContext, "request", requestIDForTrace)
+				trace.Log(regionContext, "region", strconv.Itoa(region.ID))
+			}
+			request := request.Clone(regionContext)
+			request.URL.RawQuery = region.Query
+			var channelWait time.Duration
+			outcome := ""
+			if profiling {
+				started := time.Now()
+				profiler.Stage(regionContext, "markers/dispatch-queue", dispatchedAt, started.Sub(dispatchedAt))
+				defer func() {
+					profiler.Stage(regionContext, "markers/region-wall", started, time.Since(started))
+					profiler.Stage(regionContext, "markers/event-channel", started, channelWait)
+					switch outcome {
+					case "end", "unchanged":
+						profiler.Count(regionContext, "markers/region-completed", 1)
+					default:
+						profiler.Count(regionContext, "markers/region-failed", 1)
+					}
+				}()
+			}
+			send := func(event markerRegionEvent) error {
+				if profiling {
+					start := time.Now()
+					defer func() { channelWait += time.Since(start) }()
+				}
+				select {
+				case events <- event:
+					return nil
+				case <-boundary.Done():
+					return boundary.Err()
+				}
+			}
+			emit := func(event, data, cursor string) error {
+				err := send(markerRegionEvent{ID: region.ID, Event: event, Data: data, Cursor: cursor})
+				if err == nil && event == "done" {
+					outcome = data
+				}
+				return err
+			}
+			var emitPrepared func(block webdelivery.PreparedMarkerBlock, cursor string) error
+			if rawMarkers {
+				emitPrepared = func(block webdelivery.PreparedMarkerBlock, cursor string) error {
+					event := ""
+					if block.Kind == webdelivery.PreparedMarkers {
+						event = "markers"
+					}
+					return send(markerRegionEvent{ID: region.ID, Event: event, Cursor: cursor, Prepared: &block})
+				}
+			}
+			if !writeVersionedMarkerRegion(store, request, geoid, secret[:], cache, emit, emitPrepared) {
+				stream := webdelivery.NewRegionStream(request, emit)
+				if region.Layer == "plane" {
+					writeFilteredMarkerEvents(store, request, geoid, stream)
+				} else {
+					writeMarkerEvents(nil, request, store, geoid, stream, nil, time.Now())
+				}
+				stream.Stop()
+			}
+			if outcome == "" {
+				_ = emit("done", "error", "")
+			}
+		}
 		for range workers {
 			go func() {
 				defer func() { exited <- struct{}{} }()
@@ -8635,49 +8705,7 @@ func markerRegionsHandler(store *database.Database, geoid markerGeoid, pool webd
 					if boundary.Err() != nil {
 						return
 					}
-					request := request.Clone(boundary)
-					request.URL.RawQuery = region.Query
-					completed := false
-					emit := func(event, data, cursor string) error {
-						select {
-						case events <- markerRegionEvent{ID: region.ID, Event: event, Data: data, Cursor: cursor}:
-							completed = completed || event == "done"
-							return nil
-						case <-boundary.Done():
-							return boundary.Err()
-						}
-					}
-					var emitPrepared func(block webdelivery.PreparedMarkerBlock, cursor string) error
-					if rawMarkers {
-						emitPrepared = func(block webdelivery.PreparedMarkerBlock, cursor string) error {
-							event := ""
-							if block.Kind == webdelivery.PreparedMarkers {
-								event = "markers"
-							}
-							select {
-							case events <- markerRegionEvent{ID: region.ID, Event: event, Cursor: cursor, Prepared: &block}:
-								return nil
-							case <-boundary.Done():
-								return boundary.Err()
-							}
-						}
-					}
-					if writeVersionedMarkerRegion(store, request, geoid, secret[:], cache, emit, emitPrepared) {
-						if !completed {
-							_ = emit("done", "error", "")
-						}
-						continue
-					}
-					stream := webdelivery.NewRegionStream(request, emit)
-					if region.Layer == "plane" {
-						writeFilteredMarkerEvents(store, request, geoid, stream)
-					} else {
-						writeMarkerEvents(nil, request, store, geoid, stream, nil, time.Now())
-					}
-					stream.Stop()
-					if !completed {
-						_ = emit("done", "error", "")
-					}
+					writeRegion(region)
 				}
 			}()
 		}
@@ -8700,6 +8728,13 @@ func markerRegionsHandler(store *database.Database, geoid markerGeoid, pool webd
 			return transfer.Flush()
 		}
 		writeEvent := func(event markerRegionEvent) error {
+			eventContext := profiler.MarkerRegion(boundary, event.ID)
+			var serializeStarted time.Time
+			if profiling {
+				transfer.UseDiagnostics(eventContext)
+				defer transfer.UseDiagnostics(boundary)
+				serializeStarted = time.Now()
+			}
 			markers := event.Event == "" || event.Event == "markers"
 			if markers && rawMarkers {
 				// Marker events already contain a JSON object or array produced by EventStream.
@@ -8725,12 +8760,20 @@ func markerRegionsHandler(store *database.Database, geoid markerGeoid, pool webd
 				}
 				frame = encoded
 			}
+			var writeStarted time.Time
+			if profiling {
+				writeStarted = time.Now()
+				profiler.Stage(eventContext, "sse/serialize", serializeStarted, writeStarted.Sub(serializeStarted))
+			}
 			var err error
 			if event.Prepared != nil {
 				err = transfer.SendPreparedMarkers(frame, *event.Prepared)
 				pendingBytes += event.Prepared.RawBytes
 			} else {
 				err = transfer.SendBytes("region", frame)
+			}
+			if profiling {
+				profiler.Stage(eventContext, "sse/write-frame", writeStarted, time.Since(writeStarted))
 			}
 			if err != nil {
 				return err
@@ -9070,11 +9113,18 @@ func filterRegionMarkerDates(stop <-chan struct{}, markers <-chan database.Marke
 // Using a single goroutine and a buffered summary channel keeps the stream
 // non-blocking and avoids locks per the Go proverb "Don't communicate by
 // sharing memory; share memory by communicating."
-func summarizeMarkerStream(ctx context.Context, in <-chan database.Marker, visibleBounds *markerStreamVisibleBounds, dateFrom, dateTo int64) (<-chan database.Marker, <-chan markerStreamSummary) {
+func summarizeMarkerStream(ctx context.Context, in <-chan database.Marker, visibleBounds *markerStreamVisibleBounds, dateFrom, dateTo int64, summaryOnly ...bool) (<-chan database.Marker, <-chan markerStreamSummary) {
 	out := make(chan database.Marker)
 	summaryCh := make(chan markerStreamSummary, 1)
 
 	go func() {
+		onlySummary := len(summaryOnly) != 0 && summaryOnly[0]
+		profiling := profiler.Enabled(ctx)
+		started := time.Now()
+		var computing time.Duration
+		if profiling {
+			defer func() { profiler.Stage(ctx, "markers/summary-compute", started, computing) }()
+		}
 		defer close(out)
 		defer close(summaryCh)
 
@@ -9104,6 +9154,10 @@ func summarizeMarkerStream(ctx context.Context, in <-chan database.Marker, visib
 					return
 				}
 
+				var computeStarted time.Time
+				if profiling {
+					computeStarted = time.Now()
+				}
 				trackID := strings.TrimSpace(m.TrackID)
 				if trackID != "" && !strings.HasPrefix(trackID, "live:") {
 					trackIDs[trackID] = struct{}{}
@@ -9132,7 +9186,10 @@ func summarizeMarkerStream(ctx context.Context, in <-chan database.Marker, visib
 
 				// Apply the selected dates before choosing cell winners. The
 				// slider still needs the range of all readings in the view.
-				if (dateFrom != 0 && m.Date < dateFrom) || (dateTo != 0 && m.Date > dateTo) {
+				if profiling {
+					computing += time.Since(computeStarted)
+				}
+				if onlySummary || (dateFrom != 0 && m.Date < dateFrom) || (dateTo != 0 && m.Date > dateTo) {
 					continue
 				}
 				select {
@@ -9164,7 +9221,17 @@ func aggregateMarkerCells(ctx context.Context, base <-chan database.Marker, upda
 		baseCh := base
 		updateCh := updates
 
+		profiling := profiler.Enabled(ctx)
+		started := time.Now()
+		var computing time.Duration
+		if profiling {
+			defer func() { profiler.Stage(ctx, "markers/cell-compute", started, computing) }()
+		}
 		emit := func(m database.Marker) {
+			var computeStarted time.Time
+			if profiling {
+				computeStarted = time.Now()
+			}
 			key := cell{lat: int(m.Lat * scale), lon: int(m.Lon * scale)}
 			if spatial {
 				key.height = flightHeightCell(m, scale)
@@ -9172,10 +9239,15 @@ func aggregateMarkerCells(ctx context.Context, base <-chan database.Marker, upda
 			if prev, ok := cells[key]; !ok || markerDoseWinner(m, prev) {
 				m.AggregateKey = strconv.Itoa(key.lat) + ":" + strconv.Itoa(key.lon) + key.height
 				cells[key] = m
+				if profiling {
+					computing += time.Since(computeStarted)
+				}
 				select {
 				case out <- m:
 				case <-ctx.Done():
 				}
+			} else if profiling {
+				computing += time.Since(computeStarted)
 			}
 		}
 
@@ -10235,6 +10307,9 @@ func applySyncServiceSettings() error {
 	*storagePath = settings.DataPath
 	if !isFlagExplicitlySet("dem-path") {
 		*demPath = settings.DEMPath
+		if *demPath == "" {
+			*demPath = filepath.Join(directory, "dem")
+		}
 	}
 	if !isFlagExplicitlySet("dem") && settings.DEM != "" {
 		*demModel = settings.DEM
@@ -10320,11 +10395,19 @@ func startLocalDEM(stop <-chan struct{}, config *enrichment.Config, geoid func(e
 		demRoot = filepath.Join(*storagePath, "dem")
 	}
 	var directory string
-	if demRoot == "" {
-		directory, err = dem.Directory(*desktopMode, model)
+	if demRoot == "" && *desktopMode {
+		directory, err = dem.Directory(true, model)
+	} else if demRoot == "" {
+		directory, err = dem.StableDirectory(model)
 	} else {
 		directory = filepath.Join(demRoot, string(model))
+		directory, err = filepath.Abs(directory)
+	}
+	if err == nil {
 		err = os.MkdirAll(directory, 0o700)
+	}
+	if err == nil {
+		directory, err = filepath.EvalSymlinks(directory)
 	}
 	if err != nil {
 		log.Fatalf("DEM directory %q: %v", directory, err)
@@ -10838,10 +10921,10 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 			packageRoot = filepath.Join(configDirectory, "chicha-isotope-map")
 		}
 	}
-	markerPackages, packageErr := webdelivery.NewPreparedMarkerCache(filepath.Join(packageRoot, "cache", "marker-regions-v1"), environmentStop)
-	if packageErr != nil {
-		log.Printf("Marker package cache: %v", packageErr)
+	if *markerCacheMiB < 0 || *markerCacheMiB > 2048 {
+		log.Fatal("marker-cache-mib must be between 0 and 2048")
 	}
+	markerPackages := webdelivery.NewPreparedMarkerCache(filepath.Join(packageRoot, "cache", "marker-regions-v1"), int64(*markerCacheMiB)<<20, environmentStop)
 	http.Handle("/api/marker-regions/stream", markerRegionsHandler(db, geoid, markerCompressors, markerPackages))
 	http.Handle("/api/marker-revision", markerRevisionHandler(db))
 	http.HandleFunc("/get_markers", getMarkersHandler)

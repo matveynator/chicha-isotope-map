@@ -203,6 +203,9 @@ func OpenRuntime(port int) ([]string, *os.File, error) {
 		settings.DBConn, settings.SupportEmail, settings.SafecastLive, settings.ArchivePath, false, "")
 	arguments = serviceStorageArguments(arguments, settings)
 	paths = paths.withDataPath(settings.DataPath)
+	if settings.DEMPath == "" && settings.DataPath == "" {
+		arguments = append(arguments, "-dem-path", filepath.Join(paths.data, "dem"))
+	}
 	if err := os.Chdir(paths.data); err != nil {
 		return nil, nil, err
 	}

@@ -2,7 +2,9 @@ package webdelivery
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -216,6 +218,108 @@ func TestEventStreamResumesAnUnchangedPrefix(t *testing.T) {
 	for _, updated := range [][]string{{}, {`{"id":9007199254740993,"lat":12.345678901235}`, markers[1]}} {
 		if reset := streamResponse(cursor, updated); !strings.Contains(reset, "data: reset") || strings.Contains(reset, markers[1]) {
 			t.Fatalf("changed or deleted prefix did not invalidate the cursor: %s", reset)
+		}
+	}
+}
+
+func TestPreparedFramesShareResponseGzipMember(t *testing.T) {
+	const prefix = "event: region\ndata: {\"regionID\":0,\"payload\":"
+	const marker = `{"id":42,"lat":12.345678901234}`
+	for _, legacy := range []bool{false, true} {
+		request := httptest.NewRequest(http.MethodGet, "/", nil)
+		request.Header.Set("Accept-Encoding", "gzip")
+		writer := httptest.NewRecorder()
+		stream, err := OpenEventStream(writer, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = stream.Send("revision", "1"); err != nil {
+			t.Fatal(err)
+		}
+		if err = stream.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		block := PreparedMarkerBlock{Kind: PreparedMarker, RawBytes: len(marker), Payload: []byte(marker), Plain: !legacy}
+		if legacy {
+			var compressed bytes.Buffer
+			encoder := gzip.NewWriter(&compressed)
+			if _, err := io.WriteString(encoder, marker); err != nil {
+				t.Fatal(err)
+			}
+			if err := encoder.Close(); err != nil {
+				t.Fatal(err)
+			}
+			block.Payload = compressed.Bytes()
+			for _, invalid := range [][]byte{
+				block.Payload[:len(block.Payload)-1],
+				bytes.Replace(block.Payload, block.Payload[len(block.Payload)-8:], make([]byte, 8), 1),
+			} {
+				corrupt := block
+				corrupt.Payload = invalid
+				if err := stream.SendPreparedMarkers([]byte(prefix), corrupt); err == nil {
+					t.Fatal("damaged legacy gzip was accepted")
+				}
+			}
+		}
+		if err := stream.SendPreparedMarkers([]byte(prefix), block); err != nil {
+			t.Fatal(err)
+		}
+		if err := stream.Send("done", "end"); err != nil {
+			t.Fatal(err)
+		}
+		if err := stream.Finish(); err != nil {
+			t.Fatal(err)
+		}
+		body := bytes.NewReader(writer.Body.Bytes())
+		decoder, err := gzip.NewReader(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoder.Multistream(false)
+		decoded, err := io.ReadAll(decoder)
+		decoder.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "event: revision\ndata: 1\n\n" + prefix + marker + "}\n\nevent: done\ndata: end\n\n"
+		if string(decoded) != want || body.Len() != 0 {
+			t.Fatalf("gzip body = %q with %d trailing bytes", decoded, body.Len())
+		}
+	}
+}
+
+func TestInterruptedGzipStreamLeavesNoValidTrailerAndPoolCanReuseWriter(t *testing.T) {
+	pool := NewCompressorPool(1)
+	for _, cancelled := range []bool{true, false} {
+		request := httptest.NewRequest(http.MethodGet, "/", nil)
+		request.Header.Set("Accept-Encoding", "gzip")
+		writer := httptest.NewRecorder()
+		stream, err := OpenEventStream(writer, request, pool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stream.Send("done", "end"); err != nil {
+			t.Fatal(err)
+		}
+		if err := stream.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if cancelled {
+			stream.Stop()
+		} else if err := stream.Finish(); err != nil {
+			t.Fatal(err)
+		}
+		decoder, err := gzip.NewReader(writer.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, err := io.ReadAll(decoder)
+		decoder.Close()
+		if string(payload) != "event: done\ndata: end\n\n" {
+			t.Fatalf("unexpected payload: %q", payload)
+		}
+		if cancelled && !errors.Is(err, io.ErrUnexpectedEOF) || !cancelled && err != nil {
+			t.Fatalf("cancelled=%t, read error=%v", cancelled, err)
 		}
 	}
 }
