@@ -363,7 +363,7 @@ func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, m
 			return 0, 0, err
 		}
 	}
-	if err := db.SaveEnvironmentRecords(boundary, database.MarkerCardTerrainKind, cards); err != nil {
+	if err := db.SaveMarkerCardRecords(boundary, database.MarkerCardTerrainKind, cards, markers); err != nil {
 		return 0, 0, err
 	}
 	return withGround, withClearance, lookupErr

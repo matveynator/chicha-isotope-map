@@ -11,6 +11,7 @@ import (
 	"hash"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -92,6 +93,33 @@ func WriteText(writer http.ResponseWriter, request *http.Request, contentType st
 	return compressed.Close()
 }
 
+// CompressorPool retains idle writers. A handler owns its writer until it
+// returns it, and an empty pool never delays the first SSE event.
+type CompressorPool chan *gzip.Writer
+
+func NewCompressorPool(capacity int) CompressorPool {
+	return make(CompressorPool, capacity)
+}
+
+func (pool CompressorPool) acquire(destination io.Writer) *gzip.Writer {
+	select {
+	case writer := <-pool:
+		writer.Reset(destination)
+		return writer
+	default:
+		writer, _ := gzip.NewWriterLevel(destination, gzip.BestSpeed)
+		return writer
+	}
+}
+
+func (pool CompressorPool) release(writer *gzip.Writer) {
+	writer.Reset(io.Discard)
+	select {
+	case pool <- writer:
+	default:
+	}
+}
+
 // EventStream belongs to the handler goroutine. A write deadline limits a
 // stalled transport, while SQL and idle time between events use their own lifecycle.
 type EventStream struct {
@@ -102,6 +130,7 @@ type EventStream struct {
 	writer         http.ResponseWriter
 	controller     *http.ResponseController
 	compressed     *gzip.Writer
+	pool           CompressorPool
 	markerDigest   hash.Hash
 	markerCount    int
 	resumeCount    int
@@ -112,9 +141,13 @@ type EventStream struct {
 	firstSent      bool
 	batchMarkers   bool
 	markerBatch    []byte
+	emit           func(event, payload, cursor string) error
+	signCursor     func(date, id int64) string
+	cursorDate     int64
+	cursorID       int64
 }
 
-func OpenEventStream(writer http.ResponseWriter, request *http.Request) (*EventStream, error) {
+func OpenEventStream(writer http.ResponseWriter, request *http.Request, pools ...CompressorPool) (*EventStream, error) {
 	writer.Header().Add("Vary", "Accept-Encoding")
 	encoding := Encoding(request.Header)
 	if encoding == "" {
@@ -128,19 +161,18 @@ func OpenEventStream(writer http.ResponseWriter, request *http.Request) (*EventS
 		writer: writer, controller: http.NewResponseController(writer),
 		batchMarkers: request.URL.Query().Get("batch") == "1",
 	}
-	if stream.batchMarkers && request.URL.Query().Get("cursor") == "1" {
-		stream.markerDigest = sha256.New()
-		count, digest, supplied := strings.Cut(request.URL.Query().Get("resume"), ".")
-		if parsed, err := strconv.Atoi(count); supplied && err == nil && parsed > 0 && parsed <= 100000 && len(digest) == 64 {
-			stream.resumeCount, stream.resumeDigest = parsed, digest
-		}
-	}
+	stream.readLegacyCursor(request.URL.Query())
 	if profiler.Enabled(request.Context()) {
 		stream.diagnostics = request.Context()
 	}
+	if len(pools) != 0 {
+		stream.pool = pools[0]
+	}
 	if encoding == "gzip" {
 		writer.Header().Set("Content-Encoding", "gzip")
-		stream.compressed, _ = gzip.NewWriterLevel(writer, gzip.BestSpeed)
+		if request.Method != http.MethodHead {
+			stream.compressed = stream.pool.acquire(writer)
+		}
 	}
 	if request.Method == http.MethodHead {
 		return nil, nil
@@ -148,6 +180,7 @@ func OpenEventStream(writer http.ResponseWriter, request *http.Request) (*EventS
 	stream.beginWrite()
 	defer stream.endWrite()
 	if err := stream.controller.Flush(); err != nil {
+		stream.Stop()
 		if errors.Is(err, http.ErrNotSupported) {
 			writer.Header().Del("Content-Encoding")
 			http.Error(writer, "Streaming unsupported", http.StatusInternalServerError)
@@ -157,12 +190,46 @@ func OpenEventStream(writer http.ResponseWriter, request *http.Request) (*EventS
 	return stream, nil
 }
 
+// NewRegionStream batches one region while the outer handler owns the wire.
+func NewRegionStream(request *http.Request, emit func(event, payload, cursor string) error) *EventStream {
+	stream := &EventStream{batchMarkers: true, emit: emit}
+	stream.readLegacyCursor(request.URL.Query())
+	return stream
+}
+
+func NewKeysetRegionStream(boundary context.Context, emit func(event, payload, cursor string) error, signCursor func(date, id int64) string) *EventStream {
+	stream := &EventStream{batchMarkers: true, emit: emit, signCursor: signCursor}
+	if profiler.Enabled(boundary) {
+		stream.diagnostics = boundary
+	}
+	return stream
+}
+
+func (stream *EventStream) SendKeysetMarker(marker any, date, id int64) error {
+	stream.cursorDate, stream.cursorID = date, id
+	return stream.SendJSONMarker(marker)
+}
+
+func (stream *EventStream) readLegacyCursor(query url.Values) {
+	if stream.batchMarkers && query.Get("cursor") == "1" {
+		stream.markerDigest = sha256.New()
+		count, digest, supplied := strings.Cut(query.Get("resume"), ".")
+		if parsed, err := strconv.Atoi(count); supplied && err == nil && parsed > 0 && parsed <= 100000 && len(digest) == 64 {
+			stream.resumeCount, stream.resumeDigest = parsed, digest
+		}
+	}
+}
+
 func (stream *EventStream) beginWrite() {
-	_ = stream.controller.SetWriteDeadline(time.Now().Add(45 * time.Second))
+	if stream.controller != nil {
+		_ = stream.controller.SetWriteDeadline(time.Now().Add(45 * time.Second))
+	}
 }
 
 func (stream *EventStream) endWrite() {
-	_ = stream.controller.SetWriteDeadline(time.Time{})
+	if stream.controller != nil {
+		_ = stream.controller.SetWriteDeadline(time.Time{})
+	}
 }
 
 func (stream *EventStream) Send(event, payload string) error {
@@ -178,6 +245,16 @@ func (stream *EventStream) Send(event, payload string) error {
 	return stream.writeEvent(event, payload)
 }
 
+// SendBytes writes a complete framed payload before returning to the buffer owner.
+func (stream *EventStream) SendBytes(event string, payload []byte) error {
+	stream.beginWrite()
+	defer stream.endWrite()
+	if err := stream.writeMarkerBatch(); err != nil {
+		return err
+	}
+	return stream.writeWireEvent(event, payload)
+}
+
 func (stream *EventStream) writeMarkerBatch() error {
 	if len(stream.markerBatch) == 0 {
 		return nil
@@ -189,6 +266,13 @@ func (stream *EventStream) writeMarkerBatch() error {
 }
 
 func (stream *EventStream) writeEvent(event, payload string) error {
+	if stream.emit != nil {
+		return stream.emit(event, payload, "")
+	}
+	return stream.writeWireEvent(event, []byte(payload))
+}
+
+func (stream *EventStream) writeWireEvent(event string, payload []byte) error {
 	var destination io.Writer = stream.writer
 	if stream.compressed != nil {
 		destination = stream.compressed
@@ -200,10 +284,22 @@ func (stream *EventStream) writeEvent(event, payload string) error {
 			return err
 		}
 	}
-	return stream.writePayload(destination, []byte(payload))
+	return stream.writePayload(destination, payload)
 }
 
 func (stream *EventStream) writeMarkerEvent(event string, payload []byte) error {
+	if stream.emit != nil {
+		var cursor string
+		// Only the last marker of a delivered batch is a checkpoint.
+		if stream.signCursor != nil {
+			cursor = stream.signCursor(stream.cursorDate, stream.cursorID)
+		}
+		if stream.markerDigest != nil {
+			var digest [sha256.Size]byte
+			cursor = fmt.Sprintf("%d.%x", stream.markerCount, stream.markerDigest.Sum(digest[:0]))
+		}
+		return stream.emit(event, string(payload), cursor)
+	}
 	var destination io.Writer = stream.writer
 	if stream.compressed != nil {
 		destination = stream.compressed
@@ -247,7 +343,9 @@ func (stream *EventStream) countBytes(written int) {
 }
 
 func (stream *EventStream) Flush() error {
-	if stream.diagnostics != nil {
+	if stream.emit != nil {
+		defer stream.reportSerialization()
+	} else if stream.diagnostics != nil {
 		started := time.Now()
 		defer func() {
 			profiler.Stage(stream.diagnostics, "sse/flush", started, time.Since(started))
@@ -256,13 +354,16 @@ func (stream *EventStream) Flush() error {
 			stream.reportSerialization()
 		}()
 	}
-	stream.Stop()
+	stream.stopTimer()
 	stream.pendingMarkers = 0
 	stream.pendingBytes = 0
 	stream.beginWrite()
 	defer stream.endWrite()
 	if err := stream.writeMarkerBatch(); err != nil {
 		return err
+	}
+	if stream.controller == nil {
+		return nil
 	}
 	if stream.compressed != nil {
 		if stream.diagnostics != nil {
@@ -284,6 +385,7 @@ func (stream *EventStream) Flush() error {
 }
 
 func (stream *EventStream) Finish() error {
+	defer stream.Stop()
 	if stream.diagnostics != nil {
 		defer func() { profiler.Count(stream.diagnostics, "sse/raw-bytes", stream.rawBytes); stream.rawBytes = 0 }()
 		defer stream.reportSerialization()
@@ -292,6 +394,9 @@ func (stream *EventStream) Finish() error {
 	defer stream.endWrite()
 	if err := stream.writeMarkerBatch(); err != nil {
 		return err
+	}
+	if stream.controller == nil {
+		return nil
 	}
 	if stream.compressed != nil {
 		if err := stream.compressed.Close(); err != nil {
@@ -393,6 +498,15 @@ func (stream *EventStream) FlushDue() <-chan time.Time {
 }
 
 func (stream *EventStream) Stop() {
+	stream.stopTimer()
+	stream.reportSerialization()
+	if stream.compressed != nil {
+		stream.pool.release(stream.compressed)
+		stream.compressed = nil
+	}
+}
+
+func (stream *EventStream) stopTimer() {
 	if stream.timer != nil {
 		stream.timer.Stop()
 	}

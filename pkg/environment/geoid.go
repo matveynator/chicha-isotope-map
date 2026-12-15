@@ -9,18 +9,22 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strings"
 )
 
 //go:embed egm96-15.pgm.gz
 var compressedEGM96 string
 
+// The embedded grid is fixed for the lifetime of the process.
+var egm96Revision = fmt.Sprintf("egm96-15-%x", sha256.Sum256([]byte(compressedEGM96)))
+
 func EGM96Revision() string {
-	return fmt.Sprintf("egm96-15-%x", sha256.Sum256([]byte(compressedEGM96)))
+	return egm96Revision
 }
 
 // EGM96 loads the public-domain NGA grid distributed by GeographicLib.
 func EGM96() (func(Location) *float64, error) {
-	reader, err := gzip.NewReader(bytes.NewReader([]byte(compressedEGM96)))
+	reader, err := gzip.NewReader(strings.NewReader(compressedEGM96))
 	if err != nil {
 		return nil, err
 	}

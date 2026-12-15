@@ -25,36 +25,64 @@ try {
   await new Promise((resolve,reject)=>{socket.onopen=resolve;socket.onerror=reject;});
   let sequence=0;
   const waiting=new Map(), errors=[], failed=[];
-  const markerRequests = [];
+  const markerRegionRoute = '/api/marker-regions/stream';
+  const markerStreamRoutes = ['/stream_markers', '/stream_filtered_markers', markerRegionRoute];
+  const markerResponses = [];
   const measurementRequests = [];
+  let markerHTTPRequests = 0;
   let markerTraffic = null;
+  let onRequestPaused = null;
+  const markerPacketBinding = 'testRecordMarkerPacket';
+  function recordMarkerPacket(markers) {
+    if (!markerTraffic) return;
+    for (const marker of markers) {
+      const {id, trackID, zoom, date, lat, lon, doseRate, countRate, speed, popupAltitude} = marker;
+      const key = JSON.stringify([trackID, zoom, id, date, lat, lon, doseRate, countRate, speed, popupAltitude]);
+      markerTraffic.received++;
+      if (markerTraffic.keys.has(key)) {
+        markerTraffic.repeated++;
+        markerTraffic.repeatedJSONBytes += Buffer.byteLength(JSON.stringify(marker));
+      }
+      markerTraffic.keys.add(key);
+    }
+  }
   socket.onmessage=function(event){
     const reply=JSON.parse(event.data), resolve=waiting.get(reply.id);
     if(resolve){waiting.delete(reply.id);resolve(reply.result||reply.error);}
     if(reply.method==='Runtime.exceptionThrown') errors.push(reply.params.exceptionDetails.exception?.description);
     if(reply.method==='Runtime.consoleAPICalled' && reply.params.type==='error') errors.push(reply.params.args.map(a=>a.description||a.value).join(' '));
-    if (reply.method === 'Network.requestWillBeSent' && /\/stream_(?:filtered_)?markers\?/.test(reply.params.request.url)) {
-      measurementRequests.push(new URL(reply.params.request.url));
+    if (reply.method === 'Fetch.requestPaused') onRequestPaused?.(reply.params.requestId);
+    if (reply.method === 'Network.requestWillBeSent') {
+      const request = reply.params.request;
+      const url = new URL(request.url);
+      if (markerStreamRoutes.includes(url.pathname)) {
+        markerHTTPRequests++;
+        if (url.pathname === markerRegionRoute) {
+          const postBody = request.postData ?? request.postDataEntries?.map(part =>
+            Buffer.from(part.bytes, 'base64').toString('utf8')).join('');
+          assert(postBody, 'CDP did not capture the marker region POST body');
+          for (const region of JSON.parse(postBody)) {
+            measurementRequests.push(new URLSearchParams(region.query));
+          }
+        } else {
+          measurementRequests.push(url.searchParams);
+        }
+      }
     }
     if (markerTraffic && reply.method === 'Network.eventSourceMessageReceived' &&
         (reply.params.eventName === 'message' || reply.params.eventName === 'markers')) {
       const decoded = JSON.parse(reply.params.data);
-      const markers = Array.isArray(decoded) ? decoded : [decoded];
-      for (const marker of markers) {
-        const {id, trackID, zoom, date, lat, lon, doseRate, countRate, speed, popupAltitude} = marker;
-        const key = JSON.stringify([trackID, zoom, id, date, lat, lon, doseRate, countRate, speed, popupAltitude]);
-        markerTraffic.received++;
-        if (markerTraffic.keys.has(key)) {
-          markerTraffic.repeated++;
-          markerTraffic.repeatedJSONBytes += Buffer.byteLength(JSON.stringify(marker));
-        }
-        markerTraffic.keys.add(key);
-      }
+      recordMarkerPacket(Array.isArray(decoded) ? decoded : [decoded]);
+    }
+    if (markerTraffic && reply.method === 'Runtime.bindingCalled' && reply.params.name === markerPacketBinding) {
+      recordMarkerPacket(JSON.parse(reply.params.payload));
     }
     if (reply.method === 'Network.responseReceived') {
       const response = reply.params.response;
       if (response.status >= 400 && response.url.includes('127.0.0.')) failed.push(response.url + ': ' + response.status);
-      if (response.url.includes('/stream_markers')) markerRequests.push({url:response.url, status:response.status});
+      if (markerStreamRoutes.includes(new URL(response.url).pathname)) {
+        markerResponses.push({url:response.url, status:response.status});
+      }
     }
   };
   const call=(method,params={})=>new Promise(resolve=>{const id=++sequence;waiting.set(id,resolve);socket.send(JSON.stringify({id,method,params}));});
@@ -62,15 +90,42 @@ try {
     const response=await call('Runtime.evaluate',{expression,returnByValue:true});
     return response.result?.value;
   }
-  async function until(expression,message,timeout=14000){
+  async function until(condition,message,timeout=14000){
     const ends=Date.now()+timeout;
-    do {const result=await run(expression);if(result)return result;await delay(40);} while(Date.now()<ends);
+    do {
+      const result = typeof condition === 'function' ? condition() : await run(condition);
+      if (result) return result;
+      await delay(40);
+    } while (Date.now() < ends);
     throw new Error(message+'; '+JSON.stringify({errors,failed}));
   }
   await call('Runtime.enable');
-  await call('Network.enable');
+  await call('Network.enable', {maxPostDataSize:65536});
   await call('Page.enable');
   await call('Network.setBlockedURLs',{urls:['https://*']});
+  await call('Runtime.addBinding', {name:markerPacketBinding});
+  async function startMarkerTraffic() {
+    markerTraffic = {keys: new Set(), received: 0, repeated: 0, repeatedJSONBytes: 0};
+    // CDP observes native EventSource packets. Multiplexed packets are
+    // decoded by fetch and delivered as synthetic events in the page.
+    const script = await call('Page.addScriptToEvaluateOnNewDocument', {source:`{
+      const dispatch = EventTarget.prototype.dispatchEvent;
+      window.testRestoreMarkerDispatch = () => { EventTarget.prototype.dispatchEvent = dispatch; };
+      EventTarget.prototype.dispatchEvent = function(event) {
+        if (event.type === 'markers' && Array.isArray(event.data?.records)) {
+          window.${markerPacketBinding}(JSON.stringify(event.data.records));
+        }
+        return dispatch.call(this, event);
+      };
+    }`});
+    return async function stopMarkerTraffic() {
+      const recordedTraffic = markerTraffic;
+      markerTraffic = null;
+      await call('Page.removeScriptToEvaluateOnNewDocument', {identifier:script.identifier});
+      await run('window.testRestoreMarkerDispatch?.()');
+      return recordedTraffic;
+    };
+  }
   const repeats = Number(process.env.PELORA_BENCH_REPEATS || 0);
   await call('Page.addScriptToEvaluateOnNewDocument',{source:`
     document.addEventListener('load', function(event) {
@@ -126,15 +181,9 @@ try {
       // and leave all actual request delays to the kernel shaper.
       Object.defineProperty(navigator, 'onLine', {get: () => true});
       addEventListener('DOMContentLoaded', function() { startup.interface = performance.now(); });
-      const openEventSource = window.EventSource;
-      window.EventSource = class extends openEventSource {
-        constructor(...args) {
-          super(...args);
-          this.addEventListener('open', () => { startup.sse ??= performance.now(); }, {once: true});
-          this.addEventListener('message', () => { startup.received ??= performance.now(); }, {once: true});
-        }
-      };
       function measureFrame() {
+        startup.sse ??= performance.getEntriesByName('sse-open')[0]?.startTime;
+        startup.received ??= performance.getEntriesByName('marker-received')[0]?.startTime;
         if (!startup.first) {
           if (spatial) startup.first = performance.getEntriesByName('cesium-marker-frame')[0]?.startTime;
           else if (typeof circleMarkers !== 'undefined' && Object.keys(circleMarkers).length) startup.first = performance.now();
@@ -162,16 +211,16 @@ try {
             await call('Storage.clearDataForOrigin', {origin, storageTypes:'all'});
           }
           const camera = view === '3d' ? '&camera=14.42,49.41,6000,0,-89,0' : '';
-          const requestStart = measurementRequests.length;
+          const requestStart = markerHTTPRequests;
+          markerResponses.length = 0;
           await open('speed=ped,car&perf=1&view='+view+camera);
-          markerRequests.length = 0;
           try {
             await until('window.startup && Number.isFinite(startup.complete)', 'Visible stream timed out', 90000);
           } catch (error) {
             const browserState = await run(`({startup:window.startup, zoom:window.map?.getZoom(), settled:window.markerSettledToken,
               active:window.markerLoadToken, rendered:Object.keys(window.circleMarkers ?? {}).length,
               resources:performance.getEntriesByType('resource').map(entry => ({url:entry.name, end:entry.responseEnd})).slice(-20)})`);
-            throw new Error(JSON.stringify({cache, index, markerRequests, browserState}), {cause:error});
+            throw new Error(JSON.stringify({cache, index, markerResponses, browserState}), {cause:error});
           }
           const sample = await run(`(() => {
             const navigation = performance.getEntriesByType('navigation')[0];
@@ -186,7 +235,7 @@ try {
               bytes:transfer.reduce((sum, entry) => sum + entry.transferSize, 0), requests:transfer.length,
               phases:Object.fromEntries(performance.getEntriesByType('mark').map(mark => [mark.name, mark.startTime])) };
           })()`);
-          runs.push({view, cache, markerRequests:measurementRequests.length - requestStart, ...sample});
+          runs.push({view, cache, markerRequests:markerHTTPRequests - requestStart, ...sample});
           const screenshotDirectory = process.env.PELORA_BENCH_SCREENSHOT_DIRECTORY;
           if (screenshotDirectory && index === 0) {
             if (view === '3d') {
@@ -252,8 +301,8 @@ try {
         await call('Network.clearBrowserCache');
         await call('Storage.clearDataForOrigin', {origin, storageTypes:'all'});
         const camera = view === '3d' ? '&camera=14.42,49.41,6000,0,-89,0' : '';
-        const requestStart = measurementRequests.length;
-        markerTraffic = {keys: new Set(), received: 0, repeated: 0, repeatedJSONBytes: 0};
+        const requestStart = markerHTTPRequests;
+        const stopMarkerTraffic = await startMarkerTraffic();
         await open('speed=ped,car&perf=1&view='+view+camera);
         await until('window.startup && Number.isFinite(startup.received)', 'No first measurement for the pan benchmark', 30000);
         const loadBeforePan = await run('markerLoadToken');
@@ -266,7 +315,7 @@ try {
         await until(`markerLoadToken > ${loadBeforePan} && markerSettledToken === markerLoadToken`,
           'The pan did not settle', 90000);
         const loadAfterPan = await run('markerLoadToken');
-        const requestsAfterPan = measurementRequests.length;
+        const requestsAfterPan = markerHTTPRequests;
         const moveBack = view === '3d' ?
           `spatialMapSession.view.restoreCamera(${JSON.stringify(pose)});
             testCesiumScene.camera.moveEnd.raiseEvent();` :
@@ -274,12 +323,12 @@ try {
         await run(moveBack);
         await until(`markerLoadToken > ${loadAfterPan} && markerSettledToken === markerLoadToken`,
           'The return pan did not settle', 90000);
-        const {keys, ...transfer} = markerTraffic;
-        markerTraffic = null;
+        const {keys, ...transfer} = await stopMarkerTraffic();
+        assert(transfer.received > 0, 'No measurement packets were recorded');
         const digest = createHash('sha256');
         for (const key of [...keys].sort()) digest.update(key).update('\n');
-        console.log(JSON.stringify({pan: view, requests: measurementRequests.length-requestStart,
-          returnRequests:measurementRequests.length-requestsAfterPan, unique:keys.size,
+        console.log(JSON.stringify({pan: view, requests: markerHTTPRequests-requestStart,
+          returnRequests:markerHTTPRequests-requestsAfterPan, unique:keys.size,
           measurementDigest: digest.digest('hex'), ...transfer}));
       }
     }
@@ -287,7 +336,8 @@ try {
       await call('Network.clearBrowserCache');
       await call('Storage.clearDataForOrigin', {origin, storageTypes:'all'});
       const requestStart = measurementRequests.length;
-      markerTraffic = {keys: new Set(), received: 0, repeated: 0, repeatedJSONBytes: 0};
+      const httpRequestStart = markerHTTPRequests;
+      const stopMarkerTraffic = await startMarkerTraffic();
       await open('speed=ped,car&perf=1&view=2d');
       const loadingDownload = `[...markerDownloads.values()].find(download =>
         download.query.layerName === 'ped' && download.cursor && download.state === 'loading')`;
@@ -300,13 +350,14 @@ try {
       })()`);
       assert(cursor, 'The stream completed before the simulated interruption');
       await until('markerSettledToken === markerLoadToken', 'The interrupted viewport did not finish');
-      const resumes = measurementRequests.slice(requestStart).filter(request => request.searchParams.has('resume'));
+      const resumes = measurementRequests.slice(requestStart).filter(request => request.has('resume'));
       assert.equal(resumes.length, 1, 'Expected one request to resume the interrupted stream');
-      assert.equal(resumes[0].searchParams.get('resume'), cursor);
-      assert.equal(markerTraffic.repeated, 0, 'Resuming resent measurements already received by the browser');
-      console.log(JSON.stringify({resume:true, requests:measurementRequests.length-requestStart,
-        unique:markerTraffic.keys.size, repeated:markerTraffic.repeated}));
-      markerTraffic = null;
+      assert.equal(resumes[0].get('resume'), cursor);
+      const resumedTraffic = await stopMarkerTraffic();
+      assert(resumedTraffic.received > 0, 'No measurement packets were recorded');
+      assert.equal(resumedTraffic.repeated, 0, 'Resuming resent measurements already received by the browser');
+      console.log(JSON.stringify({resume:true, requests:markerHTTPRequests-httpRequestStart,
+        unique:resumedTraffic.keys.size, repeated:resumedTraffic.repeated}));
     }
     if (process.env.PELORA_TEST_VIEWPORT_IMPORT === '1') {
       await call('Network.clearBrowserCache');
@@ -385,11 +436,14 @@ try {
   await run(`document.querySelector('#mapViewModeButton').click()`);
   await until(`!spatialMapSession && document.querySelector(${JSON.stringify(cesiumCredit)}) === null`, '3D button did not restore Leaflet');
   await call('Fetch.enable', {patterns:[
-    {urlPattern:'*/stream_markers?*', requestStage:'Request'}
+    {urlPattern:'*/stream_markers?*', requestStage:'Request'},
+    {urlPattern:'*'+markerRegionRoute, requestStage:'Request'}
   ]});
   await open('view=3d&speed=ped&from=1750000000&to=1750000100');
   await until('spatialMapSession && !spatialMapSession.surface.hasAttribute("aria-busy")',
     'The direct link waited for the measurement stream before rendering');
+  await until(`[...markerDownloads.values()].some(download => download.state === 'loading')`,
+    'The direct link did not start its measurement stream');
   assert(await run('initialMeasurementsPending && spatialMapSession.imageryMounted'),
     'The visible globe and its imagery must start while measurements are pending');
   await call('Fetch.disable');
@@ -531,17 +585,17 @@ try {
     Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackID === 'plane')`, 'Switching the aircraft track to 2D lost its markers');
   await until('markerSettledToken === markerLoadToken && !isTrackViewReloadSuppressed()',
     'The flat aircraft track did not settle');
-  const fullTrackRequests = measurementRequests.filter(request => request.searchParams.get('trackID') === 'plane').length;
+  const fullTrackRequests = measurementRequests.filter(request => request.get('trackID') === 'plane').length;
   const beforeTrackViewport = await run('({zoom:map.getZoom(), key:activeTrackDownloadKey, width:innerWidth})');
   const beforeTrackPan = await run('markerLoadToken');
   await run('map.panBy([15, 0], {animate:false})');
   await until(`markerLoadToken > ${beforeTrackPan} && markerSettledToken === markerLoadToken`,
     'The full track did not settle after a same-zoom pan');
-  const trackRequests = measurementRequests.filter(request => request.searchParams.get('trackID') === 'plane');
+  const trackRequests = measurementRequests.filter(request => request.get('trackID') === 'plane');
   assert.equal(trackRequests.length, fullTrackRequests,
     'A same-zoom pan downloaded the whole track again: ' + JSON.stringify({
       before:beforeTrackViewport, after:await run('({zoom:map.getZoom(), key:activeTrackDownloadKey, width:innerWidth})'),
-      requests:trackRequests.map(request => request.search)
+      requests:trackRequests.map(String)
     }));
   const flatTrack = await run('location.href');
   const flatNavigation = await run('performance.timeOrigin');
@@ -552,13 +606,17 @@ try {
   const seamCamera = '179.999,0.06,20000,0,-90,0';
   const seamDate = '&from=1700030000&to=1700030003&dateMode=month';
   const seamQuery = 'view=3d&speed=ped&theme=dark&camera='+seamCamera+seamDate;
+  // Measure foreground requests here. The margin has a separate scenario.
+  const seamConnection = await call('Page.addScriptToEvaluateOnNewDocument', {source:`
+    Object.defineProperty(navigator, 'connection', {value: {saveData: true}});
+  `});
   const beforeCameraRequests = measurementRequests.length;
   await open(seamQuery);
   await until(`spatialMapSession?.viewport && markerSettledToken === markerLoadToken &&
     Object.keys(circleMarkers).length === 2`, 'The antimeridian view did not load both sides');
   const coldRequests = measurementRequests.slice(beforeCameraRequests);
-  assert.equal(coldRequests.length, 1, 'The direct link started a request before the Cesium camera was ready');
-  const coldBounds = coldRequests[0].searchParams;
+  assert.equal(coldRequests.length, 1, 'The direct link should request only the Cesium camera region');
+  const [coldBounds] = coldRequests;
   assert(Number(coldBounds.get('minLon')) > Number(coldBounds.get('maxLon')), 'The stream did not cross the antimeridian');
   assert.equal(coldBounds.get('dateTo'), '1700030003');
   assert(await run(`Object.values(circleMarkers).every(marker => marker.date < 1700030004)`),
@@ -595,35 +653,48 @@ try {
     'The overlapping pan did not finish loading');
   const panRequests = measurementRequests.slice(overlappingRequestStart);
   assert.equal(panRequests.length, 1, 'The overlapping pan should request one missing strip');
-  const panBounds = panRequests[0].searchParams;
+  const [panBounds] = panRequests;
   assert(Number(panBounds.get('minLon')) >= Number(coldBounds.get('maxLon')) - 1e-8,
     'The overlapping pan requested already loaded measurements');
 
   const staleCacheWrite = await call('Runtime.evaluate', {expression:
     `(async () => {
       const query = parseMarkerStreamQueryParams(new URLSearchParams(${JSON.stringify(coldBounds.toString())}), 'ped');
-      const [entry] = await loadCachedMarkerRegions(query, unwrapMarkerBounds(query), false);
-      entry.savedAt -= markerCacheFreshMilliseconds + 1000;
+      const key = markerDownloadKey(query);
+      const entry = await offlineCacheStorage.readMarkerStream(key);
+      if (!entry?.markers?.length) return false;
+      // Storage protects newer snapshots by timestamp. Obsolete revisions
+      // make this snapshot stale without making the fixture write older.
+      entry.savedAt = Date.now();
+      entry.head = 'obsolete-test-head';
+      entry.revision = 'obsolete-test-region';
       entry.markers.push({...entry.markers[0], id: -200, aggregateKey: 'removed-marker'});
       entry.markerCount++;
       await offlineCacheStorage.saveMarkerStream(entry);
-      return true;
+      const saved = await offlineCacheStorage.readMarkerStream(key);
+      return saved?.revision === entry.revision && saved.markers.some(marker => marker.id === -200);
     })()`, awaitPromise:true, returnByValue:true});
-  assert(staleCacheWrite.result?.value, 'Could not prepare an expired cache viewport');
-  await call('Network.emulateNetworkConditions', {
-    offline:false, latency:500, downloadThroughput:2500000, uploadThroughput:2500000
-  });
+  assert(staleCacheWrite.result?.value, 'Could not store the obsolete viewport revision in IndexedDB');
+  await call('Fetch.enable', {patterns:[{urlPattern:'*'+markerRegionRoute, requestStage:'Request'}]});
+  let pausedRefresh = null;
+  onRequestPaused = requestID => { pausedRefresh = requestID; };
   const staleRequestStart = measurementRequests.length;
-  await open(seamQuery);
-  await until(`Object.values(circleMarkers).some(marker => marker.sourceMarker?.id === -200)`,
-    'Expired measurements were not displayed while the server refreshed them');
+  try {
+    await open(seamQuery);
+    await until(`Object.values(circleMarkers).some(marker => marker.sourceMarker?.id === -200 && marker.provisionalCache)`,
+      'The obsolete snapshot was not displayed while the refresh was pending');
+    const requestId = await until(() => pausedRefresh, 'The viewport refresh did not start');
+    const continuation = await call('Fetch.continueRequest', {requestId});
+    assert(!continuation?.message, continuation?.message);
+  } finally {
+    onRequestPaused = null;
+    await call('Fetch.disable');
+  }
   await until(`markerSettledToken === markerLoadToken && Object.keys(circleMarkers).length === 2 &&
     Object.values(circleMarkers).every(marker => marker.sourceMarker?.id !== -200)`,
     'The refresh left a removed cached measurement in the scene');
   assert.equal(measurementRequests.length - staleRequestStart, 1, 'Expired viewport was not revalidated once');
-  await call('Network.emulateNetworkConditions', {
-    offline:false, latency:0, downloadThroughput:-1, uploadThroughput:-1
-  });
+  assert.equal(measurementRequests[staleRequestStart].get('validate'), 'obsolete-test-region');
 
 
   const emptyCacheWrite = await call('Runtime.evaluate', {expression:
@@ -645,6 +716,7 @@ try {
     'The empty date-filtered viewport did not settle');
   assert.equal(measurementRequests.length, emptyRequestStart, 'The empty snapshot should reuse its cached coverage');
   assert.deepEqual(await run('loadDateRangeState()'), [1710030000,1710030003], 'An empty cached viewport cleared the date filter');
+  await call('Page.removeScriptToEvaluateOnNewDocument', {identifier:seamConnection.identifier});
 
   const cacheOverflow = await run(`(() => {
     const active = {state:'loading', byteSize:0, listeners:new Set(), markers:new Map()};
@@ -669,6 +741,8 @@ try {
     const subscriptions = [];
     const requests = [];
     const originalEventSource = window.EventSource;
+    const regionTransportAvailable = markerRegionTransportAvailable;
+    markerRegionTransportAvailable = false;
     const params = new URLSearchParams({
       zoom:'13', minLat:'40', maxLat:'41', minLon:'10', maxLon:'11', dateFrom:'1770000000', realtime:'0'
     });
@@ -701,7 +775,10 @@ try {
       finish(request) {
         requests[request].source.dispatchEvent(new MessageEvent('done', {data:'end'}));
       },
-      restore() { window.EventSource = originalEventSource; }
+      restore() {
+        window.EventSource = originalEventSource;
+        markerRegionTransportAvailable = regionTransportAvailable;
+      }
     };
     oversizeStreamTest.start();
   })()`);
@@ -759,8 +836,8 @@ try {
   assert(await run(`Object.values(circleMarkers).every(marker => marker.sourceMarker?.trackID !== 'tilt-distant')`),
     'A shallow camera loaded a measurement beyond 125 km');
   const tiltRequests = measurementRequests.slice(tiltRequestStart);
-  const tiltZooms = tiltRequests.map(request => Number(request.searchParams.get('zoom')));
-  const tiltMaxLatitude = Math.max(...tiltRequests.map(request => Number(request.searchParams.get('maxLat'))));
+  const tiltZooms = tiltRequests.map(request => Number(request.get('zoom')));
+  const tiltMaxLatitude = Math.max(...tiltRequests.map(request => Number(request.get('maxLat'))));
   assert(new Set(tiltZooms).size > 1 && tiltRequests.length <= 13, 'The shallow view did not split foreground and background: '+tiltZooms.join(','));
   assert(tiltZooms[0] > Math.min(...tiltZooms), 'The foreground request should start before the overview');
   assert(tiltMaxLatitude >= 49.70 && tiltMaxLatitude < 50.10, 'The request did not bound the far edge');
@@ -780,16 +857,16 @@ try {
     Object.values(circleMarkers).filter(marker => marker.sourceMarker?.trackID === 'tilt-detail').length === 5`,
     'Lowering the camera did not load the missing foreground samples');
   const approachingRequests = measurementRequests.slice(approachingRequestsStart);
-  assert(approachingRequests.some(request => request.searchParams.get('resolution') === 'raw'),
+  assert(approachingRequests.some(request => request.get('resolution') === 'raw'),
     'The foreground did not request original measurements');
-  const approachingZooms = approachingRequests.map(request => Number(request.searchParams.get('zoom')));
+  const approachingZooms = approachingRequests.map(request => Number(request.get('zoom')));
   assert(Math.max(...approachingZooms) > Math.max(...tiltZooms), 'Moving closer did not request a higher-detail marker layer');
   console.log('Tilt viewport: '+tiltZooms.join(',')+' -> '+approachingZooms.join(',')+'; north edge '+tiltMaxLatitude+'°');
 
   const prefetchConnection = await call('Page.addScriptToEvaluateOnNewDocument', {source:`
     Object.defineProperty(navigator, 'connection', {value: {rtt: 250, downlink: 10, saveData: false}});
   `});
-  markerTraffic = {keys: new Set(), received: 0, repeated: 0, repeatedJSONBytes: 0};
+  const stopMarkerTraffic = await startMarkerTraffic();
   await open('view=2d&speed=ped&from=1700029999&to=1700030001');
   await call('Page.removeScriptToEvaluateOnNewDocument', {identifier:prefetchConnection.identifier});
   await run('map.setView([49.41, 14.41], 18, {animate:false})');
@@ -845,18 +922,19 @@ try {
   await until(`!(${terrainFocus}) && !(${walkingBillboard}) &&
     markerRequestViewportKey === measurementRequestKey() && markerSettledToken === markerLoadToken`,
     'Rotating away did not hide the marker behind the camera');
-  const requestsBeforeTurnBack = measurementRequests.length;
+  assert(markerTraffic.received > 0, 'No measurement packets were recorded');
+  const requestsBeforeTurnBack = markerHTTPRequests;
   markerTraffic.received = markerTraffic.repeated = markerTraffic.repeatedJSONBytes = 0;
   await run(lookAtCloseTerrain);
   await until(`(${terrainFocus}) && (${walkingBillboard}) &&
     markerRequestViewportKey === measurementRequestKey() && markerSettledToken === markerLoadToken`,
     'Rotating back did not restore the cached marker');
-  assert.equal(markerTraffic.repeated, 0, 'Rotating back downloaded measurements already received by the browser');
+  const turnBackTraffic = await stopMarkerTraffic();
+  assert.equal(turnBackTraffic.repeated, 0, 'Rotating back downloaded measurements already received by the browser');
   assert(await run(`testGroundBillboards.get('walking') === walkingBillboardBeforeTurn`),
     'Rotating back recreated the existing Cesium marker');
   console.log('3D margin: all four sides cached; turning back reused the marker, ' +
-    (measurementRequests.length - requestsBeforeTurnBack) + ' requests and ' + markerTraffic.received + ' measurements received');
-  markerTraffic = null;
+    (markerHTTPRequests - requestsBeforeTurnBack) + ' requests and ' + turnBackTraffic.received + ' measurements received');
   await run("document.querySelector('.leaflet-control-zoom-out').click()");
   await until(`spatialMapSession.view.cameraState()[2] > ${tiltPose[2]} + 15 &&
     markerRequestViewportKey === measurementRequestKey() && markerSettledToken === markerLoadToken`,

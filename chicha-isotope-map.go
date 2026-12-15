@@ -13,11 +13,13 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/hmac"
 	cryptorand "crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"database/sql"
 	"embed"
+	"encoding/base64"
 	"encoding/csv"
 	"encoding/json"
 	"encoding/xml"
@@ -8096,37 +8098,496 @@ func streamFilteredMarkers(boundary context.Context, store *database.Database, q
 	_ = send(environmentMessage{Event: "done"})
 }
 
-func filteredMarkersSSE(store *database.Database, geoid markerGeoid) http.HandlerFunc {
+func filteredMarkersSSE(store *database.Database, geoid markerGeoid, pools ...webdelivery.CompressorPool) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
-		transfer, err := webdelivery.OpenEventStream(writer, request)
+		transfer, err := webdelivery.OpenEventStream(writer, request, pools...)
+		if err != nil || transfer == nil {
+			return
+		}
+		defer transfer.Stop()
+		writeFilteredMarkerEvents(store, request, geoid, transfer)
+	}
+}
+
+func writeFilteredMarkerEvents(store *database.Database, request *http.Request, geoid markerGeoid, transfer *webdelivery.EventStream) {
+	boundary, cancel := context.WithCancel(request.Context())
+	defer cancel()
+	streamFilteredMarkers(boundary, store, request.URL.Query(), geoid, func(message environmentMessage) error {
+		switch message.Event {
+		case "marker":
+			return transfer.SendJSONMarker(message.Marker)
+		case "meta":
+			encoded, err := json.Marshal(message.Summary)
+			if err != nil {
+				return err
+			}
+			return transfer.Send("meta", string(encoded))
+		case "error", "done":
+			completion := "end"
+			if message.Event == "error" {
+				completion = message.Error
+			}
+			if err := transfer.Send("done", completion); err != nil {
+				return err
+			}
+			return transfer.Finish()
+		}
+		return nil
+	}, transfer)
+}
+
+const markerRegionLimit = 16
+
+type markerRegionRequest struct {
+	ID    int    `json:"regionID"`
+	Layer string `json:"layer"`
+	Query string `json:"query"`
+}
+
+type markerRegionEvent struct {
+	ID     int    `json:"regionID"`
+	Event  string `json:"event"`
+	Data   string `json:"payload"`
+	Cursor string `json:"cursor,omitempty"`
+}
+
+type markerRegionCursor struct {
+	Scope    string `json:"scope"`
+	Revision string `json:"revision"`
+	Date     int64  `json:"date"`
+	ID       int64  `json:"id"`
+}
+
+func signMarkerRegionCursor(secret []byte, cursor markerRegionCursor) string {
+	payload, _ := json.Marshal(cursor)
+	signature := hmac.New(sha256.New, secret)
+	_, _ = signature.Write(payload)
+	return "v2." + base64.RawURLEncoding.EncodeToString(payload) + "." +
+		base64.RawURLEncoding.EncodeToString(signature.Sum(nil))
+}
+
+func readMarkerRegionCursor(secret []byte, token string) (markerRegionCursor, bool) {
+	var cursor markerRegionCursor
+	prefix, token, ok := strings.Cut(token, ".")
+	payload, signature, separated := strings.Cut(token, ".")
+	if !ok || prefix != "v2" || !separated || len(token) > 1024 {
+		return cursor, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(payload)
+	if err != nil {
+		return cursor, false
+	}
+	digest, err := base64.RawURLEncoding.DecodeString(signature)
+	if err != nil {
+		return cursor, false
+	}
+	expected := hmac.New(sha256.New, secret)
+	_, _ = expected.Write(raw)
+	if !hmac.Equal(expected.Sum(nil), digest) || json.Unmarshal(raw, &cursor) != nil {
+		return markerRegionCursor{}, false
+	}
+	return cursor, true
+}
+
+func markerHistoryTag(version database.MarkerHistoryVersion, epoch int64) string {
+	return fmt.Sprintf("markers-v2:%s:%s:%d", version.Dataset, environment.EGM96Revision(), epoch)
+}
+
+func markerRevisionHandler(store *database.Database) http.HandlerFunc {
+	return func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodGet && request.Method != http.MethodHead {
+			writer.Header().Set("Allow", "GET, HEAD")
+			http.Error(writer, "GET required", http.StatusMethodNotAllowed)
+			return
+		}
+		version, supported, err := store.MarkerHistoryRevision(request.Context(), nil)
+		if err != nil || !supported {
+			writer.Header().Set("Cache-Control", "no-store")
+			writer.WriteHeader(http.StatusNoContent)
+			return
+		}
+		tag := markerHistoryTag(version, version.Head)
+		etag := strconv.Quote(tag)
+		writer.Header().Set("ETag", etag)
+		writer.Header().Set("Cache-Control", "private, no-cache")
+		if request.Header.Get("If-None-Match") == etag {
+			writer.WriteHeader(http.StatusNotModified)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		if request.Method != http.MethodHead {
+			_ = json.NewEncoder(writer).Encode(tag)
+		}
+	}
+}
+
+// A revision covers the streamed measurements, card projections and cell
+// winners. Confirm it again before publishing a completed region.
+func writeVersionedMarkerRegion(store *database.Database, request *http.Request, geoid markerGeoid, secret []byte, emit func(event, data, cursor string) error) bool {
+	boundary, cancel := context.WithCancel(request.Context())
+	defer cancel()
+	query := request.URL.Query()
+	coordinate := func(field string) float64 {
+		number, _ := strconv.ParseFloat(query.Get(field), 64)
+		return number
+	}
+	bounds := database.Bounds{MinLat: coordinate("minLat"), MinLon: coordinate("minLon"), MaxLat: coordinate("maxLat"), MaxLon: coordinate("maxLon")}
+	version, supported, err := store.MarkerHistoryRevision(boundary, &bounds)
+	if err != nil || !supported {
+		if strings.HasPrefix(query.Get("resume"), "v2.") {
+			_ = emit("done", "reset", "")
+			return true
+		}
+		return false
+	}
+	revision := markerHistoryTag(version, version.Region)
+	head := markerHistoryTag(version, version.Head)
+	validation, resume := query.Get("validate"), query.Get("resume")
+	query.Del("validate")
+	query.Del("resume")
+	// The endpoint serves public historical data only. Bind its versioned
+	// scope to the canonical query, including the region and its filters.
+	queryScope := sha256.Sum256([]byte("public-historical:" + query.Encode()))
+	scope := fmt.Sprintf("%x", queryScope[:])
+	var after *database.MarkerCardPosition
+	if resume != "" {
+		cursor, valid := readMarkerRegionCursor(secret, resume)
+		if !valid || cursor.Revision != revision || cursor.Scope != scope {
+			_ = emit("done", "reset", "")
+			return true
+		}
+		after = &database.MarkerCardPosition{Date: cursor.Date, ID: cursor.ID}
+	}
+	revisionPayload, _ := json.Marshal(struct {
+		Revision string `json:"revision"`
+		Head     string `json:"head"`
+	}{revision, head})
+	if emit("revision", string(revisionPayload), "") != nil {
+		return true
+	}
+	if validation == revision && after == nil {
+		_ = emit("done", "unchanged", "")
+		return true
+	}
+	transfer := webdelivery.NewKeysetRegionStream(boundary, emit, func(date, id int64) string {
+		return signMarkerRegionCursor(secret, markerRegionCursor{Scope: scope, Revision: revision, Date: date, ID: id})
+	})
+	defer transfer.Stop()
+	zoom := parseMarkerStreamZoom(query.Get("zoom"))
+	stagePrefix := "markers/"
+	ranges, aircraft := markerSpeedSelection(query.Get("speeds"))
+	spatial := query.Get("speeds") == "plane"
+	if spatial {
+		stagePrefix = "filtered/"
+	} else {
+		zoom = mapMarkerStreamZoom(zoom)
+	}
+	raw := query.Get("resolution") == "raw" ||
+		(spatial && query.Get("resolution") == "" && aircraft == database.AircraftInclude && zoom >= 15)
+	layerZoom := zoom
+	if raw {
+		layerZoom = 0
+	}
+	dateFrom, _ := strconv.ParseInt(query.Get("dateFrom"), 10, 64)
+	dateTo, _ := strconv.ParseInt(query.Get("dateTo"), 10, 64)
+	visibleBounds := parseMarkerStreamVisibleBounds(query)
+	var markers <-chan database.Marker
+	var failures, summaryFailures <-chan error
+	var summaries <-chan markerStreamSummary
+	started := time.Now()
+	var cardTiming chan database.MarkerCardTiming
+	if profiler.Enabled(boundary) {
+		cardTiming = make(chan database.MarkerCardTiming, 1)
+		defer func() {
+			select {
+			case sample := <-cardTiming:
+				profiler.Stage(boundary, stagePrefix+"sql-query", started, sample.Query)
+				profiler.Stage(boundary, stagePrefix+"sql-first-row", started, sample.FirstRow)
+				profiler.Stage(boundary, stagePrefix+"sql-first-page", started, sample.Page)
+				profiler.Stage(boundary, stagePrefix+"cards", started, sample.Cards)
+			default:
+			}
+		}()
+	}
+	if after == nil {
+		markers, failures = store.StreamMarkerCards(boundary, "", layerZoom, bounds, ranges, aircraft, cardTiming)
+		markers, summaries = summarizeMarkerStream(boundary, markers, visibleBounds, dateFrom, dateTo)
+	} else {
+		markers, failures = store.StreamMarkerCardsAfter(boundary, layerZoom, bounds, ranges, aircraft, *after, cardTiming)
+		markers, _ = summarizeMarkerStream(boundary, markers, visibleBounds, dateFrom, dateTo)
+		// The slider is defined over the whole rectangle. Its narrow SQL
+		// projection does not reload cards or encode the delivered prefix.
+		var projected <-chan database.Marker
+		projected, summaryFailures = store.StreamMarkerSummary(boundary, layerZoom, bounds, ranges, aircraft)
+		var discarded <-chan database.Marker
+		discarded, summaries = summarizeMarkerStream(boundary, projected, visibleBounds, dateFrom, dateTo)
+		go func() {
+			for range discarded {
+			}
+		}()
+	}
+	if !raw {
+		markers = aggregateMarkerCells(boundary, markers, nil, zoom, spatial && aircraft == database.AircraftInclude)
+	}
+	firstSent := false
+	for markers != nil || failures != nil || summaryFailures != nil {
+		select {
+		case <-boundary.Done():
+			return true
+		case <-transfer.FlushDue():
+			if transfer.Flush() != nil {
+				return true
+			}
+		case err, open := <-failures:
+			if open && err != nil {
+				_ = emit("done", "error", "")
+				return true
+			}
+			failures = nil
+		case err, open := <-summaryFailures:
+			if open && err != nil {
+				_ = emit("done", "error", "")
+				return true
+			}
+			summaryFailures = nil
+		case marker, open := <-markers:
+			if !open {
+				markers = nil
+				continue
+			}
+			if spatial {
+				attachEllipsoidHeight(&marker, geoid)
+			}
+			if transfer.SendKeysetMarker(marker, marker.Date, marker.ID) != nil {
+				return true
+			}
+			if !firstSent && cardTiming != nil {
+				firstSent = true
+				profiler.Stage(boundary, stagePrefix+"first-send", started, time.Since(started))
+			}
+		}
+	}
+	current, supported, err := store.MarkerHistoryRevision(boundary, &bounds)
+	if err != nil || !supported || markerHistoryTag(current, current.Region) != revision {
+		_ = emit("done", "reset", "")
+		return true
+	}
+	if summary, open := <-summaries; open {
+		payload, _ := json.Marshal(summary)
+		if transfer.Send("meta", string(payload)) != nil {
+			return true
+		}
+	}
+	_ = transfer.Send("done", "end")
+	return true
+}
+
+// One writer owns the HTTP connection. Region workers reuse the historical
+// queries and can only hand complete events to the writer.
+func markerRegionsHandler(store *database.Database, geoid markerGeoid, pool webdelivery.CompressorPool) http.HandlerFunc {
+	var secret [32]byte
+	if _, err := cryptorand.Read(secret[:]); err != nil {
+		return func(writer http.ResponseWriter, _ *http.Request) {
+			http.Error(writer, "Marker regions unavailable", http.StatusServiceUnavailable)
+		}
+	}
+	return func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			writer.Header().Set("Allow", http.MethodPost)
+			http.Error(writer, "POST required", http.StatusMethodNotAllowed)
+			return
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, 64<<10))
+		decoder.DisallowUnknownFields()
+		var regions []markerRegionRequest
+		if err := decoder.Decode(&regions); err != nil || len(regions) == 0 || len(regions) > markerRegionLimit || decoder.Decode(new(any)) != io.EOF {
+			http.Error(writer, "Invalid marker regions", http.StatusBadRequest)
+			return
+		}
+		jobs := make(chan markerRegionRequest, len(regions))
+		seen := make(map[int]struct{}, len(regions))
+		for _, region := range regions {
+			query, err := url.ParseQuery(region.Query)
+			_, duplicate := seen[region.ID]
+			if err != nil || duplicate || region.ID < 0 ||
+				(region.Layer != "ped" && region.Layer != "car" && region.Layer != "plane") {
+				http.Error(writer, "Invalid marker region", http.StatusBadRequest)
+				return
+			}
+			for field, values := range query {
+				switch field {
+				case "zoom", "minLat", "minLon", "maxLat", "maxLon", "dateFrom", "dateTo",
+					"visibleMinLat", "visibleMinLon", "visibleMaxLat", "visibleMaxLon", "resolution", "resume", "validate":
+				case "realtime", "speeds", "spatial", "batch", "cursor", "perf":
+					delete(query, field)
+				default:
+					http.Error(writer, "Unsupported marker region field", http.StatusBadRequest)
+					return
+				}
+				if len(values) != 1 {
+					http.Error(writer, "Repeated marker region field", http.StatusBadRequest)
+					return
+				}
+			}
+			for _, field := range []string{"minLat", "maxLat", "minLon", "maxLon"} {
+				coord, err := strconv.ParseFloat(query.Get(field), 64)
+				limit := 180.0
+				if strings.HasSuffix(field, "Lat") {
+					limit = 90
+				}
+				if err != nil || math.IsNaN(coord) || coord < -limit || coord > limit {
+					http.Error(writer, "Invalid marker region bounds", http.StatusBadRequest)
+					return
+				}
+			}
+			if query.Get("resolution") != "" && query.Get("resolution") != "raw" && query.Get("resolution") != "aggregate" {
+				http.Error(writer, "Invalid marker region resolution", http.StatusBadRequest)
+				return
+			}
+			query.Set("speeds", region.Layer)
+			query.Set("realtime", "0")
+			query.Set("batch", "1")
+			query.Set("cursor", "1")
+			if region.Layer == "plane" {
+				query.Set("spatial", "1")
+			}
+			seen[region.ID] = struct{}{}
+			region.Query = query.Encode()
+			jobs <- region
+		}
+		close(jobs)
+		transfer, err := webdelivery.OpenEventStream(writer, request, pool)
 		if err != nil || transfer == nil {
 			return
 		}
 		defer transfer.Stop()
 		boundary, cancel := context.WithCancel(request.Context())
 		defer cancel()
-		streamFilteredMarkers(boundary, store, request.URL.Query(), geoid, func(message environmentMessage) error {
-			switch message.Event {
-			case "marker":
-				return transfer.SendJSONMarker(message.Marker)
-			case "meta":
-				encoded, err := json.Marshal(message.Summary)
+		events := make(chan markerRegionEvent, 4)
+		exited := make(chan struct{}, 4)
+		workers := min(4, len(regions))
+		for range workers {
+			go func() {
+				defer func() { exited <- struct{}{} }()
+				for region := range jobs {
+					if boundary.Err() != nil {
+						return
+					}
+					request := request.Clone(boundary)
+					request.URL.RawQuery = region.Query
+					completed := false
+					emit := func(event, data, cursor string) error {
+						select {
+						case events <- markerRegionEvent{region.ID, event, data, cursor}:
+							completed = completed || event == "done"
+							return nil
+						case <-boundary.Done():
+							return boundary.Err()
+						}
+					}
+					if writeVersionedMarkerRegion(store, request, geoid, secret[:], emit) {
+						if !completed {
+							_ = emit("done", "error", "")
+						}
+						continue
+					}
+					stream := webdelivery.NewRegionStream(request, emit)
+					if region.Layer == "plane" {
+						writeFilteredMarkerEvents(store, request, geoid, stream)
+					} else {
+						writeMarkerEvents(nil, request, store, geoid, stream, nil, time.Now())
+					}
+					stream.Stop()
+					if !completed {
+						_ = emit("done", "error", "")
+					}
+				}
+			}()
+		}
+		rawMarkers := request.Header.Get("X-Pelora-Marker-Format") == "json"
+		firstMarker := make(map[int]bool, workers)
+		var frame []byte
+		var flushTimer *time.Timer
+		var flushDue <-chan time.Time
+		pendingBytes := 0
+		defer func() {
+			if flushTimer != nil {
+				flushTimer.Stop()
+			}
+		}()
+		flush := func() error {
+			if flushDue != nil {
+				flushTimer.Stop()
+				flushDue = nil
+			}
+			pendingBytes = 0
+			return transfer.Flush()
+		}
+		writeEvent := func(event markerRegionEvent) error {
+			markers := event.Event == "" || event.Event == "markers"
+			if markers && rawMarkers {
+				// Marker events already contain a JSON object or array produced by EventStream.
+				frame = append(frame[:0], `{"regionID":`...)
+				frame = strconv.AppendInt(frame, int64(event.ID), 10)
+				frame = append(frame, `,"event":`...)
+				frame = strconv.AppendQuote(frame, event.Event)
+				frame = append(frame, `,"cursor":`...)
+				frame = strconv.AppendQuote(frame, event.Cursor)
+				frame = append(frame, `,"payload":`...)
+				frame = append(frame, event.Data...)
+				frame = append(frame, '}')
+			} else {
+				encoded, err := json.Marshal(event)
 				if err != nil {
 					return err
 				}
-				return transfer.Send("meta", string(encoded))
-			case "error", "done":
-				completion := "end"
-				if message.Event == "error" {
-					completion = message.Error
+				frame = encoded
+			}
+			if err := transfer.SendBytes("region", frame); err != nil {
+				return err
+			}
+			pendingBytes += len(frame)
+			if markers && !firstMarker[event.ID] {
+				firstMarker[event.ID] = true
+				return flush()
+			}
+			if event.Event == "done" || pendingBytes >= 32<<10 {
+				return flush()
+			}
+			if flushDue == nil {
+				const flushInterval = 8 * time.Millisecond
+				if flushTimer == nil {
+					flushTimer = time.NewTimer(flushInterval)
+				} else {
+					flushTimer.Reset(flushInterval)
 				}
-				if err := transfer.Send("done", completion); err != nil {
-					return err
-				}
-				return transfer.Finish()
+				flushDue = flushTimer.C
 			}
 			return nil
-		}, transfer)
+		}
+		for workers != 0 {
+			select {
+			case <-boundary.Done():
+				return
+			case <-flushDue:
+				if flush() != nil {
+					return
+				}
+			case event := <-events:
+				if writeEvent(event) != nil {
+					return
+				}
+			case <-exited:
+				workers--
+			}
+		}
+		// Workers only signal exit after their last enqueue.
+		for len(events) > 0 {
+			if writeEvent(<-events) != nil {
+				return
+			}
+		}
+		_ = transfer.Finish()
 	}
 }
 
@@ -8569,7 +9030,7 @@ func mapMarkerStreamZoom(zoom int) int {
 
 // streamMarkersHandler streams markers via Server-Sent Events.
 // Map views are aggregated for responsiveness while track views preserve order.
-func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGeoid) {
+func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGeoid, pools ...webdelivery.CompressorPool) {
 	started := time.Now()
 	q := r.URL.Query()
 	var airborne []database.Marker
@@ -8586,7 +9047,7 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 		cardTiming = make(chan database.MarkerCardTiming, 1)
 		w.Header().Add("Trailer", "Server-Timing")
 	}
-	transfer, err := webdelivery.OpenEventStream(w, r)
+	transfer, err := webdelivery.OpenEventStream(w, r, pools...)
 	if err != nil || transfer == nil {
 		return
 	}
@@ -8609,6 +9070,16 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 		return
 	}
 
+	writeMarkerEvents(w.Header(), r, db, geoid, transfer, cardTiming, started)
+}
+
+func writeMarkerEvents(headers http.Header, r *http.Request, store *database.Database, geoid markerGeoid, transfer *webdelivery.EventStream, cardTiming chan database.MarkerCardTiming, started time.Time) {
+	q := r.URL.Query()
+	finish := func(message string) {
+		if transfer.Send("done", message) == nil {
+			_ = transfer.Finish()
+		}
+	}
 	zoom := parseMarkerStreamZoom(q.Get("zoom"))
 	minLat, _ := strconv.ParseFloat(q.Get("minLat"), 64)
 	minLon, _ := strconv.ParseFloat(q.Get("minLon"), 64)
@@ -8658,7 +9129,7 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 		if trackStreamZoom < 1 {
 			trackStreamZoom = 1
 		}
-		if resolvedZoom, err := db.ResolveTrackMarkerZoom(ctx, trackID, trackStreamZoom, *dbType); err == nil {
+		if resolvedZoom, err := store.ResolveTrackMarkerZoom(ctx, trackID, trackStreamZoom, *dbType); err == nil {
 			trackStreamZoom = resolvedZoom
 		} else {
 			log.Printf("resolve track marker zoom: %v", err)
@@ -8666,9 +9137,9 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 	}
 
 	if trackID != "" && parseBool(q.Get("initialTrack")) {
-		bounds, found, err := db.MarkerTrackBounds(ctx, trackID, 0)
+		bounds, found, err := store.MarkerTrackBounds(ctx, trackID, 0)
 		if !found && err == nil {
-			bounds, found, err = db.MarkerTrackBounds(ctx, trackID, trackStreamZoom)
+			bounds, found, err = store.MarkerTrackBounds(ctx, trackID, trackStreamZoom)
 		}
 		if err != nil {
 			log.Printf("initial track bounds: %v", err)
@@ -8685,7 +9156,7 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 	// Ordinary map streams already identify their transport through the layer.
 	var trackStatus database.AircraftStatus
 	if trackID != "" && !liveOnly {
-		statuses, err := db.TrackAircraftStatuses(ctx, []string{trackID})
+		statuses, err := store.TrackAircraftStatuses(ctx, []string{trackID})
 		if err != nil {
 			log.Printf("stream track transport: %v", err)
 		} else {
@@ -8709,7 +9180,7 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 		if rawMeasurements {
 			streamZoom = 0
 		}
-		baseSrc, errCh = db.StreamMarkerCards(ctx, trackID, streamZoom,
+		baseSrc, errCh = store.StreamMarkerCards(ctx, trackID, streamZoom,
 			database.Bounds{MinLat: minLat, MinLon: minLon, MaxLat: maxLat, MaxLon: maxLon}, sr, aircraft, cardTiming)
 	}
 
@@ -8718,7 +9189,7 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 		result := make(chan []database.Marker, 1)
 		realtime = result
 		go func() {
-			markers, err := db.GetLatestRealtimeByBounds(ctx, minLat, minLon, maxLat, maxLon, *dbType)
+			markers, err := store.GetLatestRealtimeByBounds(ctx, minLat, minLon, maxLat, maxLon, *dbType)
 			if err != nil && ctx.Err() == nil {
 				log.Printf("realtime query: %v", err)
 			}
@@ -8808,7 +9279,7 @@ func streamMarkersHandler(w http.ResponseWriter, r *http.Request, geoid markerGe
 				float64(sample.Page.Microseconds())/1000, float64(sample.Cards.Microseconds())/1000)
 		default:
 		}
-		w.Header().Set("Server-Timing", timing)
+		headers.Set("Server-Timing", timing)
 	}
 	finish("end")
 }
@@ -10095,11 +10566,14 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 	}()
 
 	http.Handle("/ws/environment", websocketEnvironmentHandler(db, geoid))
-	http.Handle("/stream_filtered_markers", filteredMarkersSSE(db, geoid))
+	markerCompressors := webdelivery.NewCompressorPool(16)
+	http.Handle("/stream_filtered_markers", filteredMarkersSSE(db, geoid, markerCompressors))
+	http.Handle("/api/marker-regions/stream", markerRegionsHandler(db, geoid, markerCompressors))
+	http.Handle("/api/marker-revision", markerRevisionHandler(db))
 	http.HandleFunc("/get_markers", getMarkersHandler)
 	http.HandleFunc("/stream_playback", streamPlaybackHandler)
 	http.HandleFunc("/stream_markers", func(writer http.ResponseWriter, request *http.Request) {
-		streamMarkersHandler(writer, request, geoid)
+		streamMarkersHandler(writer, request, geoid, markerCompressors)
 	})
 	http.HandleFunc("/realtime_history", realtimeHistoryHandler)
 	http.HandleFunc("/trackid/", trackHandler)

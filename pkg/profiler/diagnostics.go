@@ -61,7 +61,7 @@ func validRequestID(id string)bool{
 	return true
 }
 func traceableRoute(route string)bool{
-	switch route{case "/","/static/*","/api/cesium-terrain/*","/stream_markers","/stream_filtered_markers","/api/*","/stream_playback","/get_markers","/s/*","/trackid/*":return true}
+	switch route{case "/","/static/*","/api/cesium-terrain/*","/stream_markers","/stream_filtered_markers","/api/marker-regions/stream","/api/marker-revision","/api/*","/stream_playback","/get_markers","/s/*","/trackid/*":return true}
 	return false
 }
 

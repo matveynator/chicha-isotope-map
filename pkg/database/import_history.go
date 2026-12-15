@@ -305,7 +305,6 @@ func (db *Database) LabelSafecastDevice(ctx context.Context, track, device strin
 	query := formatSQL(`UPDATE markers SET device_name = %s WHERE trackID = %s
 AND LOWER(TRIM(COALESCE(device_name, ''))) IN ('', 'safecast', 'unknown', 'unknown device', %s)`, next(), next(), next())
 	return db.withSerializedConnectionFor(ctx, WorkloadArchive, func(boundary context.Context, conn *sql.DB) error {
-		_, err := conn.ExecContext(boundary, query, device, track, legacyLabel)
-		return err
+		return db.execMarkerChange(boundary, conn, nil, query, device, track, legacyLabel)
 	})
 }

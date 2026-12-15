@@ -217,6 +217,11 @@ func (s *Service) Observe(next http.Handler) http.Handler {
 		if traceableRoute(route) {
 			id=rand.Text()
 			if route=="/stream_markers"||route=="/stream_filtered_markers"{if candidate:=r.URL.Query().Get("pelora_profile_id");validRequestID(candidate){id=candidate}}
+			if route == "/api/marker-regions/stream" {
+				if candidate := r.Header.Get("X-Pelora-Profile-ID"); validRequestID(candidate) {
+					id = candidate
+				}
+			}
 			w.Header().Add("Server-Timing","pelora;desc=\""+id+"\"")
 			w.Header().Set("X-Pelora-Request-ID",id)
 			measured=&measuredWriter{ResponseWriter:w,start:start}
@@ -253,7 +258,7 @@ func Stage(ctx context.Context, name string, start time.Time, elapsed time.Durat
 		return
 	}
 	switch name {
-	case "markers/first-send", "markers/sql-query", "markers/sql-first-row", "markers/sql-first-page", "markers/cards",
+	case "markers/first-send", "markers/sql-query", "markers/sql-first-row", "markers/sql-first-page", "markers/sql-next-page", "markers/sql-summary-page", "markers/cards",
 		"filtered/first-send", "filtered/sql-query", "filtered/sql-first-row", "filtered/sql-first-page", "filtered/cards",
 		"dem/queue", "dem/render", "dem/raster-load", "database/queue", "sse/serialize", "sse/flush", "sse/gzip-flush", "sse/transport-flush", "api/cache-load":
 	default:
@@ -266,7 +271,7 @@ func Stage(ctx context.Context, name string, start time.Time, elapsed time.Durat
 }
 func routeName(path string)string{
 	switch path {
-	case "/", "/stream_markers", "/stream_filtered_markers", "/ws/environment", "/get_markers", "/stream_playback", "/realtime_history", "/upload":return path
+	case "/", "/stream_markers", "/stream_filtered_markers", "/api/marker-regions/stream", "/api/marker-revision", "/ws/environment", "/get_markers", "/stream_playback", "/realtime_history", "/upload":return path
 	}
 	for _,prefix:=range []string{"/api/cesium-terrain/","/static/","/trackid/","/s/","/api/","/desktop/","/profiler/"}{
 		if strings.HasPrefix(path,prefix){if prefix=="/profiler/"{return "profiler"};return prefix+"*"}
