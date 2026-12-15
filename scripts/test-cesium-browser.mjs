@@ -654,31 +654,35 @@ try {
   const staleCacheWrite = await call('Runtime.evaluate', {expression:
     `(async () => {
       const query = parseMarkerStreamQueryParams(new URLSearchParams(${JSON.stringify(coldBounds.toString())}), 'ped');
-      const [entry] = await loadCachedMarkerRegions(query, unwrapMarkerBounds(query), false);
-      entry.savedAt -= markerCacheFreshMilliseconds + 1000;
+      const key = markerDownloadKey(query);
+      const entry = await offlineCacheStorage.readMarkerStream(key);
+      if (!entry?.markers?.length) return false;
+      // Storage protects newer snapshots by timestamp. Obsolete revisions
+      // make this snapshot stale without making the fixture write older.
+      entry.savedAt = Date.now();
       entry.head = 'obsolete-test-head';
       entry.revision = 'obsolete-test-region';
       entry.markers.push({...entry.markers[0], id: -200, aggregateKey: 'removed-marker'});
       entry.markerCount++;
       await offlineCacheStorage.saveMarkerStream(entry);
-      return true;
+      const saved = await offlineCacheStorage.readMarkerStream(key);
+      return saved?.revision === entry.revision && saved.markers.some(marker => marker.id === -200);
     })()`, awaitPromise:true, returnByValue:true});
-  assert(staleCacheWrite.result?.value, 'Could not prepare an expired cache viewport');
-  await call('Network.emulateNetworkConditions', {
-    offline:false, latency:500, downloadThroughput:2500000, uploadThroughput:2500000
-  });
+  assert(staleCacheWrite.result?.value, 'Could not store the obsolete viewport revision in IndexedDB');
+  await call('Fetch.enable', {patterns:[{urlPattern:'*'+markerRegionRoute, requestStage:'Request'}]});
   const staleRequestStart = measurementRequests.length;
-  await open(seamQuery);
-  await until(`Object.values(circleMarkers).some(marker => marker.sourceMarker?.id === -200)`,
-    'Expired measurements were not displayed while the server refreshed them');
+  try {
+    await open(seamQuery);
+    await until(`Object.values(circleMarkers).some(marker => marker.sourceMarker?.id === -200 && marker.provisionalCache)`,
+      'The obsolete snapshot was not displayed while the refresh was pending');
+  } finally {
+    await call('Fetch.disable');
+  }
   await until(`markerSettledToken === markerLoadToken && Object.keys(circleMarkers).length === 2 &&
     Object.values(circleMarkers).every(marker => marker.sourceMarker?.id !== -200)`,
     'The refresh left a removed cached measurement in the scene');
   assert.equal(measurementRequests.length - staleRequestStart, 1, 'Expired viewport was not revalidated once');
   assert.equal(measurementRequests[staleRequestStart].get('validate'), 'obsolete-test-region');
-  await call('Network.emulateNetworkConditions', {
-    offline:false, latency:0, downloadThroughput:-1, uploadThroughput:-1
-  });
 
 
   const emptyCacheWrite = await call('Runtime.evaluate', {expression:
