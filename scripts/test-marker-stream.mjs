@@ -23,7 +23,7 @@ function openTestStream() {
   const terminal = [];
   const errors = [];
   const transport = new ReadableStream({start(controller) { responseBody = controller; }});
-  const run = runInNewContext(streamSource + '\nopenMarkerRegionStreams', {
+  const run = runInNewContext('let activeMarkerRegionRequests = 0;\n' + streamSource + '\nopenMarkerRegionStreams', {
     AbortController, Event, EventTarget, MessageEvent, TextDecoder, performance,
     console: {warn() {}},
     window: {
@@ -32,6 +32,7 @@ function openTestStream() {
         if (name === 'sse-close') settle(detail.outcome);
       }
     },
+    scheduleMarkerDownloads() {},
     markerDownloadReason: () => 'foreground',
     markerDownloadParams: () => '',
     markerPacketBytes: text => text.length,
@@ -110,4 +111,78 @@ test('a cancelled region releases the HTTP reader without completing', async () 
   assert.equal(await stream.done, 'cancelled');
   assert.deepEqual(stream.terminal, []);
   assert.equal(stream.aborted(), true);
+});
+
+test('a finished strip frees its slot while the other strips share an open response', async () => {
+  const schedulerSource = mapSource.slice(mapSource.indexOf('const markerDownloads = new Map();'), streamEnd);
+  const downloaderSource = mapSource.slice(mapSource.indexOf('function markerDownloadReason('),
+    mapSource.indexOf('function markerPacketBytes('));
+  const scheduled = [];
+  const responses = [];
+  const completions = [];
+  const scheduler = runInNewContext(schedulerSource + downloaderSource + `
+    ({
+      queue(index) {
+        markerDownloads.set(index, {
+          key: index,
+          state: 'queued',
+          query: {layerName: 'ped'},
+          params: new URLSearchParams({strip: index}),
+          listeners: new Set([{done: success => completions.push([index, success])}]),
+          markers: new Map(),
+          cacheable: true,
+          cursor: ''
+        });
+        scheduleMarkerDownloads();
+      },
+      state(index) { return markerDownloads.get(index).state; }
+    })
+  `, {
+    AbortController, Event, EventTarget, MessageEvent, ReadableStream, TextDecoder, URLSearchParams, performance,
+    window: {desktopWebViewMode: true}, console: {warn() {}}, completions,
+    markerLayerNames: ['ped', 'car', 'plane'], measureMapStartup: false,
+    markerCacheMaxBytes: Infinity, markerCacheMaxEntries: Infinity, markerMemoryMaxPoints: Infinity,
+    markMapStartup() {}, rememberMarkerStreamHead() {},
+    setTimeout: callback => scheduled.push(callback),
+    fetch(route, request) {
+      const stripIDs = JSON.parse(request.body).map(region => Number(new URLSearchParams(region.query).get('strip')));
+      return new Response(new ReadableStream({start(controller) {
+        responses.push({
+          stripIDs,
+          terminal(regionID) {
+            controller.enqueue(encoder.encode('event: region\ndata: ' +
+              JSON.stringify({regionID, event: 'done', payload: 'end'}) + '\n\n'));
+          },
+          end() { controller.close(); }
+        });
+      }}), {headers: {'Content-Type': 'text/event-stream'}});
+    }
+  });
+  async function drainScheduled() {
+    await new Promise(resolve => setImmediate(resolve));
+    for (const callback of scheduled.splice(0)) callback();
+  }
+
+  for (let index = 0; index < 6; index++) scheduler.queue(index);
+  await drainScheduled();
+  assert.deepEqual(responses.map(response => response.stripIDs), [[0, 1, 2, 3]]);
+  responses[0].terminal(0);
+  responses[0].terminal(1);
+  await drainScheduled();
+  assert.deepEqual(responses.map(response => response.stripIDs), [[0, 1, 2, 3], [4, 5]]);
+  assert.equal(scheduler.state(0), 'loading');
+  assert.deepEqual(completions, []);
+
+  responses[1].terminal(0);
+  responses[1].terminal(1);
+  responses[1].end();
+  await drainScheduled();
+  assert.deepEqual(completions.map(completion => [...completion]), [[4, true], [5, true]]);
+  responses[0].terminal(2);
+  responses[0].terminal(3);
+  responses[0].end();
+  await drainScheduled();
+  assert.deepEqual(completions.map(completion => [...completion]), [
+    [4, true], [5, true], [0, true], [1, true], [2, true], [3, true]
+  ]);
 });

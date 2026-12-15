@@ -6772,6 +6772,7 @@ const markerDownloads = new Map();
 const markerDownloadLimit = 4;
 const markerDownloadIdleMilliseconds = 600;
 let activeMarkerDownloads = 0;
+let activeMarkerRegionRequests = 0;
 const profiledMarkerRevisions = new Map();
 
 function markerDownloadKey(query) {
@@ -6795,19 +6796,26 @@ function pruneMarkerDownloads() {
 let markerDownloadScheduled = false;
 let markerRegionTransportAvailable = typeof ReadableStream === 'function' && typeof TextDecoder === 'function';
 
+function usesMarkerRegionStream(download) {
+  return !download.query.trackID && markerLayerNames.includes(download.query.layerName);
+}
+
 function scheduleMarkerDownloads() {
   if (markerDownloadScheduled || activeMarkerDownloads >= markerDownloadLimit) return;
   markerDownloadScheduled = true;
   // IndexedDB completions and adjacent layers enqueue in separate tasks.
   setTimeout(function() {
     markerDownloadScheduled = false;
-    const queued = [...markerDownloads.values()].filter(download => download.state === 'queued' && download.listeners.size);
+    const useRegionTransport = markerRegionTransportAvailable;
+    const canOpenRegionRequest = activeMarkerRegionRequests < markerDownloadLimit;
+    const queued = [...markerDownloads.values()].filter(download =>
+      download.state === 'queued' && download.listeners.size &&
+      (canOpenRegionRequest || !useRegionTransport || !usesMarkerRegionStream(download)));
     queued.sort((first, second) => Number(first.peripheral) - Number(second.peripheral));
     const selected = queued.slice(0, markerDownloadLimit - activeMarkerDownloads);
-    const regions = selected.filter(download => !download.query.trackID &&
-      ['ped', 'car', 'plane'].includes(download.query.layerName));
-    if (markerRegionTransportAvailable && regions.length) {
-      openMarkerRegionStreams(regions);
+    if (useRegionTransport) {
+      const regions = selected.filter(usesMarkerRegionStream);
+      if (regions.length) openMarkerRegionStreams(regions);
     }
     for (const download of selected) {
       if (download.state === 'queued') startMarkerDownload(download);
@@ -6826,6 +6834,7 @@ function markerDownloadParams(download) {
 }
 
 function openMarkerRegionStreams(downloads) {
+  activeMarkerRegionRequests++;
   const controller = new AbortController();
   const sources = new Map();
   const reasons = downloads.map(markerDownloadReason);
@@ -6906,6 +6915,9 @@ function openMarkerRegionStreams(downloads) {
             }
             if (source && packet.event === 'done') {
               terminalPackets.set(packet.regionID, packet.payload);
+              // The producer has stopped delivering points. The slot can
+              // move on while this response still awaits checksum validation.
+              source.dispatchEvent(new Event('region-terminal'));
               terminalRegions++;
               const outcome = packet.payload === 'end' ?
                 (markerRegions.has(packet.regionID) ? 'changed' : 'empty') : packet.payload;
@@ -6947,10 +6959,12 @@ function openMarkerRegionStreams(downloads) {
       controller.abort();
     }
   }).finally(function() {
+    activeMarkerRegionRequests--;
     const outcome = failed || (sources.size && !controller.signal.aborted) ? 'error' :
       receivedEOF ? 'done' : 'cancelled';
     noteLifecycle('sse-close', {outcome});
     for (const source of [...sources.values()]) source.dispatchEvent(new Event('error'));
+    scheduleMarkerDownloads();
   });
 }
 
@@ -7062,12 +7076,23 @@ function startMarkerDownload(download, regionSource) {
     else offlineCacheStorage.deleteMarkerParts(download.partPrefix.generation).catch(console.warn);
     download.partPrefix = null;
   }
+  let slotReleased = false;
+  function releaseDownloadSlot() {
+    if (slotReleased) return;
+    slotReleased = true;
+    activeMarkerDownloads--;
+  }
+  if (regionSource) source.addEventListener('region-terminal', function() {
+    releaseDownloadSlot();
+    scheduleMarkerDownloads();
+  }, {once: true});
+
   function finish(success, retry = false, unchanged = false) {
     if (download.source !== source) return;
     source.close();
     download.source = null;
     download.cancel = null;
-    activeMarkerDownloads--;
+    releaseDownloadSlot();
     if (retry && download.listeners.size) {
       if (partWriter && download.cursor) {
         download.continuingPartWriter = partWriter;
@@ -8332,20 +8357,15 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
     else retiringLayers.delete(layerName);
   }
 
-  function requestLayerRegions(layerName, requestRegions) {
-    // Start the foreground first. Limit concurrent visible streams to two
-    // per layer so the remaining strips cannot crowd out its first marker.
-    let index = 0;
-    function startNextRegion() {
-      if (!isActiveLoad() || index >= requestRegions.length) return;
-      const region = requestRegions[index++];
-      requestLayerStream(layerName, region, true, true, false, startNextRegion);
+  function requestLayerRegions(layerNames, requestRegions) {
+    // Submit each visible region across enabled layers before moving outward.
+    // The shared download queue bounds network concurrency for all layers.
+    for (const region of requestRegions) {
+      for (const layerName of layerNames) requestLayerStream(layerName, region, true, true, false);
     }
-    startNextRegion();
-    startNextRegion();
   }
 
-  function requestLayerStream(layerName, region, trackSummaries, allowSliderSummary, peripheral, nextRegion) {
+  function requestLayerStream(layerName, region, trackSummaries, allowSliderSummary, peripheral) {
     const params = buildStreamParamsForBounds(layerName, region);
     const cacheOnly = spatial && peripheral;
     if (!cacheOnly) pendingStreams += 1;
@@ -8418,7 +8438,6 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
         mergeVisibleSummary(summary, allowSliderSummary);
         visibleNetworkUsed ||= !peripheral && queriedServer;
         pendingStreams -= 1;
-        nextRegion?.();
         if (peripheral && prefetchRequests.length) startPeripheralStream();
         finalizeStreams();
       },
@@ -8433,7 +8452,6 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
           baseStreamFailed = true;
         }
         pendingStreams -= 1;
-        nextRegion?.();
         finalizeStreams();
       },
     }, forceReload && !dateRangeChanged, peripheral);
@@ -8445,6 +8463,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
       removeOutdatedBaseMarkers();
       recordSlowRenderOperation(removeStarted, loadToken, 'remove-outdated-markers');
     }
+    const layersToRequest = [];
     markerLayerNames.forEach(function(name) {
       if (!markerLayerEnabled(name, state)) {
         closeMarkerLayerStream(name);
@@ -8460,9 +8479,11 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
       if (!canUseIncrementalReload && markerLayerState && markerLayerState[name]) {
         markerLayerState[name].viewKey = viewKey;
       }
-      requestLayerRegions(name, canUseIncrementalReload && missingRegions.length ? missingRegions : regions);
+      layersToRequest.push(name);
     });
+    requestLayerRegions(layersToRequest, canUseIncrementalReload && missingRegions.length ? missingRegions : regions);
   } else if (baseChanged) {
+    const layersToRequest = [];
     markerLayerNames.forEach(function(name) {
       const prevEnabled = markerLayerEnabled(name, prevState || {});
       const nextEnabled = markerLayerEnabled(name, state);
@@ -8476,8 +8497,9 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
       }
       if (spatialMapSession && layerState.loaded && layerState.viewKey === viewKey) return;
       closeMarkerLayerStream(name);
-      requestLayerRegions(name, regions);
+      layersToRequest.push(name);
     });
+    requestLayerRegions(layersToRequest, regions);
   }
 
   if (liveChanged || shouldReload) {
