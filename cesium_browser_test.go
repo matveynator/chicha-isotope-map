@@ -41,7 +41,7 @@ func TestCesiumBrowser(t *testing.T) {
 	writeCesiumBrowserDEM(t, filepath.Join(workDir, "dem", "srtm90"))
 
 	server := exec.CommandContext(t.Context(), binaryPath, fmt.Sprintf("-port=%d", port),
-		"-environment=false", "-safecast-realtime=false", "-auto-locate-default=false",
+		"-dem-path="+filepath.Join(workDir, "dem"), "-environment=false", "-safecast-realtime=false", "-auto-locate-default=false",
 		"-osm-vector-light-style-url=", "-osm-vector-dark-style-url=")
 	server.Dir = workDir
 	logPath := filepath.Join(workDir, "server.log")

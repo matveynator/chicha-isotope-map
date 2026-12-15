@@ -448,6 +448,56 @@ try {
   }
   await clickMapViewMode('2D');
   await until(`!spatialMapSession && document.querySelector(${JSON.stringify(cesiumCredit)}) === null`, '3D button did not restore Leaflet');
+  const held2DStreamScript = await call('Page.addScriptToEvaluateOnNewDocument', {source:`
+    Object.defineProperty(navigator, 'connection', {value: {saveData: true}});
+    const originalFetch = window.fetch;
+    let firstRegionRequest = true;
+    window.fetch = async function(resource, options) {
+      const responsePromise = originalFetch.call(this, resource, options);
+      if (!firstRegionRequest || resource !== '${markerRegionRoute}') return responsePromise;
+      firstRegionRequest = false;
+      const response = await responsePromise;
+      const heldBody = response.body.pipeThrough(new TransformStream({
+        flush() {
+          return new Promise(resolve => { window.releaseFirstMarkerResponse = resolve; });
+        }
+      }));
+      return new Response(heldBody, {status: response.status, headers: response.headers});
+    };
+  `});
+  try {
+    const initialRequestStart = measurementRequests.length;
+    await open('view=2d&speed=ped&layer=OpenStreetMap&from=1699999990&to=1700030001');
+    await until(`window.releaseFirstMarkerResponse && initialMeasurementsPending &&
+      Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackID === 'walking')`,
+      'An individual point did not render before the first measurement response ended');
+    assert(await run('map.hasLayer(osmLayer) && document.querySelector(".leaflet-tile-pane img") !== null'),
+      'Leaflet did not start its base tiles while measurements were still loading');
+
+    const [initialRegion] = measurementRequests.slice(initialRequestStart);
+    assert(initialRegion, 'The map did not start a region request');
+    const beforePan = measurementRequests.length;
+    await run(`(() => {
+      window.markerBeforePendingPan = Object.values(circleMarkers).find(marker => marker.sourceMarker?.trackID === 'walking');
+      window.previousMapLoad = markerLoadToken;
+      map.panBy([24, 0], {animate:false});
+    })()`);
+    await until('markerLoadToken > window.previousMapLoad', 'A pan did not update the unfinished viewport');
+    assert(await run('circleMarkers[markerBeforePendingPan.markerKey] === markerBeforePendingPan'),
+      'Moving the map discarded an overlapping marker from the unfinished response');
+    await until(() => measurementRequests.length > beforePan, 'A pan did not request its newly visible edge');
+    const panRegions = measurementRequests.slice(beforePan);
+    assert(panRegions.every(region => Number(region.get('minLon')) >= Number(initialRegion.get('maxLon')) - 1e-8),
+      'A pan requested measurements already supplied by the unfinished response');
+    await run('window.releaseFirstMarkerResponse()');
+    await until('markerSettledToken === markerLoadToken && !initialMeasurementsPending',
+      'The new viewport did not finish after releasing the overlapping stream');
+    console.log('2D base tiles started during measurements; a pan kept its marker and requested only the new strip');
+  } finally {
+    await run('window.releaseFirstMarkerResponse?.()');
+    await call('Page.removeScriptToEvaluateOnNewDocument', {identifier: held2DStreamScript.identifier});
+  }
+
   await call('Fetch.enable', {patterns:[
     {urlPattern:'*/stream_markers?*', requestStage:'Request'},
     {urlPattern:'*'+markerRegionRoute, requestStage:'Request'}

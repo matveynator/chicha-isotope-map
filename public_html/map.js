@@ -1308,7 +1308,6 @@ function shouldPreserveTrackViewAutoplayShareState() {
 function getActiveBaseLayerName() {
   if (spatialMapSession) return spatialMapSession.layer;
   if (spatialInitialLayer) return spatialInitialLayer;
-  if (pendingInitialBaseLayer) return pendingInitialBaseLayer;
   if (mapboxSatellite && map.hasLayer(mapboxSatellite)) {
     return 'Mapbox Satellite';
   }
@@ -2614,18 +2613,12 @@ let spatialMapWanted = false;
 let mapViewModeExplicit = false;
 let spatialInitialLayer = null;
 let pendingSharedCamera = null;
-let pendingInitialBaseLayer = null;
 let initialMeasurementsPending = true;
 
 function finishInitialMeasurements(success = true) {
   if (!initialMeasurementsPending) return;
   initialMeasurementsPending = false;
   if (success) markMapStartup('visible-markers-complete');
-  if (pendingInitialBaseLayer) {
-    const layer = pendingInitialBaseLayer;
-    pendingInitialBaseLayer = null;
-    setBaseLayer(layer);
-  }
 }
 let spatialAssets = null;
 let pendingSpatialSurface = null;
@@ -2835,7 +2828,6 @@ function syncSpatialMap(enabled) {
       if (spatialMapSession) view.setView(map.getCenter(), map.getZoom());
       return result;
     };
-    pendingInitialBaseLayer = null;
     setBaseLayer(layer);
     if (pendingSharedCamera) {
       view.restoreCamera(pendingSharedCamera);
@@ -4923,18 +4915,8 @@ document.addEventListener('DOMContentLoaded', function () {
     cacheProvider: 'mapbox'
   }) : null;
 
-  // right after creating osmLayer and googleSatellite
-  const urlLayerName = urlParams.has('layer') ? decodeURIComponent(urlParams.get('layer')) : '';
-  const startLayerName = normalizeBaseLayerName(urlLayerName) || loadStoredBaseLayerName() || normalizeBaseLayerName(defaultCfg.layer) || 'OpenStreetMap';
-  let startLayer        = osmLayer;
-  if (startLayerName === 'Google Satellite') {
-    startLayer = googleSatellite;
-  } else if (startLayerName === 'Mapbox Satellite' && mapboxSatellite) {
-    startLayer = mapboxSatellite;
-  }
-
   if (initialSpatialView) {
-    spatialInitialLayer = startLayerName;
+    spatialInitialLayer = 'OpenStreetMap';
     pendingSharedCamera = parseSharedCamera(urlParams.get('camera'));
   }
 
@@ -4944,7 +4926,6 @@ document.addEventListener('DOMContentLoaded', function () {
     layers: [],
   });
 
-  pendingInitialBaseLayer = startLayerName;
   markMapStartup('leaflet-initialized');
   updateMapAttributionPrefix();
 
@@ -4961,9 +4942,7 @@ document.addEventListener('DOMContentLoaded', function () {
     position: 'topleft',
     collapsed: true
   }).addTo(map);
-  refreshMapControlSelectedStates();
   initializeBaseLayerToggleButton();
-  refreshBaseLayerToggleIcon();
 
   // Add custom attribution links that open informative popups
   map.attributionControl.addAttribution(
@@ -5024,6 +5003,8 @@ document.addEventListener('DOMContentLoaded', function () {
 
   // Load map state from URL
   loadMapFromUrl();
+  refreshMapControlSelectedStates();
+  refreshBaseLayerToggleIcon();
 
   // Update URL on map changes
   map.on('baselayerchange', function() {
@@ -6727,6 +6708,7 @@ function createMarkerRenderState(zoomLevel) {
     livePlacement: createLivePlacementGrid(map, zoomLevel),
     pruneOverlap: createMarkerOverlapPruner(map),
     zoom: zoomLevel,
+    spatial: Boolean(spatialMapSession),
   };
 }
 
@@ -7873,11 +7855,15 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
   if (forceReload || dateRangeChanged) discardRetainedSpatialMarkers();
 
   const retiringLayers = new Map();
-  const sameScale = sameRenderer && previousViewport?.zoom === zoom;
-  const retainGraphics = previousViewport && !dateRangeChanged && (!forceReload || sameScale);
+  const sameRenderScale = markerRenderState?.spatial === spatial && markerRenderState.zoom === zoom;
+  // Graphics can already cover the overlap while the network is still
+  // loading it. Only confirmed coverage can suppress requests for that area.
+  const retainGraphics = !dateRangeChanged && (previousViewport
+    ? (!forceReload || sameRenderer && previousViewport.zoom === zoom)
+    : (!forceReload && sameRenderScale));
   if (shouldReload && !canUseIncrementalReload) {
     if (retainGraphics) {
-      if (!sameScale && !spatialMapSession) {
+      if (!sameRenderScale && !spatial) {
         for (const name of markerLayerNames) retiringLayers.set(name, markerLayerGroups[name].getLayers());
       }
     } else {
@@ -9859,11 +9845,6 @@ function setBaseLayer(layerName) {
   const normalizedLayerName = normalizeBaseLayerName(layerName) || 'OpenStreetMap';
   if (spatialInitialLayer) {
     spatialInitialLayer = normalizedLayerName;
-    pendingInitialBaseLayer = normalizedLayerName;
-    return;
-  }
-  if (initialMeasurementsPending && !spatialMapSession) {
-    pendingInitialBaseLayer = normalizedLayerName;
     return;
   }
   if (spatialMapSession) {
@@ -9877,24 +9858,12 @@ function setBaseLayer(layerName) {
     spatialMapSession.imageryMounted = true;
     return;
   }
-  if (mapboxSatellite && map.hasLayer(mapboxSatellite)) {
-    map.removeLayer(mapboxSatellite);
+  const targetLayer = normalizedLayerName === 'Google Satellite' ? googleSatellite :
+    normalizedLayerName === 'Mapbox Satellite' && mapboxSatellite ? mapboxSatellite : osmLayer;
+  for (const baseLayer of [osmLayer, googleSatellite, mapboxSatellite]) {
+    if (baseLayer && baseLayer !== targetLayer && map.hasLayer(baseLayer)) map.removeLayer(baseLayer);
   }
-  if (map.hasLayer(googleSatellite)) {
-    map.removeLayer(googleSatellite);
-  }
-  if (map.hasLayer(osmLayer)) {
-    map.removeLayer(osmLayer);
-  }
-  if (normalizedLayerName === 'Mapbox Satellite' && mapboxSatellite) {
-    mapboxSatellite.addTo(map);
-    return;
-  }
-  if (normalizedLayerName === 'Google Satellite') {
-    googleSatellite.addTo(map);
-    return;
-  }
-  osmLayer.addTo(map);
+  if (!map.hasLayer(targetLayer)) targetLayer.addTo(map);
 }
 
 // markShortLinkFocusReady flips the readiness flag once the user keeps the
@@ -10401,7 +10370,6 @@ function loadMapFromUrl() {
     normalizeBaseLayerName(storedView && storedView.layer) ||
     normalizeBaseLayerName(defaultCfg.layer) ||
     'OpenStreetMap';
-  setBaseLayer(layer);
 
   /* read remaining params */
   const minLat = parseFloat(params.get('minLat'));
@@ -10457,6 +10425,7 @@ function loadMapFromUrl() {
     map.setView([defaultCfg.lat, defaultCfg.lon], defaultCfg.zoom);
   }
 
+  setBaseLayer(layer);
   autoLocateUser();
   if (isTrackView && playParam) {
     maybeAutoplayTrackViewPlayback();
