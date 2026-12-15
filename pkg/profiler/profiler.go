@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
@@ -96,10 +97,20 @@ var latencyBounds = [...]time.Duration{
 // New starts the diagnostic owner. The caller must explicitly enable the public
 // profiler; there is no password or transport restriction on its endpoints.
 func New(version, driver string, db *sql.DB, model ...string) (*Service, error) {
+	return NewInDirectory(version, driver, db, "", model...)
+}
+
+func NewInDirectory(version, driver string, db *sql.DB, dataPath string, model ...string) (*Service, error) {
 	// Use a private, process-specific directory to avoid symlink races or deleting
 	// another Pelora instance's recordings. Windows has no standard /tmp.
 	parent := "/tmp"
 	if runtime.GOOS == "windows" { parent = os.TempDir() }
+	if dataPath != "" {
+		parent = filepath.Join(dataPath, "profiles")
+		if err := os.MkdirAll(parent, 0o700); err != nil {
+			return nil, err
+		}
+	}
 	directory, err := os.MkdirTemp(parent, "pelora-profiler-")
 	if err != nil { return nil, fmt.Errorf("profiler temporary directory: %w", err) }
 	log.Printf("WARNING: Profiler enabled at /profiler/ (public access, no authentication); recordings: %s. Disable --profiler after testing.", directory)

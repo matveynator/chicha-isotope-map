@@ -36,14 +36,21 @@ type message struct {
 	Final, Failed bool
 }
 
-func LocalControl(instance string) (Control, error) {
-	directory, err := os.UserConfigDir()
-	if err != nil {
-		return Control{}, err
+func LocalControl(instance string, dataPaths ...string) (Control, error) {
+	var directory string
+	if len(dataPaths) > 0 {
+		directory = dataPaths[0]
+	}
+	if directory == "" {
+		config, err := os.UserConfigDir()
+		if err != nil {
+			return Control{}, err
+		}
+		directory = filepath.Join(config, "chicha-isotope-map")
 	}
 	fingerprint := sha256.Sum256([]byte(instance))
 	port := 20000 + (int(fingerprint[0])<<8|int(fingerprint[1]))%29000
-	return Control{net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), filepath.Join(directory, "chicha-isotope-map", "sync", fmt.Sprintf("%x.json", fingerprint[:12]))}, nil
+	return Control{net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), filepath.Join(directory, "sync", fmt.Sprintf("%x.json", fingerprint[:12]))}, nil
 }
 
 // Active distinguishes a stopped instance from a live listener with stale or inaccessible credentials.

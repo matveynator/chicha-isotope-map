@@ -4680,7 +4680,7 @@ body, html {
   font-weight: 700;
 }
 
-.map-view-mode-btn[aria-pressed='true'] {
+.map-view-mode-btn[data-target-mode="2D"] {
   border-color: var(--map-ui-accent);
   box-shadow: 0 0 0 2px var(--map-ui-accent-soft), var(--map-ui-shadow);
 }

@@ -45,8 +45,15 @@ func (db *Database) LoadMarkerCards(ctx context.Context, markers []Marker) error
 		return nil
 	}
 	keys := make([]string, len(markers))
+	unique := make([]string, 0, len(markers))
+	seen := make(map[string]struct{}, len(markers))
 	for index, marker := range markers {
-		keys[index] = MarkerCardKey(marker)
+		key := MarkerCardKey(marker)
+		keys[index] = key
+		if _, found := seen[key]; !found {
+			seen[key] = struct{}{}
+			unique = append(unique, key)
+		}
 	}
 	type cardPayloads struct {
 		terrain  string
@@ -54,7 +61,7 @@ func (db *Database) LoadMarkerCards(ctx context.Context, markers []Marker) error
 		altitude *environment.MarkerAltitude
 	}
 	payloads := make(map[string]cardPayloads, len(keys))
-	err := db.readEnvironmentRecords(ctx, []string{MarkerCardTerrainKind, MarkerCardWeatherKind}, keys, WorkloadWebRead, func(kind, key, payload string) {
+	err := db.readEnvironmentRecords(ctx, []string{MarkerCardTerrainKind, MarkerCardWeatherKind}, unique, WorkloadWebRead, func(kind, key, payload string) {
 		card := payloads[key]
 		if kind == MarkerCardWeatherKind {
 			if card.weather == "" {
@@ -109,7 +116,7 @@ type MarkerCardTiming struct {
 // card lookup, so concurrent streams cannot hold all available connections
 // while waiting for a second query.
 func (db *Database) StreamMarkerCards(ctx context.Context, track string, zoom int, bounds Bounds, speeds []SpeedRange, aircraft AircraftSelection, timing ...chan<- MarkerCardTiming) (<-chan Marker, <-chan error) {
-	return db.streamMarkerCards(ctx, track, zoom, bounds, speeds, aircraft, nil, false, timing...)
+	return db.streamMarkerCards(ctx, track, zoom, bounds, speeds, aircraft, nil, false, 0, 0, timing...)
 }
 
 type MarkerCardPosition struct {
@@ -118,16 +125,42 @@ type MarkerCardPosition struct {
 }
 
 func (db *Database) StreamMarkerCardsAfter(ctx context.Context, zoom int, bounds Bounds, speeds []SpeedRange, aircraft AircraftSelection, after MarkerCardPosition, timing ...chan<- MarkerCardTiming) (<-chan Marker, <-chan error) {
-	return db.streamMarkerCards(ctx, "", zoom, bounds, speeds, aircraft, &after, false, timing...)
+	return db.streamMarkerCards(ctx, "", zoom, bounds, speeds, aircraft, &after, false, 0, 0, timing...)
+}
+
+// StreamRegionMarkerCards leaves dates outside the display window in the
+// stream for the summary, while loading cards only for displayed readings.
+func (db *Database) StreamRegionMarkerCards(ctx context.Context, zoom int, bounds Bounds, speeds []SpeedRange, aircraft AircraftSelection, after *MarkerCardPosition, dateFrom, dateTo int64, timing ...chan<- MarkerCardTiming) (<-chan Marker, <-chan error) {
+	return db.streamMarkerCards(ctx, "", zoom, bounds, speeds, aircraft, after, false, dateFrom, dateTo, timing...)
+}
+
+func (db *Database) loadMarkerCardsInWindow(ctx context.Context, page []Marker, dateFrom, dateTo int64) error {
+	if dateFrom == 0 && dateTo == 0 {
+		return db.LoadMarkerCards(ctx, page)
+	}
+	first, last := len(page), len(page)
+	for index, marker := range page {
+		if dateTo != 0 && marker.Date > dateTo {
+			last = index
+			break
+		}
+		if first == len(page) && (dateFrom == 0 || marker.Date >= dateFrom) {
+			first = index
+		}
+	}
+	if first >= last {
+		return nil
+	}
+	return db.LoadMarkerCards(ctx, page[first:last])
 }
 
 // StreamMarkerSummary projects just the fields the legacy date and track
 // summary needs. It does not read or decode measurement cards.
 func (db *Database) StreamMarkerSummary(ctx context.Context, zoom int, bounds Bounds, speeds []SpeedRange, aircraft AircraftSelection) (<-chan Marker, <-chan error) {
-	return db.streamMarkerCards(ctx, "", zoom, bounds, speeds, aircraft, nil, true)
+	return db.streamMarkerCards(ctx, "", zoom, bounds, speeds, aircraft, nil, true, 0, 0)
 }
 
-func (db *Database) streamMarkerCards(ctx context.Context, track string, zoom int, bounds Bounds, speeds []SpeedRange, aircraft AircraftSelection, after *MarkerCardPosition, summary bool, timing ...chan<- MarkerCardTiming) (<-chan Marker, <-chan error) {
+func (db *Database) streamMarkerCards(ctx context.Context, track string, zoom int, bounds Bounds, speeds []SpeedRange, aircraft AircraftSelection, after *MarkerCardPosition, summary bool, dateFrom, dateTo int64, timing ...chan<- MarkerCardTiming) (<-chan Marker, <-chan error) {
 	out := make(chan Marker)
 	failures := make(chan error, 1)
 	go func() {
@@ -182,12 +215,19 @@ func (db *Database) streamMarkerCards(ctx context.Context, track string, zoom in
 				profiler.Stage(ctx, stage, pageStarted, time.Since(pageStarted))
 			}
 			firstPage = false
+			if profiling {
+				counter := "markers/sql-rows-read"
+				if summary {
+					counter = "markers/sql-summary-rows-read"
+				}
+				profiler.Count(ctx, counter, uint64(len(page)))
+			}
 			if err == nil && !summary {
 				if sample == nil {
-					err = db.LoadMarkerCards(ctx, page)
+					err = db.loadMarkerCardsInWindow(ctx, page, dateFrom, dateTo)
 				} else {
 					started := time.Now()
-					err = db.LoadMarkerCards(ctx, page)
+					err = db.loadMarkerCardsInWindow(ctx, page, dateFrom, dateTo)
 					sample.Cards = time.Since(started)
 					select {
 					case timing[0] <- *sample:

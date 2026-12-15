@@ -40,6 +40,27 @@ func resolveServicePaths(port int) (servicePaths, error) {
 	}, nil
 }
 
+func (paths servicePaths) withDataPath(directory string) servicePaths {
+	if directory != "" {
+		paths.data = directory
+		paths.log = filepath.Join(directory, "service.log")
+	}
+	return paths
+}
+
+func serviceStorageArguments(arguments []string, settings Defaults) []string {
+	if settings.DEM != "" {
+		arguments = append(arguments, "-dem", settings.DEM)
+	}
+	if settings.DataPath != "" {
+		arguments = append(arguments, "-path", settings.DataPath)
+	}
+	if settings.DEMPath != "" {
+		arguments = append(arguments, "-dem-path", settings.DEMPath)
+	}
+	return arguments
+}
+
 func installService(platform string, paths servicePaths, settings Defaults) error {
 	if settings.NeedCert && settings.Domain == "" {
 		return errors.New("a domain is required for HTTPS")
@@ -61,6 +82,7 @@ func installService(platform string, paths servicePaths, settings Defaults) erro
 		}
 		settings.ArchivePath = absolute
 	}
+	paths = paths.withDataPath(settings.DataPath)
 	if err := prepareServiceDirectories(paths); err != nil {
 		return err
 	}
@@ -83,7 +105,7 @@ func installService(platform string, paths servicePaths, settings Defaults) erro
 	stored := Defaults{
 		Port: settings.Port, Domain: settings.Domain, DBType: settings.DBType, DBPath: settings.DBPath,
 		DBConn: settings.DBConn, SupportEmail: settings.SupportEmail, SafecastLive: settings.SafecastLive,
-		ArchivePath: settings.ArchivePath, DEM: settings.DEM,
+		ArchivePath: settings.ArchivePath, DEM: settings.DEM, DataPath: settings.DataPath, DEMPath: settings.DEMPath,
 	}
 	encoded, err := json.Marshal(stored)
 	if err != nil {
@@ -93,9 +115,7 @@ func installService(platform string, paths servicePaths, settings Defaults) erro
 		if settings.ImportEnable && settings.ImportTGZURL != "" {
 			importArgs := buildExecArgs(settings.Port, settings.Domain, settings.DBType, settings.DBPath,
 				settings.DBConn, settings.SupportEmail, settings.SafecastLive, settings.ArchivePath, true, settings.ImportTGZURL)
-			if settings.DEM != "" {
-				importArgs = append(importArgs, "-dem", settings.DEM)
-			}
+			importArgs = serviceStorageArguments(importArgs, settings)
 			if err := importBeforeStart(source, paths.data, importArgs); err != nil {
 				return fmt.Errorf("initial archive import: %w", err)
 			}
@@ -181,9 +201,8 @@ func OpenRuntime(port int) ([]string, *os.File, error) {
 	}
 	arguments := buildExecArgs(port, settings.Domain, settings.DBType, settings.DBPath,
 		settings.DBConn, settings.SupportEmail, settings.SafecastLive, settings.ArchivePath, false, "")
-	if settings.DEM != "" {
-		arguments = append(arguments, "-dem", settings.DEM)
-	}
+	arguments = serviceStorageArguments(arguments, settings)
+	paths = paths.withDataPath(settings.DataPath)
 	if err := os.Chdir(paths.data); err != nil {
 		return nil, nil, err
 	}
@@ -225,7 +244,7 @@ func SyncSettings(port int, explicitPort bool) (Defaults, string, bool, error) {
 		}
 		if installed, err := filepath.EvalSymlinks(paths.binary); err == nil && installed == executable {
 			settings, err := readServiceDefaults(paths)
-			return settings, paths.data, true, err
+			return settings, paths.withDataPath(settings.DataPath).data, true, err
 		}
 		candidates = append(candidates, paths)
 	}
@@ -240,5 +259,5 @@ func SyncSettings(port int, explicitPort bool) (Defaults, string, bool, error) {
 		return Defaults{}, "", false, fmt.Errorf("установлено несколько экземпляров на портах %v, выберите --port", ports)
 	}
 	settings, err := readServiceDefaults(candidates[0])
-	return settings, candidates[0].data, true, err
+	return settings, candidates[0].withDataPath(settings.DataPath).data, true, err
 }

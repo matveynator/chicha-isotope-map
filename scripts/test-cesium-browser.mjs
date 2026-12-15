@@ -411,7 +411,20 @@ try {
   assert.equal(await run('typeof Cesium'), 'undefined', 'Aircraft filter enabled 3D');
   const flatZoomBeforeSwitch = await run('map.getZoom()');
   await run('window.pending2DRedraw = doseMarkerCanvasRenderer._redraw.bind(doseMarkerCanvasRenderer)');
-  await run(`document.querySelector('#mapViewModeButton').click()`);
+  async function clickMapViewMode(expectedLabel) {
+    const target = await run(`(() => {
+      const button = document.querySelector('#mapViewModeButton');
+      const bounds = button.getBoundingClientRect();
+      const x = bounds.left + bounds.width / 2;
+      const y = bounds.top + bounds.height / 2;
+      return {x, y, label: button.textContent, hit: button.contains(document.elementFromPoint(x, y))};
+    })()`);
+    assert.equal(target.label, expectedLabel, 'View button labels the target mode');
+    assert.equal(target.hit, true, 'View button is covered');
+    await call('Input.dispatchMouseEvent', {type:'mousePressed', x:target.x, y:target.y, button:'left', clickCount:1});
+    await call('Input.dispatchMouseEvent', {type:'mouseReleased', x:target.x, y:target.y, button:'left', clickCount:1});
+  }
+  await clickMapViewMode('3D');
   await until('window.testCesiumScene && !testCesiumScene.isDestroyed() && !spatialMapSession.surface.hasAttribute("aria-busy")',
     '3D button did not present a frame without moving the map');
   assert.equal(await run('spatialMapSession.view.cameraView().zoom'), flatZoomBeforeSwitch, '3D changed the geographic scale');
@@ -433,7 +446,7 @@ try {
     assert.equal(await run('document.querySelectorAll(".leaflet-tile-pane img,.leaflet-overlay-pane canvas").length'),0);
     assert.equal(await run('map._handlers.filter(handler=>handler.enabled()).length'),0);
   }
-  await run(`document.querySelector('#mapViewModeButton').click()`);
+  await clickMapViewMode('2D');
   await until(`!spatialMapSession && document.querySelector(${JSON.stringify(cesiumCredit)}) === null`, '3D button did not restore Leaflet');
   await call('Fetch.enable', {patterns:[
     {urlPattern:'*/stream_markers?*', requestStage:'Request'},

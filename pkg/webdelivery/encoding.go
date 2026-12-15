@@ -1,6 +1,7 @@
 package webdelivery
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -510,4 +511,44 @@ func (stream *EventStream) stopTimer() {
 	if stream.timer != nil {
 		stream.timer.Stop()
 	}
+}
+
+// SendPreparedMarkers keeps the dynamic SSE envelope in the response's gzip
+// stream and splices in a complete member containing only the marker payload.
+func (stream *EventStream) SendPreparedMarkers(prefix []byte, block PreparedMarkerBlock) error {
+	stream.beginWrite()
+	defer stream.endWrite()
+	const suffix = "}\n\n"
+	if stream.compressed == nil {
+		decoded, err := gzip.NewReader(bytes.NewReader(block.Payload))
+		if err != nil {
+			return err
+		}
+		defer decoded.Close()
+		if _, err := stream.writer.Write(prefix); err != nil {
+			return err
+		}
+		if _, err := io.Copy(stream.writer, io.LimitReader(decoded, int64(block.RawBytes))); err != nil {
+			return err
+		}
+		if _, err := io.WriteString(stream.writer, suffix); err != nil {
+			return err
+		}
+	} else {
+		if _, err := stream.compressed.Write(prefix); err != nil {
+			return err
+		}
+		if err := stream.compressed.Close(); err != nil {
+			return err
+		}
+		if _, err := stream.writer.Write(block.Payload); err != nil {
+			return err
+		}
+		stream.compressed.Reset(stream.writer)
+		if _, err := io.WriteString(stream.compressed, suffix); err != nil {
+			return err
+		}
+	}
+	stream.countBytes(len(prefix) + block.RawBytes + len(suffix))
+	return nil
 }
