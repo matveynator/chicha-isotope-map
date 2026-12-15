@@ -630,8 +630,10 @@ function buildRealtimeIcon(marker, zoomLevel, nowSec) {
 const measureMapStartup = window.peloraProfilerEnabled || new URLSearchParams(location.search).get('perf') === '1';
 
 let profilerChannel = null;
+let profilerVisibilityGeneration = 0;
 if (window.peloraProfilerEnabled && typeof BroadcastChannel !== 'undefined') {
   profilerChannel = new BroadcastChannel('pelora-profiler-v1');
+  document.addEventListener('visibilitychange', () => { profilerVisibilityGeneration++; });
   const pageID = Math.random().toString(36).slice(2);
   const eventLimit = 16000;
   const events = [];
@@ -7716,7 +7718,10 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
   let renderQueueIndex = 0;
   let renderScheduled = false;
   let pendingRenderItems = 0;
-  const viewportStarted = performance.now();
+  const measureViewport = Boolean(window.peloraProfilerEvent);
+  const viewportStarted = measureViewport ? performance.now() : 0;
+  const viewportVisibilityGeneration = profilerVisibilityGeneration;
+  const viewportStartedVisible = measureViewport && !document.hidden;
   let firstVisibleMarkerRendered = false;
   let streamsFinalized = false;
   let foregroundMeasured = false;
@@ -7732,6 +7737,10 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
     return loadToken === markerLoadToken;
   }
 
+  function viewportWasVisible() {
+    return viewportStartedVisible && !document.hidden && viewportVisibilityGeneration === profilerVisibilityGeneration;
+  }
+
   function enqueueMarker(marker, layerName, provisional, replacesCache, requestRegion) {
     if (!isActiveLoad()) {
       return;
@@ -7741,8 +7750,8 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
     if (!firstVisibleMarkerRendered && boundsContainPoint(viewportBounds, marker.lat, marker.lon)) {
       firstVisibleMarkerRendered = true;
       renderQueuedMarker(marker, layerName, provisional, replacesCache, requestRegion);
-      if (window.peloraProfilerEvent) requestAnimationFrame(() => {
-        if (isActiveLoad()) window.peloraProfilerEvent('viewport-first-marker-frame', {
+      if (measureViewport && viewportWasVisible()) requestAnimationFrame(() => {
+        if (isActiveLoad() && viewportWasVisible()) window.peloraProfilerEvent('viewport-first-marker-frame', {
           load: loadToken, elapsedMS: Math.round(performance.now() - viewportStarted)
         });
       });
@@ -7941,9 +7950,16 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
     window.peloraProfilerEvent?.('viewport-queue-complete',{load:loadToken});
     if (!foregroundMeasured) {
       foregroundMeasured = true;
-      window.peloraProfilerEvent?.('viewport-complete', {
-        load: loadToken, elapsedMS: Math.round(performance.now() - viewportStarted)
-      });
+      if (measureViewport) {
+        // Animation frames can wait for a hidden tab to regain visibility.
+        if (viewportWasVisible()) {
+          window.peloraProfilerEvent('viewport-complete', {
+            load: loadToken, elapsedMS: Math.round(performance.now() - viewportStarted)
+          });
+        } else {
+          window.peloraProfilerEvent('viewport-interrupted', {load: loadToken, outcome: 'hidden'});
+        }
+      }
     }
     finishInitialMeasurements();
     const connection = navigator.connection;
