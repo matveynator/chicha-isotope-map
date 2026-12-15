@@ -926,6 +926,33 @@ try {
   assert(Math.max(...approachingZooms) > Math.max(...tiltZooms), 'Moving closer did not request a higher-detail marker layer');
   console.log('Tilt viewport: '+tiltZooms.join(',')+' -> '+approachingZooms.join(',')+'; north edge '+tiltMaxLatitude+'°');
 
+  await run(`(() => {
+    const scene = testCesiumScene;
+    scene.camera.setView({destination: Cesium.Cartesian3.fromDegrees(14.23,49.70,4500),
+      orientation: {heading: 0, pitch: Cesium.Math.toRadians(-26), roll: 0}});
+    scene.camera.moveEnd.raiseEvent();
+  })()`);
+  await until(`testCesiumScene.globe.getHeight(Cesium.Cartographic.fromDegrees(14.23,49.75)) > 1500`,
+    'The mountain fixture did not load from the DEM');
+  const relief = await run(`(() => {
+    const globe = testCesiumScene.globe;
+    const view = spatialMapSession.view;
+    const started = performance.now();
+    const mountain = view.cameraView();
+    const terrainMS = performance.now() - started;
+    const pick = globe.pick;
+    try {
+      globe.pick = () => undefined;
+      const reference = view.cameraView();
+      return {terrainMS, mountain: mountain.details, reference: reference.details};
+    } finally {
+      globe.pick = pick;
+    }
+  })()`);
+  assert(relief.mountain.length && JSON.stringify(relief.mountain) !== JSON.stringify(relief.reference),
+    'Loaded mountain relief did not influence the 3D detail bands');
+  console.log('Mountain viewport: loaded DEM changed the detail bands in ' + relief.terrainMS.toFixed(1) + ' ms');
+
   const prefetchConnection = await call('Page.addScriptToEvaluateOnNewDocument', {source:`
     Object.defineProperty(navigator, 'connection', {value: {rtt: 250, downlink: 10, saveData: false}});
   `});
@@ -966,18 +993,23 @@ try {
   await until(`(${walkingBillboard}) && markerRequestViewportKey === measurementRequestKey() && markerSettledToken === markerLoadToken`,
     'The marker was not ready before rotating');
   await until(`(() => {
-    const {bounds, zoom} = spatialMapSession.viewport;
+    const viewport = spatialMapSession.viewport;
+    const {bounds, zoom} = viewport;
     const visible = snapMarkerCoverage(bounds, zoom);
     const buffer = snapMarkerCoverage(expandBoundsSnapshot(bounds, 0.5, true), zoom);
-    let remaining = buildIncrementalBoundsRegions(visible, buffer);
-    for (const download of markerDownloads.values()) {
-      if (download.state === 'ready' && download.query.layerName === 'ped' &&
-          download.query.zoom === zoom && !download.query.resolution) {
-        remaining = subtractMarkerCoverage(remaining, unwrapMarkerBounds(download.query));
+    const margin = spatialMeasurementMargin(viewport, visible, buffer, mapMeasurementRegions(viewport, visible));
+    if (!margin.some(region => region.raw || region.zoom > zoom)) return false;
+    return margin.every(region => {
+      let remaining = [region.bounds];
+      for (const download of markerDownloads.values()) {
+        if (download.state === 'ready' && download.query.layerName === 'ped' &&
+            download.query.zoom === region.zoom && (download.query.resolution === 'raw') === Boolean(region.raw)) {
+          remaining = subtractMarkerCoverage(remaining, unwrapMarkerBounds(download.query));
+        }
       }
-    }
-    return remaining.length === 0;
-  })()`, '3D did not prefetch the 50 percent margin at the overview level');
+      return remaining.length === 0;
+    });
+  })()`, '3D did not cache the overview and detail margins in advance');
   await run(`window.walkingBillboardBeforeTurn = testGroundBillboards.get('walking')`);
   const oppositePose = tiltPose.slice(0, 6);
   oppositePose[3] = (oppositePose[3] + 180) % 360;
@@ -992,12 +1024,29 @@ try {
   await until(`(${terrainFocus}) && (${walkingBillboard}) &&
     markerRequestViewportKey === measurementRequestKey() && markerSettledToken === markerLoadToken`,
     'Rotating back did not restore the cached marker');
-  const turnBackTraffic = await stopMarkerTraffic();
-  assert.equal(turnBackTraffic.repeated, 0, 'Rotating back downloaded measurements already received by the browser');
   assert(await run(`testGroundBillboards.get('walking') === walkingBillboardBeforeTurn`),
     'Rotating back recreated the existing Cesium marker');
-  console.log('3D margin: all four sides cached; turning back reused the marker, ' +
-    (markerHTTPRequests - requestsBeforeTurnBack) + ' requests and ' + turnBackTraffic.received + ' measurements received');
+  const revolutionRequests = [];
+  for (let revolution = 0; revolution < 2; revolution++) {
+    const requestsBeforeRevolution = markerHTTPRequests;
+    for (const headingOffset of [90, 180, 270, 360]) {
+      const direction = tiltPose.slice(0, 6);
+      direction[3] = (direction[3] + headingOffset) % 360;
+      const previousLoad = await run('markerLoadToken');
+      await run(headingOffset === 360 ? lookAtCloseTerrain :
+        `spatialMapSession.view.restoreCamera(${JSON.stringify(direction)}); testCesiumScene.camera.moveEnd.raiseEvent()`);
+      await until(`markerLoadToken > ${previousLoad} && markerSettledToken === markerLoadToken`,
+        'The rotated viewport did not settle');
+    }
+    await until(`(${walkingBillboard}) && testGroundBillboards.get('walking') === walkingBillboardBeforeTurn`,
+      'A full revolution lost or recreated the cached Cesium marker');
+    revolutionRequests.push(markerHTTPRequests - requestsBeforeRevolution);
+  }
+  const turnBackTraffic = await stopMarkerTraffic();
+  assert.equal(turnBackTraffic.repeated, 0, 'Repeated turns downloaded measurements already received by the browser');
+  console.log('3D rotation: overview and detail margins cached, two full revolutions kept the same marker; ' +
+    revolutionRequests.join(' then ') + ' requests per revolution, ' +
+    (markerHTTPRequests - requestsBeforeTurnBack) + ' total, ' + turnBackTraffic.received + ' measurements received');
   await run("document.querySelector('.leaflet-control-zoom-out').click()");
   await until(`spatialMapSession.view.cameraState()[2] > ${tiltPose[2]} + 15 &&
     markerRequestViewportKey === measurementRequestKey() && markerSettledToken === markerLoadToken`,

@@ -206,8 +206,11 @@ func writeCesiumBrowserDEM(t *testing.T, directory string) {
 	}
 	samples := make([]byte, 1201*1201*2)
 	for index := range 1201 * 1201 {
-		height := uint16(480 + index%1201/8) // Sample elevations are between 480 and 630 metres.
-		binary.BigEndian.PutUint16(samples[2*index:], height)
+		row, column := index/1201, index%1201
+		ridgeNorth := max(0, 130-max(row-300, 300-row))
+		ridgeEast := max(0, 140-max(column-276, 276-column))
+		height := 480 + column/8 + ridgeNorth*ridgeEast/10
+		binary.BigEndian.PutUint16(samples[2*index:], uint16(height))
 	}
 	if _, err := tile.Write(samples); err != nil {
 		t.Fatal(err)
