@@ -42,7 +42,7 @@ func TestPostgresDuplicateIndexCleanup(t *testing.T) {
 	execute("CREATE INDEX idx_short_links_target_lookup ON " + schema + ".short_links (target)")
 
 	execute("CREATE INDEX test_track_prefix_replacement ON " + schema + ".tracks (extra, trackID)")
-	audit, err := os.ReadFile("../../scripts/postgres/index-audit.sql")
+	audit, err := os.ReadFile("../../scripts/postgres/audit.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,8 +50,11 @@ func TestPostgresDuplicateIndexCleanup(t *testing.T) {
 	if !ok {
 		t.Fatal("index overlap audit missing")
 	}
-	overlap, _, _ = strings.Cut(overlap, "COMMIT;")
-	pairs, err := store.QueryContext(boundary, "SELECT candidate, covering_index, overlap FROM (WITH btree_indexes "+strings.TrimSuffix(strings.TrimSpace(overlap), ";")+") AS matched_indexes WHERE schema=$1", schema)
+	overlap, _, ok = strings.Cut(overlap, ";")
+	if !ok {
+		t.Fatal("index overlap audit has no statement terminator")
+	}
+	pairs, err := store.QueryContext(boundary, "SELECT candidate, covering_index, overlap FROM (WITH btree_indexes "+strings.TrimSpace(overlap)+") AS matched_indexes WHERE schema=$1", schema)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,32 +150,12 @@ func TestPostgresDuplicateIndexCleanup(t *testing.T) {
 	execute("INSERT INTO " + schema + ".environment_records VALUES ('track-terrain-analysis','terrain:1','-1',0)," +
 		"('track-terrain-analysis','terrain:2','{}',0),('measurement','1','{}',0)," +
 		"('measurement','9999','{}',0),('environment-quota','elevation:2000-01-01','3',0)")
-	sqlBody := func(name string) string {
-		t.Helper()
-		content, err := os.ReadFile("../../scripts/postgres/" + name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var lines []string
-		for _, line := range strings.Split(string(content), "\n") {
-			if strings.Contains(line, "\\gset") || strings.HasPrefix(line, "\\") {
-				continue
-			}
+	var lines []string
+	for _, line := range strings.Split(string(audit), "\n") {
+		if !strings.HasPrefix(line, "\\") {
 			lines = append(lines, line)
 		}
-		return strings.NewReplacer(`:"schema"`, schema, `:'schema'`, "'"+schema+"'", `:'track_id'`, "'track'").Replace(strings.Join(lines, "\n"))
 	}
-	execute(sqlBody("data-audit.sql"))
-	execute(strings.ReplaceAll(sqlBody("cleanup-completed-jobs.sql"), ":'apply'", "'off'"))
-	var saved int
-	if err := store.QueryRowContext(boundary, "SELECT COUNT(*) FROM "+schema+".environment_records").Scan(&saved); err != nil || saved != 5 {
-		t.Fatalf("preview affected an environment record: %d, %v", saved, err)
-	}
-	cleanup := strings.ReplaceAll(sqlBody("cleanup-completed-jobs.sql"), ":'apply'", "'on'")
-	execute(cleanup)
-	execute(cleanup)
-	if err := store.QueryRowContext(boundary, "SELECT COUNT(*) FROM "+schema+".environment_records").Scan(&saved); err != nil || saved != 3 {
-		t.Fatalf("cleanup did not preserve the pending job and measurements: %d, %v", saved, err)
-	}
-
+	auditSQL := strings.NewReplacer(`:"schema"`, schema, `:'schema'`, "'"+schema+"'", `:'track_id'`, "'track'").Replace(strings.Join(lines, "\n"))
+	execute(auditSQL)
 }

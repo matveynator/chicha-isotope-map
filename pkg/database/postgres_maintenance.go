@@ -56,8 +56,8 @@ SELECT NOT pg_catalog.pg_is_in_recovery() AND current_setting('transaction_read_
 		return nil
 	}
 	if _, err := connection.ExecContext(boundary, `
-SELECT pg_catalog.set_config('lock_timeout', '5s', false),
-       pg_catalog.set_config('statement_timeout', '60s', false)
+SELECT pg_catalog.set_config('lock_timeout', '60s', false),
+       pg_catalog.set_config('statement_timeout', '5min', false)
 `); err != nil {
 		return err
 	}
@@ -92,6 +92,7 @@ SELECT pg_catalog.pg_try_advisory_lock(19380714, pg_catalog.hashtext(current_sch
 			logf("PostgreSQL maintenance kept index %s: no equivalent index backing an active constraint", duplicate.index)
 			continue
 		}
+		logf("PostgreSQL maintenance dropping duplicate index %s concurrently", duplicate.index)
 		if _, err := connection.ExecContext(boundary, statement.String); err != nil {
 			return fmt.Errorf("drop duplicate index %s: %w", duplicate.index, err)
 		}
@@ -156,6 +157,15 @@ SELECT EXISTS (SELECT 1 FROM maintenance_state WHERE task = $1 AND status = 'don
 		return false, err
 	}
 	defer transaction.Rollback()
+
+	// ALTER TABLE uses a relation lock, so keep its wait shorter than the
+	// concurrent drop, which can wait for transactions already using the index.
+	if _, err := transaction.ExecContext(boundary, `
+SELECT pg_catalog.set_config('lock_timeout', '5s', true),
+       pg_catalog.set_config('statement_timeout', '60s', true)
+`); err != nil {
+		return false, err
+	}
 
 	settings := []struct {
 		table, vacuumScale, analyzeScale  string

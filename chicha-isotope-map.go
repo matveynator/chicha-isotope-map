@@ -11227,6 +11227,23 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 	if ready != nil {
 		ready()
 	}
+	// Start database maintenance before entering the desktop event loop.
+	ctxIdx, cancelIdx := context.WithCancel(context.Background())
+	defer cancelIdx()
+	indexDone := db.EnsureIndexesAsync(ctxIdx, dbCfg, log.Printf)
+	markerZoomRebuildDone := make(chan struct{})
+	go func() {
+		defer close(markerZoomRebuildDone)
+		if indexDone != nil {
+			<-indexDone
+		}
+		if dbCfg.DBType == "pgx" && !*rebuildPostgresMarkerZoom {
+			return
+		}
+		rebuildDone := startMarkerZoomRebuildAsync(ctxIdx, db, dbCfg.DBType, log.Printf)
+		<-rebuildDone
+	}()
+
 	desktopFallbackActive := false
 	if *desktopMode {
 		address := fmt.Sprintf("127.0.0.1:%d", *port)
@@ -11243,26 +11260,6 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 			return
 		}
 	}
-	// асинхронные индексы в бд без блокирования основного процесса начало
-	ctxIdx, cancelIdx := context.WithCancel(context.Background())
-	defer cancelIdx()
-	// Запуск асинхронной индексации с прогрессом
-	indexDone := db.EnsureIndexesAsync(ctxIdx, dbCfg, func(format string, args ...any) {
-		log.Printf(format, args...)
-	})
-	markerZoomRebuildDone := make(chan struct{})
-	go func() {
-		defer close(markerZoomRebuildDone)
-		if indexDone != nil {
-			<-indexDone
-		}
-		if dbCfg.DBType == "pgx" && !*rebuildPostgresMarkerZoom {
-			return
-		}
-		rebuildDone := startMarkerZoomRebuildAsync(ctxIdx, db, dbCfg.DBType, log.Printf)
-		<-rebuildDone
-	}()
-	// асинхронные индексы в бд без блокирования основного процесса конец
 
 	// The native service manager and an interactive process use the same shutdown path.
 	stopSignals := make(chan os.Signal, 1)
