@@ -613,6 +613,10 @@ func (db *Database) EnsureIndexesAsync(ctx context.Context, cfg Config, logf fun
 	worker := func() {
 		logf("⏳ background index build scheduled (engine=%s). Listeners are up; pages may be slower until indexes are ready.", cfg.DBType)
 
+		if normalizeDBType(cfg.DBType) == "pgx" {
+			db.migratePostgresMaintenance(ctx, logf)
+		}
+
 		if err := db.backfillTracksTable(ctx, cfg.DBType, logf); err != nil {
 			logf("❌ track registry backfill failed: %v", err)
 		}

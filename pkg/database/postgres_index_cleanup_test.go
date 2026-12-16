@@ -6,6 +6,9 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 func TestPostgresDuplicateIndexCleanup(t *testing.T) {
@@ -74,42 +77,44 @@ func TestPostgresDuplicateIndexCleanup(t *testing.T) {
 		"CONSTRAINT markers_unique UNIQUE (trackid,zoom,date))")
 	execute("CREATE UNIQUE INDEX idx_markers_unique ON " + schema + ".markers (trackid,zoom,date)")
 
-	script, err := os.ReadFile("../../scripts/postgres/drop-duplicate-indexes.sql")
+	config, err := pgx.ParseConfig(connection)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, selected, ok := strings.Cut(string(script), "SELECT format")
-	if !ok {
-		t.Fatal("drop query missing")
-	}
-	selected, _, _ = strings.Cut(selected, "\\gexec")
-	selected = "SELECT format" + strings.ReplaceAll(selected, ":'schema'", "$1")
-	rows, err := store.QueryContext(boundary, selected, schema)
-	if err != nil {
+	config.RuntimeParams["search_path"] = schema
+	migrationStore := stdlib.OpenDB(*config)
+	defer migrationStore.Close()
+	migrationStore.SetMaxOpenConns(1)
+	migration := &Database{DB: migrationStore, Driver: "pgx"}
+
+	execute("CREATE TABLE " + schema + ".environment_records (kind text, record_key text, payload text, version bigint, PRIMARY KEY (kind,record_key))")
+	execute("CREATE TABLE " + schema + ".realtime_measurements (id bigint PRIMARY KEY)")
+	execute("CREATE TABLE " + schema + ".maintenance_state (task text PRIMARY KEY, status text,updated_at bigint, message text)")
+	var originalTimeout string
+	if err := migrationStore.QueryRowContext(boundary, "SHOW statement_timeout").Scan(&originalTimeout); err != nil {
 		t.Fatal(err)
 	}
-	var drops []string
-	for rows.Next() {
-		var statement string
-		if err := rows.Scan(&statement); err != nil {
-			rows.Close()
+	if err := migration.runPostgresMaintenance(boundary, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	indexExists := func(name string) bool {
+		t.Helper()
+		var exists bool
+		if err := store.QueryRowContext(boundary, "SELECT to_regclass($1) IS NOT NULL", schema+"."+name).Scan(&exists); err != nil {
 			t.Fatal(err)
 		}
-		drops = append(drops, statement)
+		return exists
 	}
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
+	if indexExists("idx_markers_unique") || indexExists("idx_short_links_target_lookup") ||
+		!indexExists("markers_unique") || !indexExists("idx_tracks_trackid") {
+		t.Fatal("automatic migration did not distinguish exact duplicates from a different index")
 	}
-	rows.Close()
-	expected := []string{
-		"DROP INDEX CONCURRENTLY IF EXISTS " + schema + ".idx_markers_unique",
-		"DROP INDEX CONCURRENTLY IF EXISTS " + schema + ".idx_short_links_target_lookup",
+	var timeout, status string
+	if err := migrationStore.QueryRowContext(boundary, "SHOW statement_timeout").Scan(&timeout); err != nil || timeout != originalTimeout {
+		t.Fatalf("migration session setting leaked to the pool: %q, %v", timeout, err)
 	}
-	if strings.Join(drops, "\n") != strings.Join(expected, "\n") {
-		t.Fatalf("drops = %v, want %v", drops, expected)
-	}
-	for _, statement := range drops {
-		execute(statement)
+	if err := migrationStore.QueryRowContext(boundary, "SELECT status FROM maintenance_state WHERE task=$1", postgresAutovacuumMigration).Scan(&status); err != nil || status != "done" {
+		t.Fatalf("autovacuum migration state: %q, %v", status, err)
 	}
 	execute("INSERT INTO " + schema + ".markers VALUES (1,'track',0,100), (2,'track',0,100) ON CONFLICT ON CONSTRAINT markers_unique DO NOTHING")
 	var measurementCount int
@@ -122,18 +127,22 @@ func TestPostgresDuplicateIndexCleanup(t *testing.T) {
 	}
 	execute("DROP INDEX " + schema + ".idx_tracks_trackid")
 	execute("CREATE INDEX idx_tracks_trackid ON " + schema + ".tracks (trackID)")
-	var statement string
-	if err := store.QueryRowContext(boundary, selected, schema).Scan(&statement); err != nil {
+	execute("ALTER TABLE " + schema + ".markers SET (autovacuum_vacuum_scale_factor=0.005)")
+	if err := migration.runPostgresMaintenance(boundary, t.Logf); err != nil {
 		t.Fatal(err)
 	}
-	if statement != "DROP INDEX CONCURRENTLY IF EXISTS "+schema+".idx_tracks_trackid" {
-		t.Fatalf("unexpected statement %s", statement)
+	if indexExists("idx_tracks_trackid") {
+		t.Fatal("migration did not remove the tracks duplicate after replacement was available")
 	}
-	execute(statement)
-	execute("CREATE TABLE " + schema + ".environment_records (kind text, record_key text, payload text, version bigint, PRIMARY KEY (kind,record_key))")
-	execute("CREATE TABLE " + schema + ".realtime_measurements (id bigint PRIMARY KEY)")
+	if err := migration.runPostgresMaintenance(boundary, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	var options string
+	if err := store.QueryRowContext(boundary, "SELECT reloptions::text FROM pg_class WHERE oid=to_regclass($1)", schema+".markers").Scan(&options); err != nil ||
+		!strings.Contains(options, "autovacuum_vacuum_scale_factor=0.005") {
+		t.Fatalf("restart overrode operator settings: %q, %v", options, err)
+	}
 	execute("CREATE TABLE " + schema + ".import_history (source text, source_id text, track_id text, status text)")
-	execute("CREATE TABLE " + schema + ".maintenance_state (task text, status text,updated_at bigint)")
 	execute("ALTER TABLE " + schema + ".markers ADD COLUMN lat float8, ADD COLUMN lon float8, ADD COLUMN doserate float8, ADD COLUMN countrate float8, ADD COLUMN speed float8")
 	execute("INSERT INTO " + schema + ".environment_records VALUES ('track-terrain-analysis','terrain:1','-1',0)," +
 		"('track-terrain-analysis','terrain:2','{}',0),('measurement','1','{}',0)," +
@@ -154,7 +163,6 @@ func TestPostgresDuplicateIndexCleanup(t *testing.T) {
 		return strings.NewReplacer(`:"schema"`, schema, `:'schema'`, "'"+schema+"'", `:'track_id'`, "'track'").Replace(strings.Join(lines, "\n"))
 	}
 	execute(sqlBody("data-audit.sql"))
-	execute(sqlBody("tune-autovacuum.sql"))
 	execute(strings.ReplaceAll(sqlBody("cleanup-completed-jobs.sql"), ":'apply'", "'off'"))
 	var saved int
 	if err := store.QueryRowContext(boundary, "SELECT COUNT(*) FROM "+schema+".environment_records").Scan(&saved); err != nil || saved != 5 {
