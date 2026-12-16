@@ -126,6 +126,35 @@ try {
       return recordedTraffic;
     };
   }
+  const measureGPUUploads = process.env.PELORA_BENCH_GPU === '1';
+  if (measureGPUUploads) {
+    await call('Page.addScriptToEvaluateOnNewDocument', {source:`
+      window.testGPUUploads = {calls:0, bytes:0, bufferAllocationBytes:0, submissionMS:0};
+      for (const contextType of [window.WebGLRenderingContext, window.WebGL2RenderingContext]) {
+        if (!contextType) continue;
+        for (const method of ['bufferData', 'bufferSubData']) {
+          if (!Object.hasOwn(contextType.prototype, method)) continue;
+          const original = contextType.prototype[method];
+          contextType.prototype[method] = function(...args) {
+            const started = performance.now();
+            const result = original.apply(this, args);
+            const counters = window.testGPUUploads;
+            counters.calls++;
+            counters.submissionMS += performance.now() - started;
+            const source = args[method === 'bufferData' ? 1 : 2];
+            if (typeof source === 'number') {
+              counters.bufferAllocationBytes += source;
+            } else if (source) {
+              const offset = args[3] || 0;
+              const elementBytes = source.BYTES_PER_ELEMENT || 1;
+              counters.bytes += args[4] ? args[4] * elementBytes : source.byteLength - offset * elementBytes;
+            }
+            return result;
+          };
+        }
+      }
+    `});
+  }
   const repeats = Number(process.env.PELORA_BENCH_REPEATS || 0);
   await call('Page.addScriptToEvaluateOnNewDocument',{source:`
     document.addEventListener('load', function(event) {
@@ -1073,6 +1102,9 @@ try {
   console.log('Close 2D → tilted 3D → 2D: marker retained, camera return was ' + roundTripDistance.toFixed(2) + ' m');
 
   assert(!errors.length && !failed.length, JSON.stringify({errors,failed}));
+  if (measureGPUUploads) {
+    console.log(JSON.stringify({gpuBufferUploads: await run('window.testGPUUploads')}));
+  }
   console.log('Cesium full page: all filter combinations, 3D terrain, airborne and orbital-height primitives passed');
   }
 } finally {

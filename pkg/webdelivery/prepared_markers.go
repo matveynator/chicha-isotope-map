@@ -60,6 +60,7 @@ type PreparedMarkerCache struct {
 	release   chan string
 	lookup    chan preparedMarkerMemoryRequest
 	remember  chan preparedMarkerMemoryEntry
+	stats     chan chan PreparedMarkerCacheStats
 }
 
 func NewPreparedMarkerCache(directory string, budget int64, stop <-chan struct{}) *PreparedMarkerCache {
@@ -71,6 +72,7 @@ func NewPreparedMarkerCache(directory string, budget int64, stop <-chan struct{}
 		release:   make(chan string),
 		lookup:    make(chan preparedMarkerMemoryRequest),
 		remember:  make(chan preparedMarkerMemoryEntry),
+		stats:     make(chan chan PreparedMarkerCacheStats),
 	}
 	go cache.run()
 	go cache.pruneLegacyDisk()
@@ -82,11 +84,19 @@ func (cache *PreparedMarkerCache) run() {
 	memory := make(map[string]*list.Element)
 	lru := list.New()
 	var memoryBytes int64
+	var evictions uint64
 	evict := func(element *list.Element) {
 		entry := element.Value.(preparedMarkerMemoryEntry)
 		memoryBytes -= entry.allocated
 		delete(memory, entry.key)
 		lru.Remove(element)
+	}
+	reservation := cache.buildReservation()
+	trim := func() {
+		for memoryBytes+int64(len(pending))*reservation > cache.budget || lru.Len() > 16384 {
+			evict(lru.Back())
+			evictions++
+		}
 	}
 	for {
 		select {
@@ -95,6 +105,8 @@ func (cache *PreparedMarkerCache) run() {
 				close(fence)
 			}
 			return
+		case reply := <-cache.stats:
+			reply <- PreparedMarkerCacheStats{cache.budget, memoryBytes, int64(len(pending)) * reservation, lru.Len(), evictions}
 		case request := <-cache.lookup:
 			if element := memory[request.key]; element != nil {
 				lru.MoveToFront(element)
@@ -111,9 +123,7 @@ func (cache *PreparedMarkerCache) run() {
 			}
 			memory[entry.key] = lru.PushFront(entry)
 			memoryBytes += entry.allocated
-			for memoryBytes > cache.budget || lru.Len() > 16384 {
-				evict(lru.Back())
-			}
+			trim()
 		case request := <-cache.request:
 			if existing := pending[request.key]; existing != nil {
 				request.fence <- existing
@@ -122,6 +132,7 @@ func (cache *PreparedMarkerCache) run() {
 				close(request.fence)
 			} else {
 				pending[request.key] = make(chan struct{})
+				trim()
 				request.fence <- nil
 			}
 		case key := <-cache.release:
@@ -154,6 +165,43 @@ func (cache *PreparedMarkerCache) Claim(key string, stop <-chan struct{}) (<-cha
 		case cache.release <- key:
 		case <-cache.stop:
 		}
+	}
+}
+
+type PreparedMarkerCacheStats struct {
+	Budget, Bytes, Reserved int64
+	Entries                 int
+	Evictions               uint64
+}
+
+func (cache *PreparedMarkerCache) Enabled() bool { return cache.budget > 0 }
+
+func (cache *PreparedMarkerCache) Stats() PreparedMarkerCacheStats {
+	reply := make(chan PreparedMarkerCacheStats, 1)
+	select {
+	case cache.stats <- reply:
+		return <-reply
+	case <-cache.stop:
+		return PreparedMarkerCacheStats{}
+	}
+}
+
+func (cache *PreparedMarkerCache) LookupMetadata(key string) string {
+	if cache.budget == 0 {
+		return ""
+	}
+	reply := make(chan string, 1)
+	select {
+	case cache.lookup <- preparedMarkerMemoryRequest{key: "summary:" + key, reply: reply}:
+		return <-reply
+	case <-cache.stop:
+		return ""
+	}
+}
+
+func (cache *PreparedMarkerCache) StoreMetadata(key, summary string) {
+	if cache.budget != 0 {
+		cache.rememberEntry(preparedMarkerMemoryEntry{key: "summary:" + key, packageBytes: summary, allocated: int64(len(summary) + len(key) + 128)})
 	}
 }
 
@@ -237,17 +285,23 @@ func (cache *PreparedMarkerCache) Remove(key string, reader *PreparedMarkerReade
 
 type PreparedMarkerWriter struct {
 	contents strings.Builder
+	limit    int
+}
+
+// Reserve for builder capacity as well as payload before admitting a build.
+func (cache *PreparedMarkerCache) buildReservation() int64 {
+	return min(cache.budget/8, 2*preparedMarkerLimit)
 }
 
 func (cache *PreparedMarkerCache) Create() *PreparedMarkerWriter {
 	if cache.budget <= 0 {
 		return nil
 	}
-	return &PreparedMarkerWriter{}
+	return &PreparedMarkerWriter{limit: int(min(cache.buildReservation()/2, preparedMarkerLimit))}
 }
 
 func (writer *PreparedMarkerWriter) Add(kind byte, date, id int64, source string) error {
-	if len(source) > 4<<20 || writer.contents.Len()+preparedMarkerHeader+len(source) > preparedMarkerLimit {
+	if len(source) > 4<<20 || writer.contents.Len()+preparedMarkerHeader+len(source) > writer.limit {
 		return errors.New("prepared marker package exceeds limit")
 	}
 	var header [preparedMarkerHeader]byte

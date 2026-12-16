@@ -134,6 +134,9 @@ jobs:
           go build -tags netgo,osusergo \
                    -ldflags "-s -w -X main.CompileVersion=$VERSION -X github.com/matveynator/chicha-isotope-map/pkg/profiler.BuildRevision=$GITHUB_SHA" \
                    -o "dist/${BIN}"
+          if [[ "$GOOS" == linux && "$GOARCH" == amd64 && "$(uname -m)" == x86_64 ]]; then
+            test "$(dist/${BIN} --build-revision)" = "$GITHUB_SHA"
+          fi
       - name: Build (Windows)
         if: runner.os == 'Windows'
         shell: pwsh

@@ -111,11 +111,13 @@ var domain = flag.String("domain", "", "Serve HTTPS on 80/443 via Let's Encrypt 
 var dbType = flag.String("db-type", "sqlite", "Database driver: chai, sqlite, pgx (PostgreSQL), or clickhouse")
 var storagePath = flag.String("path", "", "Root directory for application data.")
 var markerCacheMiB = flag.Int("marker-cache-mib", 512, "RAM budget in MiB for prepared marker packages (0–2048).")
+var rebuildPostgresMarkerZoom = flag.Bool("rebuild-postgres-marker-zoom", false, "Explicitly run the legacy PostgreSQL zoom-layer rebuild")
 var demPath = flag.String("dem-path", "", "Root directory for DEM files, with a subdirectory per model.")
 var dbPath = flag.String("db-path", "", "Filesystem path for chai/sqlite databases; defaults to the working directory.")
 var dbConn = flag.String("db-conn", "", "Connection URI for network databases.\n  PostgreSQL: postgres://user:pass@host:5432/<database>?sslmode=verify-full\n  ClickHouse: clickhouse://user:pass@host:9000/<database>?secure=true")
 var port = flag.Int("port", 8765, "Port for running the HTTP server when not using -domain.")
 var version = flag.Bool("version", false, "Show the application version")
+var buildRevision = flag.Bool("build-revision", false, "Print the source Git revision of this binary")
 var profilerEnabled = flag.Bool("profiler", false, "Enable the public web performance profiler (no authentication; temporary diagnostics only)")
 var defaultLat = flag.Float64("default-lat", 44.08832, "Default map latitude")
 var defaultLon = flag.Float64("default-lon", 42.97577, "Default map longitude")
@@ -1626,17 +1628,32 @@ func fastMergeMarkersByZoom(markers []database.Marker, zoom int, radiusPx float6
 	return out
 }
 
+type markerStrength struct {
+	dose  float64
+	date  int64
+	track string
+	id    int64
+}
+
+func strengthOf(marker database.Marker) markerStrength {
+	return markerStrength{marker.DoseRate, marker.Date, marker.TrackID, marker.ID}
+}
+
+func (candidate markerStrength) wins(current markerStrength) bool {
+	if candidate.dose != current.dose {
+		return candidate.dose > current.dose
+	}
+	if candidate.date != current.date {
+		return candidate.date > current.date
+	}
+	if candidate.track != current.track {
+		return candidate.track < current.track
+	}
+	return candidate.id < current.id
+}
+
 func markerDoseWinner(candidate, current database.Marker) bool {
-	if candidate.DoseRate != current.DoseRate {
-		return candidate.DoseRate > current.DoseRate
-	}
-	if candidate.Date != current.Date {
-		return candidate.Date > current.Date
-	}
-	if candidate.TrackID != current.TrackID {
-		return candidate.TrackID < current.TrackID
-	}
-	return candidate.ID < current.ID
+	return strengthOf(candidate).wins(strengthOf(current))
 }
 
 // mergeMarkersByZoom “сливает” (усредняет) маркеры, которые пересекаются в пиксельных координатах
@@ -2090,11 +2107,7 @@ func rebuildMarkerZoomAggregates(ctx context.Context, db *database.Database, dbT
 			continue
 		}
 		aggregates := precomputeMarkersForAllZoomLevels(rawMarkers)
-		if err := db.DeleteTrackZoomAggregates(ctx, summary.TrackID, dbType); err != nil {
-			_ = db.SetMaintenanceState(ctx, dbType, markerZoomRebuildMaintenanceTask, "failed", err.Error())
-			return err
-		}
-		if err := db.InsertMarkersBulk(ctx, nil, aggregates, dbType, 1000, nil, database.WorkloadGeneral); err != nil {
+		if err := db.ReplaceTrackLayers(ctx, summary.TrackID, rawMarkers, nil, aggregates); err != nil {
 			_ = db.SetMaintenanceState(ctx, dbType, markerZoomRebuildMaintenanceTask, "failed", err.Error())
 			return err
 		}
@@ -8228,7 +8241,7 @@ func markerRevisionHandler(store *database.Database) http.HandlerFunc {
 
 // A revision covers the streamed measurements, card projections and cell
 // winners. Confirm it again before publishing a completed region.
-func writeVersionedMarkerRegion(store *database.Database, request *http.Request, geoid markerGeoid, secret []byte, cache *webdelivery.PreparedMarkerCache, emit func(event, data, cursor string) error, emitPrepared func(block webdelivery.PreparedMarkerBlock, cursor string) error) bool {
+func writeVersionedMarkerRegion(store *database.Database, request *http.Request, geoid markerGeoid, secret []byte, cache *webdelivery.PreparedMarkerCache, cards *database.MarkerCardCache, emit func(event, data, cursor string) error, emitPrepared func(block webdelivery.PreparedMarkerBlock, cursor string) error) bool {
 	boundary, cancel := context.WithCancel(request.Context())
 	defer cancel()
 	query := request.URL.Query()
@@ -8289,107 +8302,6 @@ func writeVersionedMarkerRegion(store *database.Database, request *http.Request,
 	sign := func(date, id int64) string {
 		return signMarkerRegionCursor(secret, markerRegionCursor{Scope: scope, Revision: revision, Date: date, ID: id})
 	}
-	var prepared *webdelivery.PreparedMarkerWriter
-	var preparedKey string
-	if cache != nil && emitPrepared != nil {
-		digest := sha256.Sum256([]byte("pelora-marker-blocks-v1:" + revision + ":" + scope))
-		preparedKey = fmt.Sprintf("%x", digest)
-		replay := func() bool {
-			file, err := cache.Open(preparedKey)
-			if err != nil {
-				return false
-			}
-			defer file.Close()
-			replayed, replayErr := replayPreparedRegion(boundary.Done(), file, after, emit, emitPrepared, sign)
-			if replayErr != nil {
-				if !errors.Is(replayErr, errPreparedMarkerDelivery) {
-					cache.Remove(preparedKey, file)
-					profiler.Count(boundary, "markers/prepared-invalid", 1)
-				}
-				if replayed && !errors.Is(replayErr, errPreparedMarkerDelivery) {
-					_ = emit("done", "error", "")
-				}
-				return replayed
-			}
-			if !replayed {
-				return false
-			}
-			current, supported, err := readRevision()
-			if err != nil || !supported || markerHistoryTag(current, current.Region) != revision {
-				_ = emit("done", "reset", "")
-				return true
-			}
-			if file.InMemory() {
-				profiler.Count(boundary, "markers/prepared-memory-hits", 1)
-			} else {
-				profiler.Count(boundary, "markers/prepared-disk-hits", 1)
-				cache.Remember(preparedKey, file)
-			}
-			_ = emit("done", "end", "")
-			return true
-		}
-		for {
-			if replay() {
-				return true
-			}
-			if after != nil {
-				break
-			}
-			wait, release := cache.Claim(preparedKey, boundary.Done())
-			if release != nil {
-				defer release()
-				// Publication may have completed between the read and the claim.
-				if replay() {
-					return true
-				}
-				prepared = cache.Create()
-				break
-			}
-			if wait == nil {
-				break
-			}
-			queuedAt := time.Now()
-			select {
-			case <-wait:
-				profiler.Stage(boundary, "markers/prepared-queue", queuedAt, time.Since(queuedAt))
-				if replay() {
-					return true
-				}
-			case <-boundary.Done():
-				return true
-			}
-			break
-		}
-		profiler.Count(boundary, "markers/prepared-misses", 1)
-	}
-	summaryRecorded := false
-	var position database.MarkerCardPosition
-	recordingEmit := func(event, payload, cursor string) error {
-		if err := emit(event, payload, cursor); err != nil {
-			return err
-		}
-		if prepared != nil {
-			var err error
-			switch event {
-			case "":
-				err = prepared.Add(webdelivery.PreparedMarker, position.Date, position.ID, payload)
-			case "markers":
-				err = prepared.Add(webdelivery.PreparedMarkers, position.Date, position.ID, payload)
-			case "meta":
-				err = prepared.Add(webdelivery.PreparedSummary, 0, 0, payload)
-				summaryRecorded = err == nil
-			}
-			if err != nil {
-				prepared = nil
-			}
-		}
-		return nil
-	}
-	transfer := webdelivery.NewKeysetRegionStream(boundary, recordingEmit, func(date, id int64) string {
-		position = database.MarkerCardPosition{Date: date, ID: id}
-		return sign(date, id)
-	})
-	defer transfer.Stop()
 	zoom := parseMarkerStreamZoom(query.Get("zoom"))
 	stagePrefix := "markers/"
 	ranges, aircraft := markerSpeedSelection(query.Get("speeds"))
@@ -8408,9 +8320,166 @@ func writeVersionedMarkerRegion(store *database.Database, request *http.Request,
 	dateFrom, _ := strconv.ParseInt(query.Get("dateFrom"), 10, 64)
 	dateTo, _ := strconv.ParseInt(query.Get("dateTo"), 10, 64)
 	visibleBounds := parseMarkerStreamVisibleBounds(query)
-	var markers <-chan database.Marker
-	var failures, summaryFailures <-chan error
-	var summaries <-chan markerStreamSummary
+	var visible *database.Bounds
+	if visibleBounds != nil {
+		visible = &visibleBounds.bounds
+	}
+	summaryKey, preparedKey, legacyKey := markerRegionCacheKeys(query, revision, scope)
+	readSummary := func() (markerStreamSummary, error) {
+		return store.ReadMarkerRegionSummary(boundary, layerZoom, bounds, ranges, aircraft, visible)
+	}
+	if profiling && cache != nil {
+		defer func() {
+			stats := cache.Stats()
+			profiler.Count(boundary, "markers/prepared-budget-bytes", uint64(stats.Budget))
+			profiler.Count(boundary, "markers/prepared-cache-bytes", uint64(stats.Bytes))
+			profiler.Count(boundary, "markers/prepared-build-reserved-bytes", uint64(stats.Reserved))
+			profiler.Count(boundary, "markers/prepared-cache-entries", uint64(stats.Entries))
+			profiler.Count(boundary, "markers/prepared-cache-evictions", stats.Evictions)
+		}()
+	}
+	var prepared *webdelivery.PreparedMarkerWriter
+	if cache != nil && emitPrepared != nil {
+		replay := func(packageKey string) bool {
+			file, err := cache.Open(packageKey)
+			if err != nil {
+				return false
+			}
+			defer file.Close()
+			var payload string
+			var reused uint64
+			replayed, replayErr := replayPreparedRegion(boundary.Done(), file, after,
+				func(event, body, cursor string) error {
+					payload = body
+					return nil
+				}, func(block webdelivery.PreparedMarkerBlock, cursor string) error {
+					reused += uint64(block.RawBytes)
+					return emitPrepared(block, cursor)
+				}, sign)
+			if replayErr != nil {
+				if !errors.Is(replayErr, errPreparedMarkerDelivery) {
+					cache.Remove(packageKey, file)
+					profiler.Count(boundary, "markers/prepared-invalid", 1)
+					if replayed {
+						_ = emit("done", "error", "")
+					}
+				}
+				return replayed
+			}
+			if !replayed {
+				return false
+			}
+			if payload == "null" {
+				payload = cache.LookupMetadata(summaryKey)
+				if payload == "" {
+					profiler.Count(boundary, "markers/prepared-summary-misses", 1)
+					summary, err := readSummary()
+					if err != nil {
+						_ = emit("done", "error", "")
+						return true
+					}
+					encoded, _ := json.Marshal(summary)
+					payload = string(encoded)
+				} else {
+					profiler.Count(boundary, "markers/prepared-summary-hits", 1)
+				}
+			}
+			current, supported, err := readRevision()
+			if err != nil || !supported || markerHistoryTag(current, current.Region) != revision {
+				_ = emit("done", "reset", "")
+				return true
+			}
+			cache.StoreMetadata(summaryKey, payload)
+			if emit("meta", payload, "") != nil {
+				return true
+			}
+			profiler.Count(boundary, "markers/prepared-reused-bytes", reused)
+			if file.InMemory() {
+				profiler.Count(boundary, "markers/prepared-memory-hits", 1)
+			} else {
+				profiler.Count(boundary, "markers/prepared-disk-hits", 1)
+				cache.Remember(packageKey, file)
+			}
+			_ = emit("done", "end", "")
+			return true
+		}
+		for {
+			if replay(preparedKey) || replay(legacyKey) {
+				return true
+			}
+			if after != nil {
+				break
+			}
+			wait, release := cache.Claim(preparedKey, boundary.Done())
+			if release != nil {
+				defer release()
+				// Publication may have completed between the read and the claim.
+				if replay(preparedKey) {
+					return true
+				}
+				prepared = cache.Create()
+				break
+			}
+			if wait == nil {
+				profiler.Count(boundary, "markers/prepared-admission-miss", 1)
+				break
+			}
+			queuedAt := time.Now()
+			select {
+			case <-wait:
+				profiler.Stage(boundary, "markers/prepared-queue", queuedAt, time.Since(queuedAt))
+				if replay(preparedKey) {
+					return true
+				}
+			case <-boundary.Done():
+				return true
+			}
+			break
+		}
+		profiler.Count(boundary, "markers/prepared-misses", 1)
+	}
+	summaryRecorded := false
+	preparationStarted := time.Now()
+	defer func() {
+		if prepared != nil && !summaryRecorded {
+			profiler.Count(boundary, "markers/prepared-incomplete", 1)
+		}
+
+	}()
+	var position database.MarkerCardPosition
+	recordingEmit := func(event, payload, cursor string) error {
+		if err := emit(event, payload, cursor); err != nil {
+			return err
+		}
+		if prepared != nil {
+			var err error
+			switch event {
+			case "":
+				err = prepared.Add(webdelivery.PreparedMarker, position.Date, position.ID, payload)
+			case "markers":
+				err = prepared.Add(webdelivery.PreparedMarkers, position.Date, position.ID, payload)
+			case "meta":
+				err = prepared.Add(webdelivery.PreparedSummary, 0, 0, "null")
+				summaryRecorded = err == nil
+			}
+			if err != nil {
+				profiler.Count(boundary, "markers/prepared-oversize", 1)
+				prepared = nil
+			}
+		}
+		return nil
+	}
+	transfer := webdelivery.NewKeysetRegionStream(boundary, recordingEmit, func(date, id int64) string {
+		position = database.MarkerCardPosition{Date: date, ID: id}
+		return sign(date, id)
+	})
+	defer transfer.Stop()
+	type summaryResult struct {
+		summary markerStreamSummary
+		err     error
+	}
+	var summaryReply <-chan summaryResult
+	var inlineSummary *markerSummaryAccumulator
 	started := time.Now()
 	var cardTiming chan database.MarkerCardTiming
 	if profiling {
@@ -8426,25 +8495,66 @@ func writeVersionedMarkerRegion(store *database.Database, request *http.Request,
 			}
 		}()
 	}
-	if after == nil {
-		markers, failures = store.StreamRegionMarkerCards(boundary, layerZoom, bounds, ranges, aircraft, nil, dateFrom, dateTo, cardTiming)
-		markers, summaries = summarizeMarkerStream(boundary, markers, visibleBounds, dateFrom, dateTo)
-	} else {
-		markers, failures = store.StreamRegionMarkerCards(boundary, layerZoom, bounds, ranges, aircraft, after, dateFrom, dateTo, cardTiming)
-		markers = filterRegionMarkerDates(boundary.Done(), markers, dateFrom, dateTo)
-		// The slider is defined over the whole rectangle. Its narrow SQL
-		// projection does not reload cards or encode the delivered prefix.
-		var projected <-chan database.Marker
-		projected, summaryFailures = store.StreamMarkerSummary(boundary, layerZoom, bounds, ranges, aircraft)
-		_, summaries = summarizeMarkerStream(boundary, projected, visibleBounds, dateFrom, dateTo, true)
+	read := database.RegionMarkerRead{After: after, DateFrom: dateFrom, DateTo: dateTo, CardCache: cards, CardRevision: revision}
+	if store.Driver == "pgx" {
+		read.PageSize = 4096
 	}
-	if !raw {
-		markers = aggregateMarkerCells(boundary, markers, nil, zoom, spatial && aircraft == database.AircraftInclude)
+	heightSelection := !raw && spatial && aircraft == database.AircraftInclude
+	var selectMarker func(*database.Marker) bool
+	if !raw && !heightSelection {
+		selectMarker = newMarkerCellSelection(zoom, false)
+	}
+	var summary markerStreamSummary
+	var summaryPayload string
+	if cache != nil {
+		summaryPayload = cache.LookupMetadata(summaryKey)
+	}
+	if summaryPayload != "" {
+		if err := json.Unmarshal([]byte(summaryPayload), &summary); err != nil {
+			summaryPayload = ""
+		}
+	}
+	if summaryPayload == "" {
+		if after != nil || dateFrom != 0 || dateTo != 0 {
+			replies := make(chan summaryResult, 1)
+			summaryReply = replies
+			go func() {
+				summary, err := readSummary()
+				replies <- summaryResult{summary, err}
+			}()
+		} else {
+			inlineSummary = &markerSummaryAccumulator{visibleBounds: visibleBounds}
+		}
+	}
+	var inlineReply chan markerStreamSummary
+	if inlineSummary != nil {
+		inlineReply = make(chan markerStreamSummary, 1)
+		read.ObservePage = inlineSummary.addPage
+		read.Complete = func() { inlineReply <- inlineSummary.result() }
+	}
+	var candidateBlocks <-chan map[markerCandidateTile][]database.Marker
+	if cache != nil && cache.Enabled() && after == nil && dateFrom == 0 && dateTo == 0 {
+		read.CachedCandidates, candidateBlocks = useMarkerCandidateBlocks(boundary, cache, bounds, layerZoom, zoom, query.Get("speeds"), revision, prepared != nil, &read)
+	}
+	if selectMarker != nil {
+		read.SelectPage = func(page []database.Marker) []database.Marker {
+			selected := page[:0]
+			for _, marker := range page {
+				if selectMarker(&marker) {
+					selected = append(selected, marker)
+				}
+			}
+			return selected
+		}
+	}
+	markers, failures := store.StreamRegionMarkerCards(boundary, layerZoom, bounds, ranges, aircraft, read, cardTiming)
+	if heightSelection {
+		markers = aggregateMarkerCells(boundary, markers, nil, zoom, true)
 	}
 	firstSent := false
 	var delivered uint64
 	defer func() { profiler.Count(boundary, "markers/sql-rows-delivered", delivered) }()
-	for markers != nil || failures != nil || summaryFailures != nil {
+	for markers != nil || failures != nil || summaryReply != nil {
 		select {
 		case <-boundary.Done():
 			return true
@@ -8458,12 +8568,13 @@ func writeVersionedMarkerRegion(store *database.Database, request *http.Request,
 				return true
 			}
 			failures = nil
-		case err, open := <-summaryFailures:
-			if open && err != nil {
+		case result := <-summaryReply:
+			if result.err != nil {
 				_ = emit("done", "error", "")
 				return true
 			}
-			summaryFailures = nil
+			summary = result.summary
+			summaryReply = nil
 		case marker, open := <-markers:
 			if !open {
 				markers = nil
@@ -8487,17 +8598,153 @@ func writeVersionedMarkerRegion(store *database.Database, request *http.Request,
 		_ = emit("done", "reset", "")
 		return true
 	}
-	if summary, open := <-summaries; open {
-		payload, _ := json.Marshal(summary)
-		if transfer.Send("meta", string(payload)) != nil {
+	if inlineReply != nil {
+		select {
+		case summary = <-inlineReply:
+		case <-boundary.Done():
 			return true
 		}
 	}
+	if candidateBlocks != nil {
+		blocks := <-candidateBlocks
+		for tile, markers := range blocks {
+			encoded, err := json.Marshal(markers)
+			if err == nil && len(encoded) <= markerCandidateBlockBytes {
+				cache.StoreMetadata(tile.cacheKey(revision, layerZoom, zoom, query.Get("speeds")), string(encoded))
+			}
+		}
+	}
+	payload, _ := json.Marshal(summary)
+	if cache != nil && summaryPayload == "" {
+		cache.StoreMetadata(summaryKey, string(payload))
+	}
+	if transfer.Send("meta", string(payload)) != nil {
+		return true
+	}
 	if transfer.Send("done", "end") == nil && prepared != nil && summaryRecorded {
 		bytes := cache.Commit(preparedKey, prepared)
+		profiler.Stage(boundary, "markers/prepared-build", preparationStarted, time.Since(preparationStarted))
 		profiler.Count(boundary, "markers/prepared-generated-bytes", uint64(bytes))
 	}
 	return true
+}
+
+// A block contains input rows before viewport clipping or LOD selection.
+// A warm region uses blocks only when their coverage is complete.
+type markerCandidateTile struct{ lat, lon int }
+
+const markerCandidateBlockBytes = 512 << 10
+const markerCandidateRegionRows = 4096
+
+func (tile markerCandidateTile) cacheKey(revision string, layerZoom, gridZoom int, speeds string) string {
+	return fmt.Sprintf("candidate-v1:%s:%d:%d:%d:%d:%s", revision, layerZoom, gridZoom, tile.lat, tile.lon, speeds)
+}
+
+func useMarkerCandidateBlocks(boundary context.Context, cache *webdelivery.PreparedMarkerCache, bounds database.Bounds, layerZoom, gridZoom int, speeds, revision string, collect bool, read *database.RegionMarkerRead) ([]database.Marker, <-chan map[markerCandidateTile][]database.Marker) {
+	if bounds.MinLat < -90 || bounds.MaxLat > 90 || bounds.MinLon < -180 || bounds.MaxLon > 180 ||
+		bounds.MinLat > bounds.MaxLat || bounds.MinLon > bounds.MaxLon ||
+		math.IsNaN(bounds.MinLat+bounds.MaxLat+bounds.MinLon+bounds.MaxLon) {
+		return nil, nil
+	}
+	width := math.Ldexp(512, -gridZoom)
+	cell := func(latitude, longitude float64) markerCandidateTile {
+		return markerCandidateTile{int(math.Floor(latitude / width)), int(math.Floor(longitude / width))}
+	}
+	first, last := cell(bounds.MinLat, bounds.MinLon), cell(bounds.MaxLat, bounds.MaxLon)
+	if (last.lat-first.lat+1)*(last.lon-first.lon+1) > markerRegionLimit {
+		return nil, nil
+	}
+	capture := make(map[markerCandidateTile][]database.Marker)
+	var results = make([]database.Marker, 0)
+	complete := true
+	for lat := first.lat; lat <= last.lat; lat++ {
+		for lon := first.lon; lon <= last.lon; lon++ {
+			tile := markerCandidateTile{lat, lon}
+			key := tile.cacheKey(revision, layerZoom, gridZoom, speeds)
+			encoded := cache.LookupMetadata(key)
+			var rows []database.Marker
+			if encoded == "" || json.NewDecoder(strings.NewReader(encoded)).Decode(&rows) != nil {
+				complete = false
+				if collect && float64(lat)*width >= bounds.MinLat && float64(lat+1)*width <= bounds.MaxLat &&
+					float64(lon)*width >= bounds.MinLon && float64(lon+1)*width <= bounds.MaxLon {
+					capture[tile] = nil
+				}
+				continue
+			}
+			for _, marker := range rows {
+				if marker.Lat >= bounds.MinLat && marker.Lat <= bounds.MaxLat && marker.Lon >= bounds.MinLon && marker.Lon <= bounds.MaxLon {
+					results = append(results, marker)
+				}
+			}
+			if len(results) > markerCandidateRegionRows {
+				return nil, nil
+			}
+		}
+	}
+	if complete {
+		sort.Slice(results, func(i, j int) bool {
+			if results[i].Date != results[j].Date {
+				return results[i].Date < results[j].Date
+			}
+			return results[i].ID < results[j].ID
+		})
+		profiler.Count(boundary, "markers/candidate-cache-hits", 1)
+		profiler.Count(boundary, "markers/candidate-cache-reused-rows", uint64(len(results)))
+		return results, nil
+	}
+	profiler.Count(boundary, "markers/candidate-cache-misses", 1)
+	if len(capture) == 0 {
+		return nil, nil
+	}
+	observe, completeRead := read.ObservePage, read.Complete
+	storedRows := 0
+	result := make(chan map[markerCandidateTile][]database.Marker, 1)
+	read.ObservePage = func(page []database.Marker) {
+		if observe != nil {
+			observe(page)
+		}
+		for _, marker := range page {
+			tile := cell(marker.Lat, marker.Lon)
+			if rows, found := capture[tile]; found {
+				storedRows++
+				if storedRows > markerCandidateRegionRows {
+					capture = nil
+					break
+				}
+				capture[tile] = append(rows, marker)
+			}
+		}
+	}
+	read.Complete = func() {
+		if completeRead != nil {
+			completeRead()
+		}
+		result <- capture
+	}
+	return nil, result
+}
+
+// Visible bounds only affect metadata. Keep the original cursor scope and
+// legacy disk key so existing clients and complete on-disk packages still work.
+func markerRegionCacheKeys(query url.Values, revision, scope string) (summary, packageKey, legacy string) {
+	copyQuery := make(url.Values, len(query))
+	for name, values := range query {
+		copyQuery[name] = values
+	}
+	copyQuery.Del("dateFrom")
+	copyQuery.Del("dateTo")
+	hash := func(namespace, key string) string {
+		digest := sha256.Sum256([]byte(namespace + ":" + revision + ":" + key))
+		return fmt.Sprintf("%x", digest)
+	}
+	summary = hash("pelora-marker-summary-v1", copyQuery.Encode())
+	for name, values := range query {
+		copyQuery[name] = values
+	}
+	for _, name := range []string{"visibleMinLat", "visibleMinLon", "visibleMaxLat", "visibleMaxLon"} {
+		copyQuery.Del(name)
+	}
+	return summary, hash("pelora-marker-blocks-v2", copyQuery.Encode()), hash("pelora-marker-blocks-v1", scope)
 }
 
 var errPreparedMarkerDelivery = errors.New("prepared marker delivery stopped")
@@ -8543,7 +8790,11 @@ func replayPreparedRegion(stop <-chan struct{}, file *webdelivery.PreparedMarker
 
 // One writer owns the HTTP connection. Region workers reuse the historical
 // queries and can only hand complete events to the writer.
-func markerRegionsHandler(store *database.Database, geoid markerGeoid, pool webdelivery.CompressorPool, cache *webdelivery.PreparedMarkerCache) http.HandlerFunc {
+func markerRegionsHandler(store *database.Database, geoid markerGeoid, pool webdelivery.CompressorPool, cache *webdelivery.PreparedMarkerCache, cards ...*database.MarkerCardCache) http.HandlerFunc {
+	var cardCache *database.MarkerCardCache
+	if len(cards) != 0 {
+		cardCache = cards[0]
+	}
 	var secret [32]byte
 	if _, err := cryptorand.Read(secret[:]); err != nil {
 		return func(writer http.ResponseWriter, _ *http.Request) {
@@ -8685,7 +8936,7 @@ func markerRegionsHandler(store *database.Database, geoid markerGeoid, pool webd
 					return send(markerRegionEvent{ID: region.ID, Event: event, Cursor: cursor, Prepared: &block})
 				}
 			}
-			if !writeVersionedMarkerRegion(store, request, geoid, secret[:], cache, emit, emitPrepared) {
+			if !writeVersionedMarkerRegion(store, request, geoid, secret[:], cache, cardCache, emit, emitPrepared) {
 				stream := webdelivery.NewRegionStream(request, emit)
 				if region.Layer == "plane" {
 					writeFilteredMarkerEvents(store, request, geoid, stream)
@@ -9032,13 +9283,48 @@ func streamPlaybackHandler(w http.ResponseWriter, r *http.Request) {
 // markerStreamSummary captures stream-wide metadata so the UI can decide when
 // to show the date range slider even if the aggregated markers come from a
 // single dominant track.
-type markerStreamSummary struct {
-	TrackCount   int   `json:"trackCount"`
-	MinTs        int64 `json:"minTs"`
-	MaxTs        int64 `json:"maxTs"`
-	VisibleCount int   `json:"visibleCount"`
-	VisibleMinTs int64 `json:"visibleMinTs"`
-	VisibleMaxTs int64 `json:"visibleMaxTs"`
+type markerStreamSummary = database.MarkerRegionSummary
+
+type markerSummaryAccumulator struct {
+	visibleBounds *markerStreamVisibleBounds
+	tracks        map[string]struct{}
+	summary       markerStreamSummary
+}
+
+func (accumulator *markerSummaryAccumulator) addPage(markers []database.Marker) {
+	for _, marker := range markers {
+		accumulator.add(marker)
+	}
+}
+
+func (accumulator *markerSummaryAccumulator) add(marker database.Marker) {
+	track := strings.TrimSpace(marker.TrackID)
+	if track != "" && !strings.HasPrefix(track, "live:") {
+		if accumulator.tracks == nil {
+			accumulator.tracks = make(map[string]struct{})
+		}
+		accumulator.tracks[track] = struct{}{}
+	}
+	if marker.Date <= 0 {
+		return
+	}
+	summary := &accumulator.summary
+	if summary.MinTs == 0 || marker.Date < summary.MinTs {
+		summary.MinTs = marker.Date
+	}
+	summary.MaxTs = max(summary.MaxTs, marker.Date)
+	if markerInsideVisibleBounds(marker, accumulator.visibleBounds) {
+		summary.VisibleCount++
+		if summary.VisibleMinTs == 0 || marker.Date < summary.VisibleMinTs {
+			summary.VisibleMinTs = marker.Date
+		}
+		summary.VisibleMaxTs = max(summary.VisibleMaxTs, marker.Date)
+	}
+}
+
+func (accumulator *markerSummaryAccumulator) result() markerStreamSummary {
+	accumulator.summary.TrackCount = len(accumulator.tracks)
+	return accumulator.summary
 }
 
 type markerStreamVisibleBounds struct {
@@ -9080,35 +9366,6 @@ func parseMarkerStreamVisibleBounds(values url.Values) *markerStreamVisibleBound
 	}
 }
 
-func filterRegionMarkerDates(stop <-chan struct{}, markers <-chan database.Marker, dateFrom, dateTo int64) <-chan database.Marker {
-	if dateFrom == 0 && dateTo == 0 {
-		return markers
-	}
-	output := make(chan database.Marker)
-	go func() {
-		defer close(output)
-		for {
-			select {
-			case <-stop:
-				return
-			case marker, open := <-markers:
-				if !open {
-					return
-				}
-				if (dateFrom != 0 && marker.Date < dateFrom) || (dateTo != 0 && marker.Date > dateTo) {
-					continue
-				}
-				select {
-				case output <- marker:
-				case <-stop:
-					return
-				}
-			}
-		}
-	}()
-	return output
-}
-
 // summarizeMarkerStream forwards markers while tracking aggregate metadata.
 // Using a single goroutine and a buffered summary channel keeps the stream
 // non-blocking and avoids locks per the Go proverb "Don't communicate by
@@ -9128,14 +9385,7 @@ func summarizeMarkerStream(ctx context.Context, in <-chan database.Marker, visib
 		defer close(out)
 		defer close(summaryCh)
 
-		trackIDs := make(map[string]struct{})
-		var minTs, maxTs int64
-		var visibleMinTs, visibleMaxTs int64
-		haveMin := false
-		haveMax := false
-		haveVisibleMin := false
-		haveVisibleMax := false
-		visibleCount := 0
+		accumulator := markerSummaryAccumulator{visibleBounds: visibleBounds}
 
 		for {
 			select {
@@ -9143,14 +9393,7 @@ func summarizeMarkerStream(ctx context.Context, in <-chan database.Marker, visib
 				return
 			case m, ok := <-in:
 				if !ok {
-					summaryCh <- markerStreamSummary{
-						TrackCount:   len(trackIDs),
-						MinTs:        minTs,
-						MaxTs:        maxTs,
-						VisibleCount: visibleCount,
-						VisibleMinTs: visibleMinTs,
-						VisibleMaxTs: visibleMaxTs,
-					}
+					summaryCh <- accumulator.result()
 					return
 				}
 
@@ -9158,31 +9401,7 @@ func summarizeMarkerStream(ctx context.Context, in <-chan database.Marker, visib
 				if profiling {
 					computeStarted = time.Now()
 				}
-				trackID := strings.TrimSpace(m.TrackID)
-				if trackID != "" && !strings.HasPrefix(trackID, "live:") {
-					trackIDs[trackID] = struct{}{}
-				}
-				if m.Date > 0 {
-					if !haveMin || m.Date < minTs {
-						minTs = m.Date
-						haveMin = true
-					}
-					if !haveMax || m.Date > maxTs {
-						maxTs = m.Date
-						haveMax = true
-					}
-					if markerInsideVisibleBounds(m, visibleBounds) {
-						visibleCount++
-						if !haveVisibleMin || m.Date < visibleMinTs {
-							visibleMinTs = m.Date
-							haveVisibleMin = true
-						}
-						if !haveVisibleMax || m.Date > visibleMaxTs {
-							visibleMaxTs = m.Date
-							haveVisibleMax = true
-						}
-					}
-				}
+				accumulator.add(m)
 
 				// Apply the selected dates before choosing cell winners. The
 				// slider still needs the range of all readings in the view.
@@ -9208,16 +9427,33 @@ func aggregateMarkers(ctx context.Context, base <-chan database.Marker, updates 
 	return aggregateMarkerCells(ctx, base, updates, zoom, false)
 }
 
+func newMarkerCellSelection(zoom int, spatial bool) func(*database.Marker) bool {
+	type cell struct {
+		lat, lon int
+		height   string
+	}
+	cells := make(map[cell]markerStrength)
+	scale := math.Pow(2, float64(zoom))
+	return func(marker *database.Marker) bool {
+		key := cell{lat: int(marker.Lat * scale), lon: int(marker.Lon * scale)}
+		if spatial {
+			key.height = flightHeightCell(*marker, scale)
+		}
+		strength := strengthOf(*marker)
+		if previous, found := cells[key]; found && !strength.wins(previous) {
+			return false
+		}
+		cells[key] = strength
+		marker.AggregateKey = strconv.Itoa(key.lat) + ":" + strconv.Itoa(key.lon) + key.height
+		return true
+	}
+}
+
 func aggregateMarkerCells(ctx context.Context, base <-chan database.Marker, updates <-chan database.Marker, zoom int, spatial bool) <-chan database.Marker {
 	out := make(chan database.Marker)
 	go func() {
 		defer close(out)
-		type cell struct {
-			lat, lon int
-			height   string
-		}
-		cells := make(map[cell]database.Marker)
-		scale := math.Pow(2, float64(zoom))
+		selectMarker := newMarkerCellSelection(zoom, spatial)
 		baseCh := base
 		updateCh := updates
 
@@ -9232,16 +9468,7 @@ func aggregateMarkerCells(ctx context.Context, base <-chan database.Marker, upda
 			if profiling {
 				computeStarted = time.Now()
 			}
-			key := cell{lat: int(m.Lat * scale), lon: int(m.Lon * scale)}
-			if spatial {
-				key.height = flightHeightCell(m, scale)
-			}
-			if prev, ok := cells[key]; !ok || markerDoseWinner(m, prev) {
-				m.AggregateKey = strconv.Itoa(key.lat) + ":" + strconv.Itoa(key.lon) + key.height
-				cells[key] = m
-				if profiling {
-					computing += time.Since(computeStarted)
-				}
+			if selectMarker(&m) {
 				select {
 				case out <- m:
 				case <-ctx.Done():
@@ -10482,6 +10709,11 @@ func resolveStorageFlags() error {
 func main() {
 	flag.Var(&syncMode, "sync", "Refresh original track data, local terrain, altitude and weather for all tracks; resume or use --sync=restart")
 	flag.Parse()
+	if *buildRevision {
+		revision, _ := profiler.SourceRevision()
+		fmt.Println(revision)
+		return
+	}
 	if err := resolveStorageFlags(); err != nil {
 		log.Fatal(err)
 	}
@@ -10925,7 +11157,7 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 		log.Fatal("marker-cache-mib must be between 0 and 2048")
 	}
 	markerPackages := webdelivery.NewPreparedMarkerCache(filepath.Join(packageRoot, "cache", "marker-regions-v1"), int64(*markerCacheMiB)<<20, environmentStop)
-	http.Handle("/api/marker-regions/stream", markerRegionsHandler(db, geoid, markerCompressors, markerPackages))
+	http.Handle("/api/marker-regions/stream", markerRegionsHandler(db, geoid, markerCompressors, markerPackages, database.NewMarkerCardCache(environmentStop)))
 	http.Handle("/api/marker-revision", markerRevisionHandler(db))
 	http.HandleFunc("/get_markers", getMarkersHandler)
 	http.HandleFunc("/stream_playback", streamPlaybackHandler)
@@ -11023,6 +11255,9 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 		defer close(markerZoomRebuildDone)
 		if indexDone != nil {
 			<-indexDone
+		}
+		if dbCfg.DBType == "pgx" && !*rebuildPostgresMarkerZoom {
+			return
 		}
 		rebuildDone := startMarkerZoomRebuildAsync(ctxIdx, db, dbCfg.DBType, log.Printf)
 		<-rebuildDone

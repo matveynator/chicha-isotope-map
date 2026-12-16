@@ -41,6 +41,14 @@ else
   echo ">>> unable to download latest binary, will use image binary"
 fi
 
+# Inspect the selected executable whether it came from the image or a release.
+RUN_REVISION="$("$RUN_BIN" --build-revision 2>/dev/null || true)"
+if [[ "$RUN_REVISION" =~ ^[0-9a-f]{40,64}$ ]]; then
+  echo ">>> source revision: $RUN_REVISION"
+else
+  echo ">>> source revision unavailable in $RUN_BIN"
+fi
+
 # ----------- initdb (один раз) -----------------
 if [[ ! -s "$PGDATA/PG_VERSION" ]]; then
   gosu postgres initdb -D "$PGDATA" --auth=trust

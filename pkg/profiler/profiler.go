@@ -42,6 +42,23 @@ var captureClockScript []byte
 // BuildRevision is injected by release builds that disable automatic VCS metadata.
 var BuildRevision string
 
+// SourceRevision prefers the release stamp for builds made from an archive.
+func SourceRevision() (revision, modified string) {
+	revision = BuildRevision
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			switch setting.Key {
+			case "vcs.revision":
+				if revision == "" { revision = setting.Value }
+			case "vcs.modified":
+				modified = setting.Value
+			}
+		}
+	}
+	if revision == "" { revision = "unknown (build metadata unavailable)" }
+	return revision, modified
+}
+
 const profileLimit = 8 << 20
 
 type Service struct {
@@ -286,7 +303,7 @@ func Stage(ctx context.Context, name string, start time.Time, elapsed time.Durat
 		"filtered/first-send", "filtered/sql-query", "filtered/sql-first-row", "filtered/sql-first-page", "filtered/cards",
 		"markers/sql-initial-page", "markers/sql-summary-query", "markers/sql-summary-scan",
 		"markers/cards-page", "markers/summary-compute", "markers/cell-compute", "markers/region-wall",
-		"markers/revision-query", "markers/dispatch-queue", "markers/event-channel", "markers/row-channel", "markers/summary-channel", "markers/prepared-queue",
+		"markers/revision-query", "markers/dispatch-queue", "markers/event-channel", "markers/row-channel", "markers/summary-channel", "markers/prepared-queue", "markers/prepared-build",
 		"sse/write-frame", "sse/gzip-finish", "sse/transport-write",
 		"dem/queue", "dem/render", "dem/raster-load", "database/queue", "sse/serialize", "sse/flush", "sse/gzip-flush", "sse/transport-flush", "api/cache-load":
 	default:
@@ -499,11 +516,11 @@ func (s *Service) capture(start time.Time,duration time.Duration,tracing bool,di
 	r:=&record{Started:start,Directory:directory}
 	var b strings.Builder
 	fmt.Fprintf(&b,"# Pelora performance report\n\nReport schema: 2\nVersion: %s\nGo: %s\nPlatform: %s/%s\nDatabase: %s\nCPU count: %d\nGOMAXPROCS: %d\nStarted: %s\nRequested seconds: %.0f\n",s.version,runtime.Version(),runtime.GOOS,runtime.GOARCH,s.driver,runtime.NumCPU(),runtime.GOMAXPROCS(0),start.UTC().Format(time.RFC3339),duration.Seconds())
-	buildRevision:=BuildRevision
-	if buildRevision==""{buildRevision="unknown (build metadata unavailable)"}
-	if info,ok:=debug.ReadBuildInfo();ok{for _,v:=range info.Settings{if v.Key=="vcs.revision"&&v.Value!=""{buildRevision=v.Value};if v.Key=="vcs.modified"{fmt.Fprintf(&b,"%s: %s\n",v.Key,v.Value)}}}
+	buildRevision, modified := SourceRevision()
+	if modified != "" { fmt.Fprintf(&b,"vcs.modified: %s\n",modified) }
 	fmt.Fprintf(&b,"Git revision: %s\nDEM model: %s\n",buildRevision,s.model)
 	fmt.Fprintf(&b,"\n## Runtime snapshots (DB wait and GC counters are cumulative)\nBefore: %s\n",s.runtimeSnapshot())
+	postgresBefore := s.postgresSnapshot()
 	before:=make(map[string][]byte)
 	for _,name:=range []string{"allocs","block","mutex"}{if data,err:=snapshot(name);err==nil{before[name]=data}}
 	schedulerBefore,_:=schedulerCounts()
@@ -556,6 +573,7 @@ recording:
 	runtime.SetMutexProfileFraction(oldMutex)
 	r.Finished=time.Now()
 	fmt.Fprintf(&b,"After: %s\nActual seconds: %.2f\n",s.runtimeSnapshot(),r.Finished.Sub(start).Seconds())
+	b.WriteString(formatPostgresDelta(postgresBefore,s.postgresSnapshot()))
 	b.WriteString(schedulerSummary(schedulerBefore))
 	system=append(system,sampleSystem(start))
 	b.WriteString(systemSummary(system))

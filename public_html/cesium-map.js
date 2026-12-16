@@ -80,8 +80,21 @@ function createPeloraCesiumScene(container, options) {
   // Count actual Cesium render callbacks, not display refresh FPS. In
   // request-render mode long gaps can be intentional idle time.
   let previousFrame=0;
+  let renderStarted = 0;
+  let collectionUpdateCount = 0;
+  let collectionUpdateMilliseconds = 0;
+  const stopRenderStart = options.counter ? scene.preUpdate.addEventListener(function() {
+    renderStarted = performance.now();
+  }) : null;
   const stopDiagnostics=options.counter?scene.postRender.addEventListener(function(){
     const now=performance.now();
+    if (renderStarted) options.counter('cesium-scene-update-render-ms', now - renderStarted);
+    if (collectionUpdateCount) {
+      options.counter('cesium-collection-updates', collectionUpdateCount);
+      options.counter('cesium-collection-update-ms', collectionUpdateMilliseconds);
+      collectionUpdateCount = 0;
+      collectionUpdateMilliseconds = 0;
+    }
     options.counter('cesium-rendered-frames');
     if(previousFrame&&now-previousFrame<250){
       options.counter('cesium-active-frame-interval-count');
@@ -547,6 +560,19 @@ function createPeloraCesiumScene(container, options) {
     if (!batch || batch.collection.length >= 512) {
       const collection = scene.primitives.add(absolute ? new CesiumAPI.PointPrimitiveCollection() : new CesiumAPI.BillboardCollection({scene}));
       collection.show = layerVisibility.get(layerName) !== false;
+      if (options.counter) {
+        const updateCollection = collection.update;
+        collection.update = function(frameState) {
+          const started = performance.now();
+          try {
+            return updateCollection.call(this, frameState);
+          } finally {
+            collectionUpdateCount++;
+            collectionUpdateMilliseconds += performance.now() - started;
+          }
+        };
+        options.counter('cesium-collections-created');
+      }
       batch = {key, collection, layerName, absolute};
       latestBatches.set(key, batch);
       if (!batchesByLayer.has(layerName)) batchesByLayer.set(layerName, new Set());
@@ -683,8 +709,14 @@ function createPeloraCesiumScene(container, options) {
 
   function viewportChanged() {
     viewportTerrainRevision = terrainRevision;
+    const started = options.counter ? performance.now() : 0;
     updateMarkerDistanceLimit();
-    options.moved(cameraView());
+    const view = cameraView();
+    if (options.counter) {
+      options.counter('cesium-camera-updates');
+      options.counter('cesium-camera-update-ms', performance.now() - started);
+    }
+    options.moved(view);
   }
 
   const stopCamera = scene.camera.moveEnd.addEventListener(function() {
@@ -724,6 +756,8 @@ function createPeloraCesiumScene(container, options) {
       cancelZoom();
       stopFirstFrame();
       stopDiagnostics?.();
+      stopRenderStart?.();
+      removeFirstRenderListener();
       scene.canvas.removeEventListener('pointerdown', cancelPointerZoom);
       scene.canvas.removeEventListener('wheel', cancelPointerZoom);
       stopCamera();
