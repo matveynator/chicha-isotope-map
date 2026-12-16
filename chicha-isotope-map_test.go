@@ -27,6 +27,7 @@ import (
 	"github.com/matveynator/chicha-isotope-map/pkg/enrichment"
 	"github.com/matveynator/chicha-isotope-map/pkg/environment"
 	"github.com/matveynator/chicha-isotope-map/pkg/tracksync"
+	"github.com/matveynator/chicha-isotope-map/pkg/webdelivery"
 	"golang.org/x/net/websocket"
 )
 
@@ -1592,5 +1593,124 @@ func TestSyncRecalculatesLocalDEMAfterSourceRecovery(t *testing.T) {
 	plane, err := store.EnvironmentRecords(t.Context(), "plane-agl", []string{point.TrackID}, database.WorkloadEnvironment)
 	if err != nil || string(plane[point.TrackID]) != "true" {
 		t.Fatalf("classification: %v %v", plane, err)
+	}
+}
+
+func TestPreparedRegionReusesMarkersWithDifferentVisibleSummary(t *testing.T) {
+	for _, driver := range []string{"sqlite", "chai"} {
+		t.Run(driver, func(t *testing.T) { checkPreparedRegionDifferentVisibleSummary(t, driver) })
+	}
+}
+
+func checkPreparedRegionDifferentVisibleSummary(t *testing.T, driver string) {
+	t.Helper()
+	config := database.Config{DBType: driver, DBPath: filepath.Join(t.TempDir(), "regions.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	points := []database.Marker{
+		{TrackID: "first", Date: 100, Lat: 45.125, Lon: 10.125, Speed: 2, DoseRate: .4},
+		{TrackID: "second", Date: 200, Lat: 45.25, Lon: 10.25, Speed: 2, DoseRate: .8},
+	}
+	if err := store.InsertMarkersBulk(t.Context(), nil, points, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+		t.Fatal(err)
+	}
+	packages := webdelivery.NewPreparedMarkerCache(t.TempDir(), 16<<20, t.Context().Done())
+	cards := database.NewMarkerCardCache(t.Context().Done())
+	secret := []byte("test-secret")
+	type recordedRegion struct {
+		summary                  markerStreamSummary
+		payload, cursor, outcome string
+		replayed                 bool
+	}
+	read := func(url string) recordedRegion {
+		t.Helper()
+		var result recordedRegion
+		emit := func(event, payload, cursor string) error {
+			switch event {
+			case "meta":
+				if err := json.Unmarshal([]byte(payload), &result.summary); err != nil {
+					t.Fatal(err)
+				}
+			case "done":
+				result.outcome = payload
+			case "", "markers":
+				result.payload += payload
+				result.cursor = cursor
+			}
+			return nil
+		}
+		replay := func(block webdelivery.PreparedMarkerBlock, cursor string) error {
+			result.replayed = true
+			result.payload += string(block.Payload)
+			result.cursor = cursor
+			return nil
+		}
+		request := httptest.NewRequest(http.MethodGet, url, nil).WithContext(t.Context())
+		if !writeVersionedMarkerRegion(store, request, nil, secret, packages, cards, emit, replay) {
+			t.Fatal("region was not handled")
+		}
+		return result
+	}
+	base := "/?zoom=10&resolution=raw&speeds=ped&minLat=45&maxLat=45.4&minLon=10&maxLon=10.4"
+	world := "&visibleMinLat=45&visibleMinLon=10&visibleMaxLat=46&visibleMaxLon=11"
+	cropped := "&visibleMinLat=45&visibleMinLon=10&visibleMaxLat=45.2&visibleMaxLon=10.2"
+	first := read(base + world)
+	second := read(base + cropped)
+	if first.replayed || !second.replayed || first.payload == "" || first.payload != second.payload ||
+		first.outcome != "end" || second.outcome != "end" || first.summary.VisibleCount != 2 ||
+		second.summary.VisibleCount != 1 || second.summary.VisibleMaxTs != 100 || first.cursor == second.cursor {
+		t.Fatalf("first = %+v, second = %+v", first, second)
+	}
+	staleCursor := read(base + cropped + "&resume=" + first.cursor)
+	if staleCursor.outcome != "reset" {
+		t.Fatalf("cross-scope resume = %+v", staleCursor)
+	}
+	resumed := read(base + cropped + "&resume=" + second.cursor)
+	if resumed.outcome != "end" || len(resumed.payload) != 0 || resumed.summary != second.summary {
+		t.Fatalf("resume after the last block = %+v", resumed)
+	}
+	partialRead := read("/?zoom=10&resolution=raw&speeds=ped&minLat=45.1&maxLat=45.2&minLon=10.1&maxLon=10.2" + world)
+	// The larger read above covers no complete 0.5-degree tile.
+	if partialRead.summary.VisibleCount != 1 || strings.Contains(partialRead.payload, "second") {
+		t.Fatalf("clipped read = %+v", partialRead)
+	}
+}
+
+func TestMarkerCandidateBlocksReuseClippedAndOrderedRows(t *testing.T) {
+	cache := webdelivery.NewPreparedMarkerCache(t.TempDir(), 16<<20, t.Context().Done())
+	bounds := database.Bounds{MinLat: 45, MaxLat: 45.5, MinLon: 10, MaxLon: 10.5}
+	var read database.RegionMarkerRead
+	_, capture := useMarkerCandidateBlocks(t.Context(), cache, bounds, 0, 10, "ped", "revision", true, &read)
+	if capture == nil {
+		t.Fatal("full tile was not admitted")
+	}
+	read.ObservePage([]database.Marker{
+		{ID: 5, Date: 52, Lat: 45.25, Lon: 10.125},
+		{ID: 4, Date: 52, Lat: 45.125, Lon: 10.125},
+		{ID: 6, Date: 54, Lat: 45.4, Lon: 10.4},
+		{ID: 7, Date: 55, Lat: 45.5, Lon: 10.25},
+	})
+	read.Complete()
+	for tile, markers := range <-capture {
+		encoded, err := json.Marshal(markers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cache.StoreMetadata(tile.cacheKey("revision", 0, 10, "ped"), string(encoded))
+	}
+	bounds.MaxLat, bounds.MaxLon = 45.3, 10.3
+	cached, _ := useMarkerCandidateBlocks(t.Context(), cache, bounds, 0, 10, "ped", "revision", false, &database.RegionMarkerRead{})
+	if len(cached) != 2 || cached[0].ID != 4 || cached[1].ID != 5 {
+		t.Fatalf("cached candidates = %+v", cached)
+	}
+	stale, _ := useMarkerCandidateBlocks(t.Context(), cache, bounds, 0, 10, "ped", "changed", false, &database.RegionMarkerRead{})
+	if stale != nil {
+		t.Fatal("obsolete revision reused")
 	}
 }

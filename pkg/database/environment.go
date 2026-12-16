@@ -106,14 +106,21 @@ func (db *Database) readEnvironmentRecords(ctx context.Context, kinds, keys []st
 		args = append(args, kind)
 		kindPlaceholders[index] = next()
 	}
-	keyPlaceholders := make([]string, len(keys))
-	for index, key := range keys {
-		args = append(args, key)
-		keyPlaceholders[index] = next()
+	var keyPredicate string
+	if db.Driver == "pgx" {
+		keyPredicate = "record_key = ANY(" + next() + "::text[])"
+		args = append(args, keys)
+	} else {
+		keyPlaceholders := make([]string, len(keys))
+		for index, key := range keys {
+			args = append(args, key)
+			keyPlaceholders[index] = next()
+		}
+		keyPredicate = "record_key IN (" + strings.Join(keyPlaceholders, ",") + ")"
 	}
 	query := formatSQL(
-		"SELECT kind,record_key,payload FROM environment_records WHERE kind IN (%s) AND record_key IN (%s) ORDER BY version DESC",
-		strings.Join(kindPlaceholders, ","), strings.Join(keyPlaceholders, ","),
+		"SELECT kind,record_key,payload FROM environment_records WHERE kind IN (%s) AND %s ORDER BY version DESC",
+		strings.Join(kindPlaceholders, ","), keyPredicate,
 	)
 
 	return db.withSerializedConnectionFor(ctx, lane, func(boundary context.Context, connection *sql.DB) error {
@@ -163,9 +170,14 @@ func (db *Database) saveEnvironmentGroupsForMarkers(ctx context.Context, markers
 	var args []any
 	version := time.Now().UnixNano()
 	changesMarkers := false
+	var tracks []string
 	for _, group := range groups {
 		switch group.kind {
-		case MarkerCardTerrainKind, MarkerCardWeatherKind, "plane-agl", "plane-confirmed":
+		case "plane-agl", "plane-confirmed":
+			for _, record := range group.records {
+				tracks = append(tracks, record.Key)
+			}
+		case MarkerCardTerrainKind, MarkerCardWeatherKind:
 			changesMarkers = changesMarkers || len(group.records) != 0
 		}
 		for _, record := range group.records {
@@ -185,7 +197,10 @@ func (db *Database) saveEnvironmentGroupsForMarkers(ctx context.Context, markers
 		query += " ON CONFLICT (kind,record_key) DO UPDATE SET payload=excluded.payload,version=excluded.version WHERE environment_records.version <= excluded.version"
 	}
 	return db.withSerializedConnectionFor(ctx, WorkloadEnvironment, func(boundary context.Context, connection *sql.DB) error {
-		if changesMarkers {
+		if len(tracks) != 0 && !changesMarkers {
+			return db.execMarkerTrackDetailsChange(boundary, connection, tracks, query, args...)
+		}
+		if changesMarkers || len(tracks) != 0 {
 			return db.execMarkerChange(boundary, connection, markers, query, args...)
 		}
 		_, err := connection.ExecContext(boundary, query, args...)

@@ -75,6 +75,10 @@ func (db *Database) advanceMarkerRevisions(cells map[[2]int]struct{}, execute fu
 	if err := execute("UPDATE marker_history_version SET head = head + 1 WHERE singleton = 1"); err != nil {
 		return err
 	}
+	return db.writeMarkerRevisionCells(cells, execute)
+}
+
+func (db *Database) writeMarkerRevisionCells(cells map[[2]int]struct{}, execute func(string, ...any) error) error {
 	const cellBatchSize = 128
 	for len(cells) != 0 {
 		next := newPlaceholderGenerator(db.Driver)
@@ -109,6 +113,78 @@ func addMarkerRevisionCells(cells map[[2]int]struct{}, points []Marker) {
 	}
 }
 
+// execMarkerTrackRowsChange stamps the locations actually touched by SQL.
+func (db *Database) execMarkerTrackRowsChange(ctx context.Context, executor sqlExecutor, statement string, args ...any) error {
+	if db.Driver != "pgx" && db.Driver != "sqlite" {
+		return db.execMarkerChange(ctx, executor, nil, statement, args...)
+	}
+	return db.withMarkerChangeTransaction(ctx, executor, func(boundary context.Context, tx *sql.Tx) error {
+		query := strings.TrimSuffix(strings.TrimSpace(statement), ";") + " RETURNING lat, lon"
+		cells, err := markerCellsFromQuery(boundary, tx, query, args...)
+		if err != nil || len(cells) == 0 {
+			return err
+		}
+		return db.advanceMarkerRevisions(cells, func(statement string, args ...any) error {
+			_, err := tx.ExecContext(boundary, statement, args...)
+			return err
+		})
+	})
+}
+
+// Classification depends on track locations at the revision boundary.
+// Acquiring the history row before the lookup orders it with marker inserts.
+func (db *Database) execMarkerTrackDetailsChange(ctx context.Context, executor sqlExecutor, tracks []string, statement string, args ...any) error {
+	if !db.markerRevisionSupported() {
+		_, err := executor.ExecContext(ctx, statement, args...)
+		return err
+	}
+	return db.withMarkerChangeTransaction(ctx, executor, func(boundary context.Context, tx *sql.Tx) error {
+		result, err := tx.ExecContext(boundary, statement, args...)
+		if err != nil {
+			return err
+		}
+		if count, err := result.RowsAffected(); err == nil && count == 0 {
+			return nil
+		}
+		execute := func(statement string, args ...any) error {
+			_, err := tx.ExecContext(boundary, statement, args...)
+			return err
+		}
+		if err := execute("UPDATE marker_history_version SET head = head + 1 WHERE singleton = 1"); err != nil {
+			return err
+		}
+		next := newPlaceholderGenerator(db.Driver)
+		placeholders := make([]string, len(tracks))
+		parameters := make([]any, len(tracks))
+		for index, track := range tracks {
+			placeholders[index], parameters[index] = next(), track
+		}
+		query := "SELECT DISTINCT lat,lon FROM markers WHERE trackID IN (" + strings.Join(placeholders, ",") + ")"
+		cells, err := markerCellsFromQuery(boundary, tx, query, parameters...)
+		if err != nil {
+			return err
+		}
+		return db.writeMarkerRevisionCells(cells, execute)
+	})
+}
+
+func markerCellsFromQuery(ctx context.Context, tx *sql.Tx, statement string, args ...any) (map[[2]int]struct{}, error) {
+	rows, err := tx.QueryContext(ctx, statement, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cells := make(map[[2]int]struct{})
+	for rows.Next() {
+		var lat, lon float64
+		if err := rows.Scan(&lat, &lon); err != nil {
+			return nil, err
+		}
+		cells[[2]int{markerRevisionCell(lat), markerRevisionCell(lon)}] = struct{}{}
+	}
+	return cells, rows.Err()
+}
+
 // execMarkerChange preserves the existing serialization lane and advances
 // the revision only when the SQL statement actually modified rows.
 func (db *Database) execMarkerChange(ctx context.Context, executor sqlExecutor, points []Marker, statement string, args ...any) error {
@@ -127,6 +203,10 @@ func (db *Database) execMarkerChange(ctx context.Context, executor sqlExecutor, 
 		}
 		return db.updateMarkerRevision(boundary, tx, points)
 	}
+	return db.withMarkerChangeTransaction(ctx, executor, execute)
+}
+
+func (db *Database) withMarkerChangeTransaction(ctx context.Context, executor sqlExecutor, execute func(context.Context, *sql.Tx) error) error {
 	withTransaction := func(boundary context.Context, conn *sql.DB) error {
 		tx, err := conn.BeginTx(boundary, nil)
 		if err != nil {

@@ -126,6 +126,35 @@ try {
       return recordedTraffic;
     };
   }
+  const measureGPUUploads = process.env.PELORA_BENCH_GPU === '1';
+  if (measureGPUUploads) {
+    await call('Page.addScriptToEvaluateOnNewDocument', {source:`
+      window.testGPUUploads = {calls:0, bytes:0, bufferAllocationBytes:0, submissionMS:0};
+      for (const contextType of [window.WebGLRenderingContext, window.WebGL2RenderingContext]) {
+        if (!contextType) continue;
+        for (const method of ['bufferData', 'bufferSubData']) {
+          if (!Object.hasOwn(contextType.prototype, method)) continue;
+          const original = contextType.prototype[method];
+          contextType.prototype[method] = function(...args) {
+            const started = performance.now();
+            const result = original.apply(this, args);
+            const counters = window.testGPUUploads;
+            counters.calls++;
+            counters.submissionMS += performance.now() - started;
+            const source = args[method === 'bufferData' ? 1 : 2];
+            if (typeof source === 'number') {
+              counters.bufferAllocationBytes += source;
+            } else if (source) {
+              const offset = args[3] || 0;
+              const elementBytes = source.BYTES_PER_ELEMENT || 1;
+              counters.bytes += args[4] ? args[4] * elementBytes : source.byteLength - offset * elementBytes;
+            }
+            return result;
+          };
+        }
+      }
+    `});
+  }
   const repeats = Number(process.env.PELORA_BENCH_REPEATS || 0);
   await call('Page.addScriptToEvaluateOnNewDocument',{source:`
     document.addEventListener('load', function(event) {
@@ -411,7 +440,20 @@ try {
   assert.equal(await run('typeof Cesium'), 'undefined', 'Aircraft filter enabled 3D');
   const flatZoomBeforeSwitch = await run('map.getZoom()');
   await run('window.pending2DRedraw = doseMarkerCanvasRenderer._redraw.bind(doseMarkerCanvasRenderer)');
-  await run(`document.querySelector('#mapViewModeButton').click()`);
+  async function clickMapViewMode(expectedLabel) {
+    const target = await run(`(() => {
+      const button = document.querySelector('#mapViewModeButton');
+      const bounds = button.getBoundingClientRect();
+      const x = bounds.left + bounds.width / 2;
+      const y = bounds.top + bounds.height / 2;
+      return {x, y, label: button.textContent, hit: button.contains(document.elementFromPoint(x, y))};
+    })()`);
+    assert.equal(target.label, expectedLabel, 'View button labels the target mode');
+    assert.equal(target.hit, true, 'View button is covered');
+    await call('Input.dispatchMouseEvent', {type:'mousePressed', x:target.x, y:target.y, button:'left', clickCount:1});
+    await call('Input.dispatchMouseEvent', {type:'mouseReleased', x:target.x, y:target.y, button:'left', clickCount:1});
+  }
+  await clickMapViewMode('3D');
   await until('window.testCesiumScene && !testCesiumScene.isDestroyed() && !spatialMapSession.surface.hasAttribute("aria-busy")',
     '3D button did not present a frame without moving the map');
   assert.equal(await run('spatialMapSession.view.cameraView().zoom'), flatZoomBeforeSwitch, '3D changed the geographic scale');
@@ -433,8 +475,58 @@ try {
     assert.equal(await run('document.querySelectorAll(".leaflet-tile-pane img,.leaflet-overlay-pane canvas").length'),0);
     assert.equal(await run('map._handlers.filter(handler=>handler.enabled()).length'),0);
   }
-  await run(`document.querySelector('#mapViewModeButton').click()`);
+  await clickMapViewMode('2D');
   await until(`!spatialMapSession && document.querySelector(${JSON.stringify(cesiumCredit)}) === null`, '3D button did not restore Leaflet');
+  const held2DStreamScript = await call('Page.addScriptToEvaluateOnNewDocument', {source:`
+    Object.defineProperty(navigator, 'connection', {value: {saveData: true}});
+    const originalFetch = window.fetch;
+    let firstRegionRequest = true;
+    window.fetch = async function(resource, options) {
+      const responsePromise = originalFetch.call(this, resource, options);
+      if (!firstRegionRequest || resource !== '${markerRegionRoute}') return responsePromise;
+      firstRegionRequest = false;
+      const response = await responsePromise;
+      const heldBody = response.body.pipeThrough(new TransformStream({
+        flush() {
+          return new Promise(resolve => { window.releaseFirstMarkerResponse = resolve; });
+        }
+      }));
+      return new Response(heldBody, {status: response.status, headers: response.headers});
+    };
+  `});
+  try {
+    const initialRequestStart = measurementRequests.length;
+    await open('view=2d&speed=ped&layer=OpenStreetMap&from=1699999990&to=1700030001');
+    await until(`window.releaseFirstMarkerResponse && initialMeasurementsPending &&
+      Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackID === 'walking')`,
+      'An individual point did not render before the first measurement response ended');
+    assert(await run('map.hasLayer(osmLayer) && document.querySelector(".leaflet-tile-pane img") !== null'),
+      'Leaflet did not start its base tiles while measurements were still loading');
+
+    const [initialRegion] = measurementRequests.slice(initialRequestStart);
+    assert(initialRegion, 'The map did not start a region request');
+    const beforePan = measurementRequests.length;
+    await run(`(() => {
+      window.markerBeforePendingPan = Object.values(circleMarkers).find(marker => marker.sourceMarker?.trackID === 'walking');
+      window.previousMapLoad = markerLoadToken;
+      map.panBy([24, 0], {animate:false});
+    })()`);
+    await until('markerLoadToken > window.previousMapLoad', 'A pan did not update the unfinished viewport');
+    assert(await run('circleMarkers[markerBeforePendingPan.markerKey] === markerBeforePendingPan'),
+      'Moving the map discarded an overlapping marker from the unfinished response');
+    await until(() => measurementRequests.length > beforePan, 'A pan did not request its newly visible edge');
+    const panRegions = measurementRequests.slice(beforePan);
+    assert(panRegions.every(region => Number(region.get('minLon')) >= Number(initialRegion.get('maxLon')) - 1e-8),
+      'A pan requested measurements already supplied by the unfinished response');
+    await run('window.releaseFirstMarkerResponse()');
+    await until('markerSettledToken === markerLoadToken && !initialMeasurementsPending',
+      'The new viewport did not finish after releasing the overlapping stream');
+    console.log('2D base tiles started during measurements; a pan kept its marker and requested only the new strip');
+  } finally {
+    await run('window.releaseFirstMarkerResponse?.()');
+    await call('Page.removeScriptToEvaluateOnNewDocument', {identifier: held2DStreamScript.identifier});
+  }
+
   await call('Fetch.enable', {patterns:[
     {urlPattern:'*/stream_markers?*', requestStage:'Request'},
     {urlPattern:'*'+markerRegionRoute, requestStage:'Request'}
@@ -863,6 +955,33 @@ try {
   assert(Math.max(...approachingZooms) > Math.max(...tiltZooms), 'Moving closer did not request a higher-detail marker layer');
   console.log('Tilt viewport: '+tiltZooms.join(',')+' -> '+approachingZooms.join(',')+'; north edge '+tiltMaxLatitude+'°');
 
+  await run(`(() => {
+    const scene = testCesiumScene;
+    scene.camera.setView({destination: Cesium.Cartesian3.fromDegrees(14.23,49.70,4500),
+      orientation: {heading: 0, pitch: Cesium.Math.toRadians(-26), roll: 0}});
+    scene.camera.moveEnd.raiseEvent();
+  })()`);
+  await until(`testCesiumScene.globe.getHeight(Cesium.Cartographic.fromDegrees(14.23,49.75)) > 1500`,
+    'The mountain fixture did not load from the DEM');
+  const relief = await run(`(() => {
+    const globe = testCesiumScene.globe;
+    const view = spatialMapSession.view;
+    const started = performance.now();
+    const mountain = view.cameraView();
+    const terrainMS = performance.now() - started;
+    const pick = globe.pick;
+    try {
+      globe.pick = () => undefined;
+      const reference = view.cameraView();
+      return {terrainMS, mountain: mountain.details, reference: reference.details};
+    } finally {
+      globe.pick = pick;
+    }
+  })()`);
+  assert(relief.mountain.length && JSON.stringify(relief.mountain) !== JSON.stringify(relief.reference),
+    'Loaded mountain relief did not influence the 3D detail bands');
+  console.log('Mountain viewport: loaded DEM changed the detail bands in ' + relief.terrainMS.toFixed(1) + ' ms');
+
   const prefetchConnection = await call('Page.addScriptToEvaluateOnNewDocument', {source:`
     Object.defineProperty(navigator, 'connection', {value: {rtt: 250, downlink: 10, saveData: false}});
   `});
@@ -903,18 +1022,23 @@ try {
   await until(`(${walkingBillboard}) && markerRequestViewportKey === measurementRequestKey() && markerSettledToken === markerLoadToken`,
     'The marker was not ready before rotating');
   await until(`(() => {
-    const {bounds, zoom} = spatialMapSession.viewport;
+    const viewport = spatialMapSession.viewport;
+    const {bounds, zoom} = viewport;
     const visible = snapMarkerCoverage(bounds, zoom);
     const buffer = snapMarkerCoverage(expandBoundsSnapshot(bounds, 0.5, true), zoom);
-    let remaining = buildIncrementalBoundsRegions(visible, buffer);
-    for (const download of markerDownloads.values()) {
-      if (download.state === 'ready' && download.query.layerName === 'ped' &&
-          download.query.zoom === zoom && !download.query.resolution) {
-        remaining = subtractMarkerCoverage(remaining, unwrapMarkerBounds(download.query));
+    const margin = spatialMeasurementMargin(viewport, visible, buffer, mapMeasurementRegions(viewport, visible));
+    if (!margin.some(region => region.raw || region.zoom > zoom)) return false;
+    return margin.every(region => {
+      let remaining = [region.bounds];
+      for (const download of markerDownloads.values()) {
+        if (download.state === 'ready' && download.query.layerName === 'ped' &&
+            download.query.zoom === region.zoom && (download.query.resolution === 'raw') === Boolean(region.raw)) {
+          remaining = subtractMarkerCoverage(remaining, unwrapMarkerBounds(download.query));
+        }
       }
-    }
-    return remaining.length === 0;
-  })()`, '3D did not prefetch the 50 percent margin at the overview level');
+      return remaining.length === 0;
+    });
+  })()`, '3D did not cache the overview and detail margins in advance');
   await run(`window.walkingBillboardBeforeTurn = testGroundBillboards.get('walking')`);
   const oppositePose = tiltPose.slice(0, 6);
   oppositePose[3] = (oppositePose[3] + 180) % 360;
@@ -929,12 +1053,29 @@ try {
   await until(`(${terrainFocus}) && (${walkingBillboard}) &&
     markerRequestViewportKey === measurementRequestKey() && markerSettledToken === markerLoadToken`,
     'Rotating back did not restore the cached marker');
-  const turnBackTraffic = await stopMarkerTraffic();
-  assert.equal(turnBackTraffic.repeated, 0, 'Rotating back downloaded measurements already received by the browser');
   assert(await run(`testGroundBillboards.get('walking') === walkingBillboardBeforeTurn`),
     'Rotating back recreated the existing Cesium marker');
-  console.log('3D margin: all four sides cached; turning back reused the marker, ' +
-    (markerHTTPRequests - requestsBeforeTurnBack) + ' requests and ' + turnBackTraffic.received + ' measurements received');
+  const revolutionRequests = [];
+  for (let revolution = 0; revolution < 2; revolution++) {
+    const requestsBeforeRevolution = markerHTTPRequests;
+    for (const headingOffset of [90, 180, 270, 360]) {
+      const direction = tiltPose.slice(0, 6);
+      direction[3] = (direction[3] + headingOffset) % 360;
+      const previousLoad = await run('markerLoadToken');
+      await run(headingOffset === 360 ? lookAtCloseTerrain :
+        `spatialMapSession.view.restoreCamera(${JSON.stringify(direction)}); testCesiumScene.camera.moveEnd.raiseEvent()`);
+      await until(`markerLoadToken > ${previousLoad} && markerSettledToken === markerLoadToken`,
+        'The rotated viewport did not settle');
+    }
+    await until(`(${walkingBillboard}) && testGroundBillboards.get('walking') === walkingBillboardBeforeTurn`,
+      'A full revolution lost or recreated the cached Cesium marker');
+    revolutionRequests.push(markerHTTPRequests - requestsBeforeRevolution);
+  }
+  const turnBackTraffic = await stopMarkerTraffic();
+  assert.equal(turnBackTraffic.repeated, 0, 'Repeated turns downloaded measurements already received by the browser');
+  console.log('3D rotation: overview and detail margins cached, two full revolutions kept the same marker; ' +
+    revolutionRequests.join(' then ') + ' requests per revolution, ' +
+    (markerHTTPRequests - requestsBeforeTurnBack) + ' total, ' + turnBackTraffic.received + ' measurements received');
   await run("document.querySelector('.leaflet-control-zoom-out').click()");
   await until(`spatialMapSession.view.cameraState()[2] > ${tiltPose[2]} + 15 &&
     markerRequestViewportKey === measurementRequestKey() && markerSettledToken === markerLoadToken`,
@@ -961,6 +1102,9 @@ try {
   console.log('Close 2D → tilted 3D → 2D: marker retained, camera return was ' + roundTripDistance.toFixed(2) + ' m');
 
   assert(!errors.length && !failed.length, JSON.stringify({errors,failed}));
+  if (measureGPUUploads) {
+    console.log(JSON.stringify({gpuBufferUploads: await run('window.testGPUUploads')}));
+  }
   console.log('Cesium full page: all filter combinations, 3D terrain, airborne and orbital-height primitives passed');
   }
 } finally {

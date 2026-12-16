@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -41,20 +42,56 @@ func MarkerCardKey(marker Marker) string {
 // LoadMarkerCards attaches stored readings to the page before it can reach
 // the browser from the independently written terrain and weather projections.
 func (db *Database) LoadMarkerCards(ctx context.Context, markers []Marker) error {
+	return db.loadMarkerCards(ctx, markers, nil, "")
+}
+
+func (db *Database) loadMarkerCards(ctx context.Context, markers []Marker, cache *MarkerCardCache, revision string) error {
 	if len(markers) == 0 {
 		return nil
 	}
 	keys := make([]string, len(markers))
+	unique := make([]string, 0, len(markers))
+	seen := make(map[string]struct{}, len(markers))
 	for index, marker := range markers {
-		keys[index] = MarkerCardKey(marker)
+		key := MarkerCardKey(marker)
+		keys[index] = key
+		if _, found := seen[key]; !found {
+			seen[key] = struct{}{}
+			unique = append(unique, key)
+		}
 	}
-	type cardPayloads struct {
-		terrain  string
-		weather  string
-		altitude *environment.MarkerAltitude
+	payloads := make(map[string]markerCardPayload)
+	if cache != nil {
+		reply := cache.lookup(revision, unique, ctx.Done())
+		if reply.hits != nil {
+			payloads = reply.hits
+		}
+		uncached := unique[:0]
+		for _, key := range unique {
+			if _, ok := payloads[key]; !ok {
+				uncached = append(uncached, key)
+			}
+		}
+		profiler.Count(ctx, "markers/card-cache-hits", uint64(len(unique)-len(uncached)))
+		profiler.Count(ctx, "markers/card-cache-misses", uint64(len(uncached)))
+		if profiler.Enabled(ctx) {
+			profiler.Count(ctx, "markers/card-cache-bytes", reply.bytes)
+			profiler.Count(ctx, "markers/card-cache-entries", reply.entries)
+			profiler.Count(ctx, "markers/card-cache-evictions", reply.evictions)
+			profiler.Count(ctx, "markers/card-budget-bytes", markerCardCacheBytes)
+		}
+		unique = uncached
 	}
-	payloads := make(map[string]cardPayloads, len(keys))
-	err := db.readEnvironmentRecords(ctx, []string{MarkerCardTerrainKind, MarkerCardWeatherKind}, keys, WorkloadWebRead, func(kind, key, payload string) {
+	profiling := profiler.Enabled(ctx)
+	var cardRows uint64
+	if profiling {
+		profiler.Count(ctx, "markers/card-keys", uint64(len(unique)))
+		defer func() { profiler.Count(ctx, "markers/card-rows", cardRows) }()
+	}
+	err := db.readEnvironmentRecords(ctx, []string{MarkerCardTerrainKind, MarkerCardWeatherKind}, unique, WorkloadWebRead, func(kind, key, payload string) {
+		if profiling {
+			cardRows++
+		}
 		card := payloads[key]
 		if kind == MarkerCardWeatherKind {
 			if card.weather == "" {
@@ -73,10 +110,6 @@ func (db *Database) LoadMarkerCards(ctx context.Context, markers []Marker) error
 		if !found || (card.terrain == "" && card.weather == "") {
 			continue
 		}
-		if card.altitude != nil {
-			markers[index].PopupAltitude = card.altitude
-			continue
-		}
 		altitude := new(environment.MarkerAltitude)
 		if card.terrain != "" {
 			if err := json.Unmarshal([]byte(card.terrain), altitude); err != nil {
@@ -91,9 +124,14 @@ func (db *Database) LoadMarkerCards(ctx context.Context, markers []Marker) error
 		if altitude.AirTemperature != nil {
 			altitude.DeviceTemperature = nil
 		}
-		card.altitude = altitude
-		payloads[key] = card
 		markers[index].PopupAltitude = altitude
+	}
+	if cache != nil && len(unique) != 0 {
+		entries := make([]markerCardCacheEntry, 0, len(unique))
+		for _, key := range unique {
+			entries = append(entries, markerCardCacheEntry{markerCardCacheKey{revision, key}, payloads[key]})
+		}
+		cache.store(entries, ctx.Done())
 	}
 	return nil
 }
@@ -109,7 +147,7 @@ type MarkerCardTiming struct {
 // card lookup, so concurrent streams cannot hold all available connections
 // while waiting for a second query.
 func (db *Database) StreamMarkerCards(ctx context.Context, track string, zoom int, bounds Bounds, speeds []SpeedRange, aircraft AircraftSelection, timing ...chan<- MarkerCardTiming) (<-chan Marker, <-chan error) {
-	return db.streamMarkerCards(ctx, track, zoom, bounds, speeds, aircraft, nil, false, timing...)
+	return db.streamMarkerCards(ctx, track, zoom, bounds, speeds, aircraft, RegionMarkerRead{}, timing...)
 }
 
 type MarkerCardPosition struct {
@@ -118,134 +156,380 @@ type MarkerCardPosition struct {
 }
 
 func (db *Database) StreamMarkerCardsAfter(ctx context.Context, zoom int, bounds Bounds, speeds []SpeedRange, aircraft AircraftSelection, after MarkerCardPosition, timing ...chan<- MarkerCardTiming) (<-chan Marker, <-chan error) {
-	return db.streamMarkerCards(ctx, "", zoom, bounds, speeds, aircraft, &after, false, timing...)
+	return db.streamMarkerCards(ctx, "", zoom, bounds, speeds, aircraft, RegionMarkerRead{After: &after}, timing...)
 }
 
-// StreamMarkerSummary projects just the fields the legacy date and track
-// summary needs. It does not read or decode measurement cards.
-func (db *Database) StreamMarkerSummary(ctx context.Context, zoom int, bounds Bounds, speeds []SpeedRange, aircraft AircraftSelection) (<-chan Marker, <-chan error) {
-	return db.streamMarkerCards(ctx, "", zoom, bounds, speeds, aircraft, nil, true)
+// RegionMarkerRead configures the historical delivery scan. SelectPage owns its
+// page for the duration of the call and runs on the sole delivery worker.
+type RegionMarkerRead struct {
+	After            *MarkerCardPosition
+	DateFrom, DateTo int64
+	PageSize         int
+	Prefetch         int
+	SQLCellZoom      int
+	ObservePage      func([]Marker)
+	SelectPage       func([]Marker) []Marker
+	Complete         func()
+	CardCache        *MarkerCardCache
+	CardRevision     string
+	CachedCandidates []Marker
 }
 
-func (db *Database) streamMarkerCards(ctx context.Context, track string, zoom int, bounds Bounds, speeds []SpeedRange, aircraft AircraftSelection, after *MarkerCardPosition, summary bool, timing ...chan<- MarkerCardTiming) (<-chan Marker, <-chan error) {
+func (db *Database) StreamRegionMarkerCards(ctx context.Context, zoom int, bounds Bounds, speeds []SpeedRange, aircraft AircraftSelection, read RegionMarkerRead, timing ...chan<- MarkerCardTiming) (<-chan Marker, <-chan error) {
+	return db.streamMarkerCards(ctx, "", zoom, bounds, speeds, aircraft, read, timing...)
+}
+
+type MarkerRegionSummary struct {
+	TrackCount   int   `json:"trackCount"`
+	MinTs        int64 `json:"minTs"`
+	MaxTs        int64 `json:"maxTs"`
+	VisibleCount int   `json:"visibleCount"`
+	VisibleMinTs int64 `json:"visibleMinTs"`
+	VisibleMaxTs int64 `json:"visibleMaxTs"`
+}
+
+// ReadMarkerRegionSummary reduces statistics in SQL. Go still normalizes
+// distinct track labels so the slider follows the legacy Unicode rules.
+func (db *Database) ReadMarkerRegionSummary(ctx context.Context, zoom int, bounds Bounds, speeds []SpeedRange, aircraft AircraftSelection, visible *Bounds) (MarkerRegionSummary, error) {
+	where, args := db.markerCardSelection("", zoom, bounds, speeds, aircraft)
+	visiblePredicate := "1=0"
+	if visible != nil {
+		next := func(offset int) string { return placeholder(db.Driver, len(args)+offset) }
+		visiblePredicate = "lat BETWEEN " + next(1) + " AND " + next(2) + " AND " + markerLongitudePredicate(next(3), next(4), visible.MinLon > visible.MaxLon)
+		// Anonymous placeholders are bound in textual order.
+		visibleArgs := []any{visible.MinLat, visible.MaxLat, visible.MinLon, visible.MaxLon}
+		if placeholder(db.Driver, 1) == "?" {
+			args = append(visibleArgs, args...)
+		} else {
+			args = append(args, visibleArgs...)
+		}
+	}
+	trackColumn := "trackID"
+	if db.Driver == "pgx" {
+		trackColumn = `trackID COLLATE "C" AS trackID`
+	}
+	query := formatSQL(`SELECT trackID, MIN(CASE WHEN date > 0 THEN date END),
+		MAX(CASE WHEN date > 0 THEN date END), COUNT(visible_date),
+		MIN(visible_date), MAX(visible_date)
+		FROM (SELECT %s,date,CASE WHEN date > 0 AND (%s)
+		THEN date END AS visible_date FROM markers WHERE %s) AS region
+		GROUP BY trackID`, trackColumn, visiblePredicate, where)
+	started := time.Now()
+	rows, err := db.DB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return MarkerRegionSummary{}, fmt.Errorf("query marker summary: %w", err)
+	}
+	defer rows.Close()
+	var summary MarkerRegionSummary
+	tracks := make(map[string]struct{})
+	var count uint64
+	defer func() {
+		profiler.Stage(ctx, "markers/sql-summary-query", started, time.Since(started))
+		profiler.Count(ctx, "markers/sql-summary-rows-read", count)
+	}()
+	for rows.Next() {
+		var track string
+		var first, last, visibleFirst, visibleLast sql.NullInt64
+		var visibleCount int
+		if err := rows.Scan(&track, &first, &last, &visibleCount, &visibleFirst, &visibleLast); err != nil {
+			return MarkerRegionSummary{}, fmt.Errorf("scan marker summary: %w", err)
+		}
+		count++
+		track = strings.TrimSpace(track)
+		if track != "" && !strings.HasPrefix(track, "live:") {
+			tracks[track] = struct{}{}
+		}
+		if first.Valid && (summary.MinTs == 0 || first.Int64 < summary.MinTs) {
+			summary.MinTs = first.Int64
+		}
+		summary.MaxTs = max(summary.MaxTs, last.Int64)
+		summary.VisibleCount += visibleCount
+		if visibleFirst.Valid && (summary.VisibleMinTs == 0 || visibleFirst.Int64 < summary.VisibleMinTs) {
+			summary.VisibleMinTs = visibleFirst.Int64
+		}
+		summary.VisibleMaxTs = max(summary.VisibleMaxTs, visibleLast.Int64)
+	}
+	summary.TrackCount = len(tracks)
+	return summary, rows.Err()
+}
+
+func (db *Database) markerCardSelection(track string, zoom int, bounds Bounds, speeds []SpeedRange, aircraft AircraftSelection) (string, []any) {
+	next := newPlaceholderGenerator(db.Driver)
+	var where strings.Builder
+	where.WriteString("zoom = " + next() + " AND lat BETWEEN " + next() + " AND " + next() + " AND " + markerLongitudePredicate(next(), next(), bounds.MinLon > bounds.MaxLon))
+	args := []any{zoom, bounds.MinLat, bounds.MaxLat, bounds.MinLon, bounds.MaxLon}
+	if track != "" {
+		where.WriteString(" AND trackID = " + next())
+		args = append(args, track)
+	}
+	appendMarkerSpeedFilter(&where, &args, speeds, db.Driver, []AircraftSelection{aircraft}, track == "" && wideMarkerViewport(bounds.MinLat, bounds.MinLon, bounds.MaxLat, bounds.MaxLon))
+	return where.String(), args
+}
+
+// Each SQL page is complete before its card query begins. This keeps the
+// delivery pipeline bounded even when PostgreSQL and the browser run at
+// different rates.
+func (db *Database) streamMarkerCards(ctx context.Context, track string, zoom int, bounds Bounds, speeds []SpeedRange, aircraft AircraftSelection, read RegionMarkerRead, timing ...chan<- MarkerCardTiming) (<-chan Marker, <-chan error) {
 	out := make(chan Marker)
 	failures := make(chan error, 1)
 	go func() {
 		defer close(out)
 		defer close(failures)
-		next := newPlaceholderGenerator(db.Driver)
-		var where strings.Builder
-		where.WriteString("zoom = " + next() + " AND lat BETWEEN " + next() + " AND " + next() + " AND " + markerLongitudePredicate(next(), next(), bounds.MinLon > bounds.MaxLon))
-		args := []any{zoom, bounds.MinLat, bounds.MaxLat, bounds.MinLon, bounds.MaxLon}
-		if track != "" {
-			where.WriteString(" AND trackID = " + next())
-			args = append(args, track)
+		if read.Complete != nil {
+			defer read.Complete()
 		}
-		appendMarkerSpeedFilter(&where, &args, speeds, db.Driver, []AircraftSelection{aircraft}, track == "" && wideMarkerViewport(bounds.MinLat, bounds.MinLon, bounds.MaxLat, bounds.MaxLon))
-		columns := "id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,COALESCE(device_name, '')"
-		if summary {
-			columns = "id,date,lon,lat,trackID"
+		where, args := db.markerCardSelection(track, zoom, bounds, speeds, aircraft)
+		if read.DateFrom != 0 {
+			where += " AND date >= " + placeholder(db.Driver, len(args)+1)
+			args = append(args, read.DateFrom)
 		}
-		base := "SELECT " + columns + " FROM markers WHERE " + where.String()
-		query := base + " ORDER BY date, id LIMIT 32"
-		pageArgs := args
-		pageSize := 32
-		const nextPageSize = 256
-		nextPage := formatSQL("%s AND (date > %s OR (date = %s AND id > %s)) ORDER BY date, id LIMIT %d",
-			base, placeholder(db.Driver, len(args)+1), placeholder(db.Driver, len(args)+2), placeholder(db.Driver, len(args)+3), nextPageSize)
-		if after != nil {
-			query, pageSize = nextPage, nextPageSize
-			pageArgs = append(args, after.Date, after.Date, after.ID)
+		if read.DateTo != 0 {
+			where += " AND date <= " + placeholder(db.Driver, len(args)+1)
+			args = append(args, read.DateTo)
+		}
+		const firstPageSize = 32
+		nextPageSize := read.PageSize
+		if nextPageSize == 0 {
+			nextPageSize = 256
+		}
+		base := "SELECT id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,COALESCE(device_name, '') AS device_name FROM markers WHERE " + where
+		cursor := formatSQL(" AND (date > %s OR (date = %s AND id > %s))",
+			placeholder(db.Driver, len(args)+1), placeholder(db.Driver, len(args)+2), placeholder(db.Driver, len(args)+3))
+		if db.Driver == "pgx" || db.Driver == "sqlite" {
+			cursor = formatSQL(" AND (date,id) > (%s,%s)", placeholder(db.Driver, len(args)+1), placeholder(db.Driver, len(args)+2))
+		}
+		firstQuery := base + " ORDER BY date, id LIMIT 32"
+		firstAfterQuery := base + cursor + " ORDER BY date,id LIMIT 32"
+		nextQuery := base + cursor + formatSQL(" ORDER BY date,id LIMIT %d", nextPageSize)
+		ranked := db.Driver == "pgx" && read.SQLCellZoom > 0
+		if ranked {
+			nextQuery = rankMarkerPage(nextQuery, read.SQLCellZoom)
 		}
 		var sample *MarkerCardTiming
 		if len(timing) > 0 && timing[0] != nil {
 			sample = &MarkerCardTiming{}
 		}
-		// Rows are sent by value. The scan destination and page stay with
-		// the producer and can be reused after the last row is delivered.
-		var scanTarget Marker
-		page := make([]Marker, 0, pageSize)
 		profiling := profiler.Enabled(ctx)
-		firstPage := true
-		for {
-			var pageStarted time.Time
-			if profiling && (summary || !firstPage) {
-				pageStarted = time.Now()
-			}
-			var err error
-			page, err = db.markerCardPage(ctx, query, pageArgs, page, &scanTarget, summary, sample)
-			if !pageStarted.IsZero() {
-				stage := "markers/sql-next-page"
-				if summary {
-					stage = "markers/sql-summary-page"
+		after := read.After
+		nextArgs := append(make([]any, 0, len(args)+3), args...)
+		var scanTarget Marker
+		initial := true
+		readPage := func(page []Marker, firstSample *MarkerCardTiming) ([]Marker, int, error) {
+			query, pageArgs, size := firstQuery, args, firstPageSize
+			useRank := after != nil && ranked && !initial
+			if after != nil {
+				query, size = nextQuery, nextPageSize
+				if initial {
+					query, size = firstAfterQuery, firstPageSize
 				}
-				profiler.Stage(ctx, stage, pageStarted, time.Since(pageStarted))
+				pageArgs = append(nextArgs[:len(args)], after.Date, after.ID)
+				if db.Driver != "pgx" && db.Driver != "sqlite" {
+					pageArgs = append(nextArgs[:len(args)], after.Date, after.Date, after.ID)
+				}
 			}
-			firstPage = false
-			if err == nil && !summary {
-				if sample == nil {
-					err = db.LoadMarkerCards(ctx, page)
-				} else {
-					started := time.Now()
-					err = db.LoadMarkerCards(ctx, page)
-					sample.Cards = time.Since(started)
+			if cap(page) < size {
+				page = make([]Marker, 0, size)
+			}
+			started := time.Now()
+			page, sourceRows, last, err := db.markerCardPage(ctx, query, pageArgs, page, &scanTarget, useRank, firstSample)
+			if profiling {
+				stage := "markers/sql-next-page"
+				if initial {
+					stage = "markers/sql-initial-page"
+				}
+				profiler.Stage(ctx, stage, started, time.Since(started))
+				profiler.Count(ctx, "markers/sql-rows-read", uint64(len(page)))
+				profiler.Count(ctx, "markers/sql-page-candidates", uint64(sourceRows))
+			}
+			initial = false
+			after = &last
+			return page, size - sourceRows, err
+		}
+		deliver := func(page []Marker, pageTiming *MarkerCardTiming) error {
+			var started time.Time
+			stage := func(name string, work func()) {
+				if profiling {
+					started = time.Now()
+				}
+				work()
+				if profiling {
+					profiler.Stage(ctx, name, started, time.Since(started))
+				}
+			}
+			if read.ObservePage != nil {
+				stage("markers/summary-compute", func() { read.ObservePage(page) })
+			}
+			if read.SelectPage != nil {
+				stage("markers/cell-compute", func() { page = read.SelectPage(page) })
+			}
+			if profiling || pageTiming != nil {
+				started = time.Now()
+			}
+			err := db.loadMarkerCards(ctx, page, read.CardCache, read.CardRevision)
+			if profiling || pageTiming != nil {
+				elapsed := time.Since(started)
+				profiler.Stage(ctx, "markers/cards-page", started, elapsed)
+				if pageTiming != nil {
+					pageTiming.Cards = elapsed
 					select {
-					case timing[0] <- *sample:
+					case timing[0] <- *pageTiming:
 					default:
 					}
-					sample = nil
 				}
 			}
 			if err != nil {
-				failures <- err
-				return
+				return err
+			}
+			if profiling {
+				started = time.Now()
 			}
 			for _, marker := range page {
 				select {
 				case out <- marker:
 				case <-ctx.Done():
-					return
+					return ctx.Err()
 				}
 			}
-			if len(page) < pageSize {
-				return
+			if profiling {
+				profiler.Stage(ctx, "markers/row-channel", started, time.Since(started))
 			}
-			last := page[len(page)-1]
-			query, pageSize = nextPage, nextPageSize
-			pageArgs = append(args, last.Date, last.Date, last.ID)
+			return nil
+		}
+		if read.CachedCandidates != nil {
+			size := firstPageSize
+			for len(read.CachedCandidates) != 0 {
+				count := min(size, len(read.CachedCandidates))
+				if err := deliver(read.CachedCandidates[:count], sample); err != nil {
+					failures <- err
+					return
+				}
+				read.CachedCandidates = read.CachedCandidates[count:]
+				sample = nil
+				size = nextPageSize
+			}
+			return
+		}
+		// The initial page is delivered before starting speculative reads.
+		page, remaining, err := readPage(nil, sample)
+		if err == nil {
+			err = deliver(page, sample)
+		}
+		if err != nil {
+			failures <- err
+			return
+		}
+		if remaining != 0 {
+			return
+		}
+		if read.Prefetch > 0 {
+			err = deliverPrefetchedMarkerPages(ctx.Done(), min(read.Prefetch, 2), readPage, deliver)
+			if err != nil {
+				failures <- err
+			}
+			return
+		}
+		for remaining == 0 {
 			clear(page)
-			page = page[:0]
-			if cap(page) < pageSize {
-				page = make([]Marker, 0, pageSize)
+			page, remaining, err = readPage(page[:0], nil)
+			if err == nil {
+				err = deliver(page, nil)
+			}
+			if err != nil {
+				failures <- err
+				return
 			}
 		}
 	}()
 	return out, failures
 }
 
-func (db *Database) markerCardPage(ctx context.Context, query string, args []any, page []Marker, marker *Marker, summary bool, timing *MarkerCardTiming) ([]Marker, error) {
+func deliverPrefetchedMarkerPages(stop <-chan struct{}, depth int, read func([]Marker, *MarkerCardTiming) ([]Marker, int, error), deliver func([]Marker, *MarkerCardTiming) error) error {
+	type batch struct {
+		markers []Marker
+		err     error
+	}
+	pages := make(chan batch, depth)
+	slots := make(chan struct{}, depth)
+	finished := make(chan struct{})
+	defer close(finished)
+	go func() {
+		defer close(pages)
+		for {
+			select {
+			case <-stop:
+				return
+			case <-finished:
+				return
+			case slots <- struct{}{}:
+			}
+			page, remaining, err := read(nil, nil)
+			select {
+			case <-stop:
+				return
+			case <-finished:
+				return
+			case pages <- batch{page, err}:
+			}
+			if remaining != 0 || err != nil {
+				return
+			}
+		}
+	}()
+	for page := range pages {
+		<-slots
+		if page.err != nil {
+			return page.err
+		}
+		if err := deliver(page.markers, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A record in the full ordered stream must also set a record on its page.
+// Carry the original keyset boundary even if the last row is discarded.
+func rankMarkerPage(pageQuery string, zoom int) string {
+	scale := int64(1) << min(zoom, 20)
+	return formatSQL(`WITH page AS MATERIALIZED (%s), ranked AS (
+		SELECT page.*, ROW_NUMBER() OVER (PARTITION BY trunc(lat*%d),trunc(lon*%d)
+			ORDER BY doseRate DESC,date DESC,trackID COLLATE "C",id) AS strength,
+			trunc(lat*%d) AS lat_cell,trunc(lon*%d) AS lon_cell
+		FROM page
+	), records AS (
+		SELECT ranked.*,MIN(strength) OVER (PARTITION BY lat_cell,lon_cell ORDER BY date,id
+			ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS previous
+		FROM ranked
+	), boundary AS (SELECT date,id,COUNT(*) OVER () AS source_count FROM page ORDER BY date DESC,id DESC LIMIT 1)
+	SELECT records.id,doseRate,records.date,lon,lat,countRate,zoom,speed,trackID,device_name,
+		boundary.date,boundary.id,boundary.source_count
+	FROM records CROSS JOIN boundary WHERE previous IS NULL OR strength < previous ORDER BY records.date,records.id`,
+		pageQuery, scale, scale, scale, scale)
+}
+
+func (db *Database) markerCardPage(ctx context.Context, query string, args []any, page []Marker, marker *Marker, ranked bool, timing *MarkerCardTiming) ([]Marker, int, MarkerCardPosition, error) {
 	var started time.Time
 	if timing != nil {
 		started = time.Now()
 	}
 	rows, err := db.DB.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("query marker cards: %w", err)
+		return nil, 0, MarkerCardPosition{}, fmt.Errorf("query marker cards: %w", err)
 	}
 	defer rows.Close()
 	if timing != nil {
 		timing.Query = time.Since(started)
 	}
+	var last MarkerCardPosition
+	var sourceRows int
+	destinations := []any{&marker.ID, &marker.DoseRate, &marker.Date, &marker.Lon, &marker.Lat,
+		&marker.CountRate, &marker.Zoom, &marker.Speed, &marker.TrackID, &marker.DeviceName}
+	if ranked {
+		destinations = append(destinations, &last.Date, &last.ID, &sourceRows)
+	}
 	for rows.Next() {
-		var err error
-		if summary {
-			err = rows.Scan(&marker.ID, &marker.Date, &marker.Lon, &marker.Lat, &marker.TrackID)
-		} else {
-			err = rows.Scan(&marker.ID, &marker.DoseRate, &marker.Date, &marker.Lon, &marker.Lat,
-				&marker.CountRate, &marker.Zoom, &marker.Speed, &marker.TrackID, &marker.DeviceName)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("scan marker card: %w", err)
+		if err := rows.Scan(destinations...); err != nil {
+			return nil, 0, MarkerCardPosition{}, fmt.Errorf("scan marker card: %w", err)
 		}
 		if timing != nil && len(page) == 0 {
 			timing.FirstRow = time.Since(started)
@@ -255,5 +539,11 @@ func (db *Database) markerCardPage(ctx context.Context, query string, args []any
 	if timing != nil {
 		timing.Page = time.Since(started)
 	}
-	return page, rows.Err()
+	if !ranked {
+		sourceRows = len(page)
+		if sourceRows != 0 {
+			last = MarkerCardPosition{Date: marker.Date, ID: marker.ID}
+		}
+	}
+	return page, sourceRows, last, rows.Err()
 }

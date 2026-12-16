@@ -31,6 +31,8 @@ type Defaults struct {
 	PGPassword   string
 	PGDatabase   string
 	SafecastLive bool
+	DataPath string
+	DEMPath string
 	DEM string
 	DEMSet bool `json:"-"`
 	ArchivePath  string
@@ -137,7 +139,7 @@ outer:
 		fmt.Fprintf(out, "%sRealtime:%s toggle Safecast live devices.%s\n", theme.AccentIfEnabled(), theme.ResetIfEnabled(), theme.ResetIfEnabled())
 		answers.SafecastLive = promptYesNo(reader, out, theme, "Enable Safecast realtime", answers.SafecastLive)
 
-		suggestedArchive := suggestArchivePath(answers.ArchivePath, answers.Port)
+		suggestedArchive := suggestArchivePath(answers.ArchivePath, answers.Port, answers.DataPath)
 		fmt.Fprintf(out, "%sArchives:%s JSON dumps live under a port-specific folder.%s\n", theme.AccentIfEnabled(), theme.ResetIfEnabled(), theme.ResetIfEnabled())
 		answers.ArchivePath = promptWithDefault(reader, out, theme, "Archive dir", suggestedArchive)
 
@@ -215,7 +217,7 @@ outer:
 			case "5":
 				answers.SafecastLive = promptYesNo(reader, out, theme, "Enable Safecast realtime", answers.SafecastLive)
 			case "6":
-				suggestedArchive = suggestArchivePath(answers.ArchivePath, answers.Port)
+				suggestedArchive = suggestArchivePath(answers.ArchivePath, answers.Port, answers.DataPath)
 				answers.ArchivePath = promptWithDefault(reader, out, theme, "JSON archive directory", suggestedArchive)
 			case "7":
 				answers.ImportEnable = promptYesNo(reader, out, theme, "Fetch initial import .tgz", answers.ImportEnable)
@@ -272,6 +274,8 @@ func existingDefaults(defaults Defaults) (Defaults, error) {
 	}
 	defaults.SupportEmail = defaultOr(defaults.SupportEmail, stored.SupportEmail)
 	defaults.ArchivePath = defaultOr(defaults.ArchivePath, stored.ArchivePath)
+	defaults.DataPath = defaultOr(defaults.DataPath, stored.DataPath)
+	defaults.DEMPath = defaultOr(defaults.DEMPath, stored.DEMPath)
 	defaults.SafecastLive = defaults.SafecastLive || stored.SafecastLive
 	if !defaults.DEMSet {
 		defaults.DEM = stored.DEM
@@ -424,7 +428,7 @@ func promptDatabaseConfig(reader *wizardInput, out io.Writer, theme colorTheme, 
 		return "", defaultOr(strings.TrimSpace(connection), answers.DBConn)
 	}
 
-	defaultPath := suggestFileDBPath(answers.DBType, answers.Port, answers.DBPath)
+	defaultPath := suggestFileDBPath(answers.DBType, answers.Port, answers.DBPath, answers.DataPath)
 	fmt.Fprintf(out, "%sFile database:%s the wizard will create directories if missing. Suggested path keeps port in the folder for clarity.%s\n", theme.AccentIfEnabled(), theme.ResetIfEnabled(), theme.ResetIfEnabled())
 	return promptWithDefault(reader, out, theme, "Database file path", defaultPath), ""
 }
@@ -444,24 +448,30 @@ func buildPostgresURI(previousURI, host, port, user, password, dbname string) st
 	return connection.String()
 }
 
-func suggestFileDBPath(dbType string, port int, existing string) string {
+func suggestFileDBPath(dbType string, port int, existing string, dataPaths ...string) string {
 	if existing != "" {
 		return existing
 	}
 	paths, err := resolveServicePaths(port)
 	if err != nil {
 		return ""
+	}
+	if len(dataPaths) > 0 {
+		paths = paths.withDataPath(dataPaths[0])
 	}
 	return filepath.Join(paths.data, "database."+dbType)
 }
 
-func suggestArchivePath(existing string, port int) string {
+func suggestArchivePath(existing string, port int, dataPaths ...string) string {
 	if existing != "" {
 		return existing
 	}
 	paths, err := resolveServicePaths(port)
 	if err != nil {
 		return ""
+	}
+	if len(dataPaths) > 0 {
+		paths = paths.withDataPath(dataPaths[0])
 	}
 	return filepath.Join(paths.data, "archives")
 }

@@ -590,7 +590,7 @@ func (db *Database) DeleteTrackZoomAggregates(ctx context.Context, trackID, dbTy
 	defer cancel()
 
 	return db.withSerializedConnectionFor(ctx, WorkloadGeneral, func(ctx context.Context, conn *sql.DB) error {
-		if err := db.execMarkerChange(ctx, conn, nil, query, trackID, 0); err != nil {
+		if err := db.execMarkerTrackRowsChange(ctx, conn, query, trackID, 0); err != nil {
 			return fmt.Errorf("delete track zoom aggregates: %w", err)
 		}
 		return nil
@@ -646,8 +646,8 @@ func (db *Database) UpdateTrackDeviceName(ctx context.Context, trackID, deviceNa
 	ph2 := placeholder(dbType, 2)
 	stmt := formatSQL(`UPDATE markers
 SET device_name = %s
-WHERE trackID = %s;`, ph, ph2)
-	if err := db.execMarkerChange(ctx, db.DB, nil, stmt, deviceName, trackID); err != nil {
+WHERE trackID = %s AND (device_name IS NULL OR device_name <> %s);`, ph, ph2, placeholder(dbType, 3))
+	if err := db.execMarkerTrackRowsChange(ctx, db.DB, stmt, deviceName, trackID, deviceName); err != nil {
 		return fmt.Errorf("update track device name: %w", err)
 	}
 	return nil
@@ -672,7 +672,7 @@ func (db *Database) FillMissingTrackDeviceName(ctx context.Context, trackID, dev
 	stmt := formatSQL(`UPDATE markers
 SET device_name = %s
 WHERE trackID = %s AND (device_name IS NULL OR device_name = '');`, ph, ph2)
-	if err := db.execMarkerChange(ctx, db.DB, nil, stmt, deviceName, trackID); err != nil {
+	if err := db.execMarkerTrackRowsChange(ctx, db.DB, stmt, deviceName, trackID); err != nil {
 		return fmt.Errorf("fill track device name: %w", err)
 	}
 	return nil

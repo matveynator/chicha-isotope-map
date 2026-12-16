@@ -41,7 +41,7 @@ func TestCesiumBrowser(t *testing.T) {
 	writeCesiumBrowserDEM(t, filepath.Join(workDir, "dem", "srtm90"))
 
 	server := exec.CommandContext(t.Context(), binaryPath, fmt.Sprintf("-port=%d", port),
-		"-environment=false", "-safecast-realtime=false", "-auto-locate-default=false",
+		"-dem-path="+filepath.Join(workDir, "dem"), "-environment=false", "-safecast-realtime=false", "-auto-locate-default=false",
 		"-osm-vector-light-style-url=", "-osm-vector-dark-style-url=")
 	server.Dir = workDir
 	logPath := filepath.Join(workDir, "server.log")
@@ -206,8 +206,11 @@ func writeCesiumBrowserDEM(t *testing.T, directory string) {
 	}
 	samples := make([]byte, 1201*1201*2)
 	for index := range 1201 * 1201 {
-		height := uint16(480 + index%1201/8) // Sample elevations are between 480 and 630 metres.
-		binary.BigEndian.PutUint16(samples[2*index:], height)
+		row, column := index/1201, index%1201
+		ridgeNorth := max(0, 130-max(row-300, 300-row))
+		ridgeEast := max(0, 140-max(column-276, 276-column))
+		height := 480 + column/8 + ridgeNorth*ridgeEast/10
+		binary.BigEndian.PutUint16(samples[2*index:], uint16(height))
 	}
 	if _, err := tile.Write(samples); err != nil {
 		t.Fatal(err)

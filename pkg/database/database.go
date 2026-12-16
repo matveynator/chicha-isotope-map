@@ -613,6 +613,10 @@ func (db *Database) EnsureIndexesAsync(ctx context.Context, cfg Config, logf fun
 	worker := func() {
 		logf("⏳ background index build scheduled (engine=%s). Listeners are up; pages may be slower until indexes are ready.", cfg.DBType)
 
+		if normalizeDBType(cfg.DBType) == "pgx" {
+			db.migratePostgresMaintenance(ctx, logf)
+		}
+
 		if err := db.backfillTracksTable(ctx, cfg.DBType, logf); err != nil {
 			logf("❌ track registry backfill failed: %v", err)
 		}
@@ -804,8 +808,6 @@ func desiredIndexesPortable(dbType string) []struct{ name, sql string } {
 				`CREATE INDEX IF NOT EXISTS idx_markers_zoom_date ON markers (zoom, date)`},
 			{"idx_markers_speed",
 				`CREATE INDEX IF NOT EXISTS idx_markers_speed ON markers (speed)`},
-			{"idx_tracks_trackid",
-				`CREATE INDEX IF NOT EXISTS idx_tracks_trackid ON tracks (trackID)`},
 			// Realtime history: keep per-device scans and bounds responsive.
 			{"idx_realtime_device_fetched",
 				`CREATE INDEX IF NOT EXISTS idx_realtime_device_fetched ON realtime_measurements (device_id, fetched_at)`},
@@ -1070,8 +1072,6 @@ CREATE TABLE IF NOT EXISTS short_links (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_short_links_target_lookup
-  ON short_links (target);
 CREATE INDEX IF NOT EXISTS idx_short_links_created
   ON short_links (created_at);
 
@@ -2557,9 +2557,9 @@ func (db *Database) GetLatestRealtimeByBounds(ctx context.Context, minLat, minLo
 	query := formatSQL(`
 SELECT id,device_id,transport,device_name,tube,country,value,unit,lat,lon,measured_at,extra
 FROM realtime_measurements
-WHERE lat BETWEEN %s AND %s AND %s
+WHERE lat BETWEEN %s AND %s AND %s AND measured_at >= %s
 ORDER BY device_id,fetched_at DESC;`, placeholder(dbType, 1), placeholder(dbType, 2),
-		markerLongitudePredicate(placeholder(dbType, 3), placeholder(dbType, 4), minLon > maxLon))
+		markerLongitudePredicate(placeholder(dbType, 3), placeholder(dbType, 4), minLon > maxLon), placeholder(dbType, 5))
 
 	var out []Marker
 	if ctx == nil {
@@ -2568,15 +2568,14 @@ ORDER BY device_id,fetched_at DESC;`, placeholder(dbType, 1), placeholder(dbType
 	ctx, cancel := context.WithTimeout(ctx, serializedWaitFloor)
 	defer cancel()
 
+	const daySeconds = int64((24 * time.Hour) / time.Second)
+	cutoff := time.Now().Unix() - daySeconds
 	err := db.withSerializedConnectionFor(ctx, WorkloadWebRead, func(jobCtx context.Context, conn *sql.DB) error {
-		rows, err := conn.QueryContext(jobCtx, query, minLat, maxLat, minLon, maxLon)
+		rows, err := conn.QueryContext(jobCtx, query, minLat, maxLat, minLon, maxLon, cutoff)
 		if err != nil {
 			return fmt.Errorf("query realtime: %w", err)
 		}
 		defer rows.Close()
-
-		now := time.Now().Unix()
-		const daySeconds = int64((24 * time.Hour) / time.Second)
 
 		seen := make(map[string]bool)
 		for rows.Next() {
@@ -2596,9 +2595,6 @@ ORDER BY device_id,fetched_at DESC;`, placeholder(dbType, 1), placeholder(dbType
 			}
 			if val <= 0 {
 				continue // ignore non-positive readings
-			}
-			if now-measured > daySeconds {
-				continue // drop devices that have been silent for more than a day
 			}
 			if seen[id] {
 				continue // keep the newest reading only once per device

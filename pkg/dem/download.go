@@ -37,6 +37,32 @@ func Directory(desktop bool, model Model) (string, error) {
 	return filepath.Abs(filepath.Join(root, "dem", string(model)))
 }
 
+// StableDirectory keeps standalone launches on one path. Adopt an existing
+// working-directory catalogue in place when initializing a user's default.
+func StableDirectory(model Model) (string, error) {
+	directory, err := Directory(true, model)
+	if err != nil {
+		return "", err
+	}
+	if _, err := os.Lstat(directory); !os.IsNotExist(err) {
+		return directory, nil
+	}
+	legacy, err := Directory(false, model)
+	if err != nil || legacy == directory {
+		return directory, nil
+	}
+	if entries, err := os.ReadDir(legacy); err != nil || len(entries) == 0 {
+		return directory, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(directory), 0o700); err != nil {
+		return "", err
+	}
+	if err := os.Symlink(legacy, directory); err != nil && !os.IsExist(err) {
+		return legacy, nil
+	}
+	return directory, nil
+}
+
 type tileDownload struct {
 	name string
 	url  string

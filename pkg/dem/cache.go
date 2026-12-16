@@ -65,7 +65,7 @@ func startRasterCache(stop <-chan struct{}, directory string, model Model, logf 
 	writesDone := make(chan struct{})
 	go func() {
 		defer close(writesDone)
-		writeDEMCache(stop, cache.writes)
+		writeDEMCache(stop, directory, cache.writes, logf)
 	}()
 	go func() {
 		defer close(done)
@@ -221,24 +221,6 @@ func (cache rasterCache) prepare(path, contents string, maintenance bool) {
 	select {
 	case cache.writes <- file:
 	default:
-	}
-}
-
-func writeDEMCache(stop <-chan struct{}, writes <-chan cacheFile) {
-	for {
-		select {
-		case file := <-writes:
-			_ = writeCacheFile(file.path, file.contents)
-		case <-stop:
-			for {
-				select {
-				case file := <-writes:
-					_ = writeCacheFile(file.path, file.contents)
-				default:
-					return
-				}
-			}
-		}
 	}
 }
 

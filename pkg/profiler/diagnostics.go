@@ -79,12 +79,16 @@ func Count(ctx context.Context, name string, value uint64) {
 	}
 	s, ok := ctx.Value(serviceKey{}).(*Service)
 	if ok {
-		s.Counter(name, value)
+		s.counter(name, value, markerScope(ctx))
 	}
 }
 
 // Counter lets background subsystems report work without borrowing an HTTP request.
 func (s *Service) Counter(name string, value uint64) {
+	s.counter(name, value, markerTraceScope{})
+}
+
+func (s *Service) counter(name string, value uint64, marker markerTraceScope) {
 	if s == nil || value == 0 {
 		return
 	}
@@ -93,12 +97,20 @@ func (s *Service) Counter(name string, value uint64) {
 		"dem/raster-hit", "dem/raster-miss", "dem/raster-eviction", "dem/raster-error", "dem/raster-loaded-bytes", "dem/raster-inflight-reused",
 		"dem/raw-read", "dem/zip-decompress", "dem/zip-decompress-bytes", "dem/admission-rejected", "dem/raster-cache-bytes",
 		"aircraft/tracks-scanned", "aircraft/tracks-unchanged", "aircraft/tracks-reclassified", "aircraft/json-bytes-decoded",
+		"markers/region-revision-unchanged", "markers/region-revision-changed", "markers/region-completed", "markers/region-failed",
+		"markers/sql-page-candidates", "markers/sql-rows-read", "markers/sql-summary-rows-read", "markers/sql-rows-delivered", "markers/card-keys", "markers/card-rows",
+		"markers/prepared-invalid", "markers/prepared-memory-hits", "markers/prepared-disk-hits", "markers/prepared-misses", "markers/prepared-generated-bytes",
+		"markers/candidate-cache-hits", "markers/candidate-cache-misses", "markers/candidate-cache-reused-rows",
+		"markers/card-cache-hits", "markers/card-cache-misses", "markers/card-cache-entries", "markers/card-cache-bytes", "markers/card-cache-evictions", "markers/card-budget-bytes",
+		"markers/prepared-summary-hits", "markers/prepared-summary-misses", "markers/prepared-reused-bytes",
+		"markers/prepared-admission-miss", "markers/prepared-incomplete", "markers/prepared-oversize",
+		"markers/prepared-budget-bytes", "markers/prepared-cache-bytes", "markers/prepared-build-reserved-bytes", "markers/prepared-cache-entries", "markers/prepared-cache-evictions",
 		"sse/raw-bytes", "sse/resumed-markers", "sse/resume-reset", "api/cache-hit", "api/cache-miss", "api/cache-expired":
 	default:
 		return
 	}
 	select {
-	case s.timings <- observation{route: "counter:" + name, start: time.Now(), value: value}:
+	case s.timings <- observation{route: "counter:" + name, start: time.Now(), value: value, marker: marker}:
 	default:
 	}
 }
@@ -142,6 +154,11 @@ func formatDiagnostics(routes map[string]*routeStats,requests []requestSample,om
 	}
 	if peak := routes["counter:dem/raster-cache-bytes"]; peak != nil {
 		fmt.Fprintf(&b, "- Decoded raster cache observed peak: %d bytes\n", peak.maximumValue)
+	}
+	for _,name:=range []string{"markers/card-cache-entries","markers/card-cache-bytes","markers/card-cache-evictions","markers/card-budget-bytes","markers/prepared-budget-bytes","markers/prepared-cache-bytes","markers/prepared-build-reserved-bytes","markers/prepared-cache-entries","markers/prepared-cache-evictions"}{
+		if peak:=routes["counter:"+name];peak!=nil{
+			fmt.Fprintf(&b,"- %s observed maximum: %d\n",name,peak.maximumValue)
+		}
 	}
 	b.WriteString("\n## HTTP response body bytes (not TCP wire bytes)\n")
 	names:=make([]string,0,len(routes))

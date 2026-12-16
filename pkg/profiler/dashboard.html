@@ -53,7 +53,7 @@ function correlations(){
   return matches.sort((a,b)=>b.server.DurationMS-a.server.DurationMS).slice(0,40);
 }
 function compactTimeline(events){
-  const milestones=events.filter(e=>/^(3d-|2d-|cesium-|viewport-|leaflet-|map-interface|visible-markers-complete|marker-frame)/.test(e.name));
+  const milestones=events.filter(e=>/^(3d-|2d-|cesium-|viewport-|leaflet-|map-interface|visible-markers-complete|marker-frame|render-slow-operation)/.test(e.name));
   const selected=new Set([...milestones.slice(0,35),...milestones.slice(-35),...events.slice(-25)]);
   return [...selected].sort((a,b)=>a.atMS-b.atMS);
 }

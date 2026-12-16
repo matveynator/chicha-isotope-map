@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
@@ -40,6 +41,23 @@ var captureClockScript []byte
 
 // BuildRevision is injected by release builds that disable automatic VCS metadata.
 var BuildRevision string
+
+// SourceRevision prefers the release stamp for builds made from an archive.
+func SourceRevision() (revision, modified string) {
+	revision = BuildRevision
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			switch setting.Key {
+			case "vcs.revision":
+				if revision == "" { revision = setting.Value }
+			case "vcs.modified":
+				modified = setting.Value
+			}
+		}
+	}
+	if revision == "" { revision = "unknown (build metadata unavailable)" }
+	return revision, modified
+}
 
 const profileLimit = 8 << 20
 
@@ -79,6 +97,7 @@ type observation struct {
 	elapsed time.Duration
 	value uint64
 	request *requestSample
+	marker markerTraceScope
 }
 type routeStats struct {
 	count uint64
@@ -96,10 +115,20 @@ var latencyBounds = [...]time.Duration{
 // New starts the diagnostic owner. The caller must explicitly enable the public
 // profiler; there is no password or transport restriction on its endpoints.
 func New(version, driver string, db *sql.DB, model ...string) (*Service, error) {
+	return NewInDirectory(version, driver, db, "", model...)
+}
+
+func NewInDirectory(version, driver string, db *sql.DB, dataPath string, model ...string) (*Service, error) {
 	// Use a private, process-specific directory to avoid symlink races or deleting
 	// another Pelora instance's recordings. Windows has no standard /tmp.
 	parent := "/tmp"
 	if runtime.GOOS == "windows" { parent = os.TempDir() }
+	if dataPath != "" {
+		parent = filepath.Join(dataPath, "profiles")
+		if err := os.MkdirAll(parent, 0o700); err != nil {
+			return nil, err
+		}
+	}
 	directory, err := os.MkdirTemp(parent, "pelora-profiler-")
 	if err != nil { return nil, fmt.Errorf("profiler temporary directory: %w", err) }
 	log.Printf("WARNING: Profiler enabled at /profiler/ (public access, no authentication); recordings: %s. Disable --profiler after testing.", directory)
@@ -124,6 +153,8 @@ func (s *Service) run() {
 	var routes map[string]*routeStats
 	var requests []requestSample
 	var omitted uint64
+	var markerTraces map[markerTraceScope]map[string]*routeStats
+	var markerTraceOmitted uint64
 	finished := make(chan *record, 1)
 	for {
 		select {
@@ -162,6 +193,8 @@ func (s *Service) run() {
 				current = state{Busy:true, Started:time.Now(), Seconds:c.seconds}
 				routes = make(map[string]*routeStats)
 				requests=nil; omitted=0
+				markerTraces = make(map[markerTraceScope]map[string]*routeStats)
+				markerTraceOmitted = 0
 				go func(started time.Time, seconds int, tracing bool, directory string) {
 					finished <- s.capture(started, time.Duration(seconds)*time.Second, tracing,directory)
 				}(current.Started,c.seconds,c.trace,directory)
@@ -170,6 +203,7 @@ func (s *Service) run() {
 		case event := <-s.timings:
 			if !current.Busy || !inObservationWindow(event,current.Started,current.Started.Add(time.Duration(current.Seconds)*time.Second)) { continue }
 			addObservation(routes,&requests,&omitted,event)
+			collectMarkerTrace(markerTraces, &markerTraceOmitted, event)
 
 		case result := <-finished:
 			// Include observations already queued before the recording completed.
@@ -177,10 +211,14 @@ func (s *Service) run() {
 				event:=<-s.timings
 				if !inObservationWindow(event,current.Started,current.Started.Add(time.Duration(current.Seconds)*time.Second)) { continue }
 				addObservation(routes,&requests,&omitted,event)
+			collectMarkerTrace(markerTraces, &markerTraceOmitted, event)
 			}
 			result.Requests=requests
 			result.Text += fmt.Sprintf("\nHTTP/counter observation window: %s to %s (requested interval; profile setup/teardown may differ).\n",current.Started.UTC().Format(time.RFC3339Nano),current.Started.Add(time.Duration(current.Seconds)*time.Second).UTC().Format(time.RFC3339Nano))+formatRoutes(routes)+formatDiagnostics(routes,requests,omitted)+aiGuide
-			result.Summary=aiSummary(result.Text,routes,requests,omitted)
+			markerReport := formatMarkerTraces(markerTraces, markerTraceOmitted)
+			result.Summary=aiSummary(result.Text,routes,requests,omitted) + formatMarkerTracesCompact(markerReport)
+			result.Text += markerReport
+			markerTraces = nil
 			current.Busy=false
 			current.Error=result.Error
 			if err:=persistRecord(result);err!=nil{
@@ -222,13 +260,16 @@ func (s *Service) Observe(next http.Handler) http.Handler {
 					id = candidate
 				}
 			}
+			if route == "/api/marker-regions/stream" {
+				ctx = context.WithValue(ctx, markerTraceKey{}, markerTraceScope{requestID: id, region: -1})
+			}
 			w.Header().Add("Server-Timing","pelora;desc=\""+id+"\"")
 			w.Header().Set("X-Pelora-Request-ID",id)
 			measured=&measuredWriter{ResponseWriter:w,start:start}
 			w=measured
 		}
 		defer func(){
-			event:=observation{route:route,start:start,elapsed:time.Since(start)}
+			event:=observation{route:route,start:start,elapsed:time.Since(start),marker:markerScope(ctx)}
 			if measured!=nil{
 				event.value=measured.bytes
 				event.request=&requestSample{ID:id,Route:route,Asset:safeAsset(r.URL.Path),Protocol:r.Proto,
@@ -260,12 +301,16 @@ func Stage(ctx context.Context, name string, start time.Time, elapsed time.Durat
 	switch name {
 	case "markers/first-send", "markers/sql-query", "markers/sql-first-row", "markers/sql-first-page", "markers/sql-next-page", "markers/sql-summary-page", "markers/cards",
 		"filtered/first-send", "filtered/sql-query", "filtered/sql-first-row", "filtered/sql-first-page", "filtered/cards",
+		"markers/sql-initial-page", "markers/sql-summary-query", "markers/sql-summary-scan",
+		"markers/cards-page", "markers/summary-compute", "markers/cell-compute", "markers/region-wall",
+		"markers/revision-query", "markers/dispatch-queue", "markers/event-channel", "markers/row-channel", "markers/summary-channel", "markers/prepared-queue", "markers/prepared-build",
+		"sse/write-frame", "sse/gzip-finish", "sse/transport-write",
 		"dem/queue", "dem/render", "dem/raster-load", "database/queue", "sse/serialize", "sse/flush", "sse/gzip-flush", "sse/transport-flush", "api/cache-load":
 	default:
 		return
 	}
 	select {
-	case s.timings <- observation{route: "stage:" + name, start: start, elapsed: elapsed}:
+	case s.timings <- observation{route: "stage:" + name, start: start, elapsed: elapsed, marker: markerScope(ctx)}:
 	default:
 	}
 }
@@ -471,11 +516,11 @@ func (s *Service) capture(start time.Time,duration time.Duration,tracing bool,di
 	r:=&record{Started:start,Directory:directory}
 	var b strings.Builder
 	fmt.Fprintf(&b,"# Pelora performance report\n\nReport schema: 2\nVersion: %s\nGo: %s\nPlatform: %s/%s\nDatabase: %s\nCPU count: %d\nGOMAXPROCS: %d\nStarted: %s\nRequested seconds: %.0f\n",s.version,runtime.Version(),runtime.GOOS,runtime.GOARCH,s.driver,runtime.NumCPU(),runtime.GOMAXPROCS(0),start.UTC().Format(time.RFC3339),duration.Seconds())
-	buildRevision:=BuildRevision
-	if buildRevision==""{buildRevision="unknown (build metadata unavailable)"}
-	if info,ok:=debug.ReadBuildInfo();ok{for _,v:=range info.Settings{if v.Key=="vcs.revision"&&v.Value!=""{buildRevision=v.Value};if v.Key=="vcs.modified"{fmt.Fprintf(&b,"%s: %s\n",v.Key,v.Value)}}}
+	buildRevision, modified := SourceRevision()
+	if modified != "" { fmt.Fprintf(&b,"vcs.modified: %s\n",modified) }
 	fmt.Fprintf(&b,"Git revision: %s\nDEM model: %s\n",buildRevision,s.model)
 	fmt.Fprintf(&b,"\n## Runtime snapshots (DB wait and GC counters are cumulative)\nBefore: %s\n",s.runtimeSnapshot())
+	postgresBefore := s.postgresSnapshot()
 	before:=make(map[string][]byte)
 	for _,name:=range []string{"allocs","block","mutex"}{if data,err:=snapshot(name);err==nil{before[name]=data}}
 	schedulerBefore,_:=schedulerCounts()
@@ -528,6 +573,7 @@ recording:
 	runtime.SetMutexProfileFraction(oldMutex)
 	r.Finished=time.Now()
 	fmt.Fprintf(&b,"After: %s\nActual seconds: %.2f\n",s.runtimeSnapshot(),r.Finished.Sub(start).Seconds())
+	b.WriteString(formatPostgresDelta(postgresBefore,s.postgresSnapshot()))
 	b.WriteString(schedulerSummary(schedulerBefore))
 	system=append(system,sampleSystem(start))
 	b.WriteString(systemSummary(system))
