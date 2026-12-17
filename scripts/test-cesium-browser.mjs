@@ -457,27 +457,37 @@ try {
       getComputedStyle(toggle).backgroundSize === icon.width + 'px ' + icon.height + 'px';
   })()`), 'Base map switch must match the circle and icon size of other desktop controls');
   // Simulate a ready preview without contacting the short-link service.
-  await run(`(() => {
+  const collapsedLink = await run(`(() => {
     const link = document.querySelector('#shortLinkDisplay');
-    window.testShortLinkCollapsed = link.getBoundingClientRect().toJSON();
-    link.dataset.href = 'https://example.test/12345';
-    setShortLinkLabel(link.dataset.href);
-    applyShortLinkMeasuredWidth('--short-link-url-width', link.dataset.href);
-    link.focus();
+    const initial = link.getBoundingClientRect();
+    applyShortLink({short: 'https://example.test/12345', target: location.href});
+    return {left: initial.left, right: initial.right, x: initial.left + initial.width / 2, y: initial.top + initial.height / 2};
   })()`);
-  await until(`(() => {
-    const link = document.querySelector('#shortLinkDisplay').getBoundingClientRect();
+  assert(collapsedLink, 'Could not initialise short-link preview');
+  await call('Input.dispatchMouseEvent', {type:'mouseMoved', x:collapsedLink.x, y:collapsedLink.y});
+  const shortLinkGeometry = `(() => {
+    const button = document.querySelector('#shortLinkDisplay');
+    const link = button.getBoundingClientRect();
     const qr = document.querySelector('#qrButton').getBoundingClientRect();
-    const initial = window.testShortLinkCollapsed;
-    return Math.abs(initial.right - qr.right) <= 1 &&
+    const initial = ${JSON.stringify(collapsedLink)};
+    return {ok: Math.abs(initial.right - qr.right) <= 1 &&
       Math.abs(link.right - qr.right) <= 1 &&
-      link.left < initial.left - 20 && link.top >= qr.bottom - 1;
-  })()`, 'The short link should expand to the left without moving its right edge');
+      link.left < initial.left - 20 && link.top >= qr.bottom - 1,
+      link: link.toJSON(), qr: qr.toJSON(), hover: button.matches(':hover'),
+      width: getComputedStyle(button).width, preview: button.dataset.href};
+  })()`;
+  let linkGeometry;
+  await until(async () => {
+    linkGeometry = await run(shortLinkGeometry);
+    return linkGeometry?.ok;
+  }, 'The short link should expand to the left without moving its right edge')
+    .catch(error => { throw new Error(error.message + '; geometry=' + JSON.stringify(linkGeometry)); });
   await until(`(() => {
     const tip = document.querySelector('.control-tooltip--visible');
     const link = document.querySelector('#shortLinkDisplay').getBoundingClientRect();
     return tip && tip.getBoundingClientRect().right <= link.left;
   })()`, 'The short-link tooltip should appear to the left');
+  await call('Input.dispatchMouseEvent', {type:'mouseMoved', x:1, y:1});
   await run(`document.querySelector('#shortLinkDisplay').blur(); resetShortLinkPreview();`);
   for (const selector of ['.upload-btn', '#locateButton', '.leaflet-control-layers-toggle', '#mapViewModeButton', '#qrButton']) {
     await run(`document.querySelector(${JSON.stringify(selector)}).dispatchEvent(new MouseEvent('mouseenter'))`);
@@ -1172,6 +1182,44 @@ try {
     Math.abs(Cesium.Cartographic.fromCartesian(point.position).height - 420000) < 1)`,
     'The orbital track did not reach Cesium at its stored height');
   console.log('Cesium full page: all filter combinations, 3D terrain, airborne and orbital-height primitives passed');
+
+  // Exercise the real mobile dock with the same server fixture, both with
+  // and without realtime controls. No live network request is needed.
+  for (const realtimeEnabled of [false, true]) {
+    const mobileSetup = await call('Page.addScriptToEvaluateOnNewDocument', {source:
+      `document.addEventListener('DOMContentLoaded', () => {
+        window.safecastRealtimeEnabled = ${realtimeEnabled};
+        window.safecastRealtimeDefault = false;
+      }, {once:true});`
+    });
+    await call('Emulation.setDeviceMetricsOverride', {width:320,height:680,deviceScaleFactor:1,mobile:false});
+    await open('view=2d&speed=ped,car');
+    await call('Page.removeScriptToEvaluateOnNewDocument', {identifier:mobileSetup.identifier});
+    for (const width of [320,390]) {
+      await call('Emulation.setDeviceMetricsOverride', {width,height:680,deviceScaleFactor:1,mobile:false});
+      await run(`document.querySelector('#mobileControlDock [data-mobile-panel="layers"]').click()`);
+      await until(`(() => {
+        const panel = document.querySelector('.mobile-dock-panel');
+        const selectors = ${JSON.stringify([...(realtimeEnabled ? ['#sfLive'] : []),'#sfPed','#sfCar','#sfPlane','#sfOrbit','.leaflet-control-layers-toggle'])};
+        const items = selectors.map(selector => {
+          const element = panel.querySelector(selector);
+          return element?.closest('.speed-filter-row') || element;
+        });
+        if (items.some(item => !item)) return false;
+        const bounds = panel.getBoundingClientRect();
+        const rects = items.map(item => item.getBoundingClientRect());
+        return rects.every((rect, i) => {
+          const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+          return rect.width > 0 && rect.height > 0 &&
+            rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1 &&
+            rect.top >= bounds.top - 1 && rect.bottom <= bounds.bottom + 1 &&
+            (i === 0 || rect.left >= rects[i-1].right - 1) && items[i].contains(hit);
+        });
+      })()`, 'Mobile filters must fit in one clickable row: width=' + width + ', live=' + realtimeEnabled);
+      await run(`document.querySelector('#mobileControlDock [data-mobile-panel="layers"]').click()`);
+    }
+  }
+  await call('Emulation.clearDeviceMetricsOverride');
   }
 } finally {
   if(socket)socket.close();
