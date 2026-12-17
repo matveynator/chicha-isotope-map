@@ -35,7 +35,7 @@ type Result struct {
 // Start provides an elevation-only service for callers without a terrain endpoint.
 func Start(stop <-chan struct{}, directory string, model Model, priority chan<- string, coverage <-chan map[string]struct{}, downloaded <-chan struct{}) (chan<- Request, <-chan struct{}) {
 	cacheStop := make(chan struct{})
-	cache := startRasterCache(cacheStop, directory, model, nil)
+	cache := startRasterCache(cacheStop, directory, model, diskSpaceAvailable, nil)
 	requests, elevationDone := startElevation(stop, cache, priority, coverage, downloaded)
 	done := make(chan struct{})
 	go func() {

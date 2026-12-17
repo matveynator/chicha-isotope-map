@@ -8331,10 +8331,10 @@ func writeVersionedMarkerRegion(store *database.Database, request *http.Request,
 	if profiling && cache != nil {
 		defer func() {
 			stats := cache.Stats()
-			profiler.Count(boundary, "markers/prepared-budget-bytes", uint64(stats.Budget))
-			profiler.Count(boundary, "markers/prepared-cache-bytes", uint64(stats.Bytes))
-			profiler.Count(boundary, "markers/prepared-build-reserved-bytes", uint64(stats.Reserved))
-			profiler.Count(boundary, "markers/prepared-cache-entries", uint64(stats.Entries))
+			profiler.CountSize(boundary, "markers/prepared-budget-bytes", stats.Budget)
+			profiler.CountSize(boundary, "markers/prepared-cache-bytes", stats.Bytes)
+			profiler.CountSize(boundary, "markers/prepared-build-reserved-bytes", stats.Reserved)
+			profiler.CountSize(boundary, "markers/prepared-cache-entries", int64(stats.Entries))
 			profiler.Count(boundary, "markers/prepared-cache-evictions", stats.Evictions)
 		}()
 	}
@@ -8345,15 +8345,19 @@ func writeVersionedMarkerRegion(store *database.Database, request *http.Request,
 			if err != nil {
 				return false
 			}
-			defer file.Close()
+			defer func() {
+				if err := file.Close(); err != nil {
+					log.Printf("close prepared marker package: %v", err)
+				}
+			}()
 			var payload string
-			var reused uint64
+			var reused int64
 			replayed, replayErr := replayPreparedRegion(boundary.Done(), file, after,
 				func(event, body, cursor string) error {
 					payload = body
 					return nil
 				}, func(block webdelivery.PreparedMarkerBlock, cursor string) error {
-					reused += uint64(block.RawBytes)
+					reused += int64(len(block.Payload))
 					return emitPrepared(block, cursor)
 				}, sign)
 			if replayErr != nil {
@@ -8393,7 +8397,7 @@ func writeVersionedMarkerRegion(store *database.Database, request *http.Request,
 			if emit("meta", payload, "") != nil {
 				return true
 			}
-			profiler.Count(boundary, "markers/prepared-reused-bytes", reused)
+			profiler.CountSize(boundary, "markers/prepared-reused-bytes", reused)
 			if file.InMemory() {
 				profiler.Count(boundary, "markers/prepared-memory-hits", 1)
 			} else {
@@ -8624,7 +8628,7 @@ func writeVersionedMarkerRegion(store *database.Database, request *http.Request,
 	if transfer.Send("done", "end") == nil && prepared != nil && summaryRecorded {
 		bytes := cache.Commit(preparedKey, prepared)
 		profiler.Stage(boundary, "markers/prepared-build", preparationStarted, time.Since(preparationStarted))
-		profiler.Count(boundary, "markers/prepared-generated-bytes", uint64(bytes))
+		profiler.CountSize(boundary, "markers/prepared-generated-bytes", int64(bytes))
 	}
 	return true
 }

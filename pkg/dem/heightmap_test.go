@@ -12,11 +12,15 @@ import (
 	"time"
 )
 
+// The test fixtures are small and should exercise actual writes on any test volume.
+func testCacheSpaceAvailable(string, uint64) bool { return true }
+
 func TestHeightmapUsesLocalSamplesAndEllipsoid(t *testing.T) {
 	directory := t.TempDir()
 	writeTestTile(t, directory, "N49E014")
 	stop := make(chan struct{})
-	handler, done := HeightmapHandler(stop, directory, SRTM90, func(Point) (float64, bool) { return 45, true })
+	cache := startRasterCache(stop, directory, SRTM90, testCacheSpaceAvailable, nil)
+	handler, done := heightmapHandler(stop, cache, func(Point) (float64, bool) { return 45, true }, ""), cache.done
 	t.Cleanup(func() { <-done })
 	t.Cleanup(func() {
 		select {
@@ -100,8 +104,9 @@ func TestHeightmapDiskCacheRevalidatesSourceFiles(t *testing.T) {
 	const path = HeightmapPrefix + "10/1106/230"
 	open := func() (http.Handler, func()) {
 		stop := make(chan struct{})
-		_, handler, done := StartMap(stop, directory, SRTM90, nil, nil, nil, func(Point) (float64, bool) { return 45, true }, "test-geoid", nil)
-		return handler, func() { close(stop); <-done }
+		cache := startRasterCache(stop, directory, SRTM90, testCacheSpaceAvailable, nil)
+		handler := heightmapHandler(stop, cache, func(Point) (float64, bool) { return 45, true }, "test-geoid")
+		return handler, func() { close(stop); <-cache.done }
 	}
 	request := func(handler http.Handler, path, validator string) *httptest.ResponseRecorder {
 		t.Helper()
@@ -163,7 +168,7 @@ func TestSRTMPreparedRasterFallsBackOnCorruption(t *testing.T) {
 	if err != nil || fromRaw {
 		t.Fatalf("first read: raw=%t err=%v", fromRaw, err)
 	}
-	if err := writeCacheFile(rawSRTM90Path(path), initial); err != nil {
+	if err := writeCacheFile(rawSRTM90Path(path), initial, testCacheSpaceAvailable); err != nil {
 		t.Fatal(err)
 	}
 	samples, fromRaw, err := loadSRTM90(path, name, rawSRTM90Path(path))

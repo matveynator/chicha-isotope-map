@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -38,15 +39,16 @@ func localRasterSource(directory, name string, model Model) (rasterSource, error
 
 // Keep the source archive for older installations and use its ZIP CRC to
 // validate the raw HGT. Both representations must describe the same samples.
-func loadSRTM90(path, name, prepared string) (samples string, rawHit bool, err error) {
+func loadSRTM90(archivePath, name, prepared string) (samples string, rawHit bool, err error) {
 	// #nosec G304 -- path is a generated tile filename or private temporary download.
-	archive, err := zip.OpenReader(path)
+	archive, err := zip.OpenReader(archivePath)
 	if err != nil {
 		return "", false, err
 	}
 	defer func() { err = errors.Join(err, archive.Close()) }()
 	for _, entry := range archive.File {
-		if filepath.Base(entry.Name) != name+".hgt" {
+		// Some SRTM v2.1 archives use lowercase coordinate names.
+		if !strings.EqualFold(path.Base(entry.Name), name+".hgt") {
 			continue
 		}
 		if entry.UncompressedSize64 != srtm90Bytes {
@@ -87,12 +89,12 @@ func readSRTM90Samples(reader io.Reader, checksum uint32, name string) (string, 
 	return samples.String(), nil
 }
 
-func writeCacheFile(path string, contents string) error {
+func writeCacheFile(path, contents string, spaceAvailable func(string, uint64) bool) error {
 	directory := filepath.Dir(path)
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return err
 	}
-	if !diskSpaceAvailable(directory, diskReserve+uint64(len(contents))) {
+	if !spaceAvailable(directory, diskReserve+uint64(len(contents))) {
 		return fmt.Errorf("DEM cache requires %d free bytes in %s", diskReserve+len(contents), directory)
 	}
 	file, err := os.CreateTemp(directory, ".dem-*")

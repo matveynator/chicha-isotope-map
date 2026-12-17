@@ -17,7 +17,7 @@ type derivedHeightmap struct {
 
 // The disk writer accounts for raw HGT files and derived heightmaps together.
 // Source archives, native DEM tiles and geoid files are outside this cache.
-func writeDEMCache(stop <-chan struct{}, directory string, writes <-chan cacheFile, logf func(string, ...any)) {
+func writeDEMCache(stop <-chan struct{}, directory string, writes <-chan cacheFile, spaceAvailable func(string, uint64) bool, logf func(string, ...any)) {
 	var rawBytes, storedHeightmapBytes int64
 	rawFiles := make(map[string]int64)
 	entries, _ := os.ReadDir(directory)
@@ -77,7 +77,7 @@ func writeDEMCache(stop <-chan struct{}, directory string, writes <-chan cacheFi
 		if filepath.Dir(file.path) == directory && strings.HasSuffix(file.path, ".hgt") {
 			next := rawBytes - rawFiles[file.path] + size
 			if next <= derivedDEMCacheBudget-derivedHeightmapBudget || size <= rawFiles[file.path] {
-				if writeCacheFile(file.path, file.contents) == nil {
+				if writeCacheFile(file.path, file.contents, spaceAvailable) == nil {
 					rawBytes = next
 					rawFiles[file.path] = size
 				}
@@ -86,7 +86,7 @@ func writeDEMCache(stop <-chan struct{}, directory string, writes <-chan cacheFi
 		}
 		next := storedHeightmapBytes - heightmaps[file.path] + size
 		if next <= derivedHeightmapBudget && (rawBytes+next <= derivedDEMCacheBudget || size <= heightmaps[file.path]) {
-			if writeCacheFile(file.path, file.contents) == nil {
+			if writeCacheFile(file.path, file.contents, spaceAvailable) == nil {
 				storedHeightmapBytes = next
 				heightmaps[file.path] = size
 			}

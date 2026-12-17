@@ -58,14 +58,14 @@ type rasterEntry struct {
 	raster raster
 }
 
-func startRasterCache(stop <-chan struct{}, directory string, model Model, logf func(string, ...any)) rasterCache {
+func startRasterCache(stop <-chan struct{}, directory string, model Model, spaceAvailable func(string, uint64) bool, logf func(string, ...any)) rasterCache {
 	done := make(chan struct{})
 	cache := rasterCache{directory: directory, model: model, stop: stop, writes: make(chan cacheFile, 8),
 		requests: make(chan rasterRequest), geoid: startTerrainGeoid(stop, directory, model), done: done}
 	writesDone := make(chan struct{})
 	go func() {
 		defer close(writesDone)
-		writeDEMCache(stop, directory, cache.writes, logf)
+		writeDEMCache(stop, directory, cache.writes, spaceAvailable, logf)
 	}()
 	go func() {
 		defer close(done)
