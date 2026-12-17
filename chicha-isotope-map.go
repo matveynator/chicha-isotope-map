@@ -43,6 +43,7 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"runtime/trace"
@@ -66,6 +67,7 @@ import (
 	"github.com/matveynator/chicha-isotope-map/pkg/importhttp"
 	"github.com/matveynator/chicha-isotope-map/pkg/jsonarchive"
 	"github.com/matveynator/chicha-isotope-map/pkg/logger"
+	"github.com/matveynator/chicha-isotope-map/pkg/orbit"
 	"github.com/matveynator/chicha-isotope-map/pkg/profiler"
 	"github.com/matveynator/chicha-isotope-map/pkg/qrlogoext"
 	"github.com/matveynator/chicha-isotope-map/pkg/radeximport"
@@ -1896,7 +1898,14 @@ func calculateSpeedForMarkers(markers []database.Marker) []database.Marker {
 	if len(markers) == 0 {
 		return markers
 	}
+	if orbit.Confirmed(markers[0].TrackID, markers) {
+		orbit.Calculate(markers)
+		return markers
+	}
+	return calculateTerrestrialSpeed(markers)
+}
 
+func calculateTerrestrialSpeed(markers []database.Marker) []database.Marker {
 	// 1) Chronological order to keep Δt positive and stable.
 	sort.Slice(markers, func(i, j int) bool { return markers[i].Date < markers[j].Date })
 
@@ -3688,6 +3697,7 @@ func fillOriginal(target *environment.Original, source environment.Original, ori
 		provenance[name] = recorded
 	}
 	before := len(provenance)
+	orbitalSourceChanged := false
 	if target.DeviceID == nil && source.DeviceID != nil {
 		target.PublicDeviceID = source.PublicDeviceID
 	}
@@ -3724,10 +3734,27 @@ func fillOriginal(target *environment.Original, source environment.Original, ori
 	recoverField(&target.MinuteCounts, source.MinuteCounts, "minuteCounts", origin, provenance)
 	recoverField(&target.TotalCounts, source.TotalCounts, "totalCounts", origin, provenance)
 	recoverField(&target.CountRate, source.CountRate, "reportedCPS", origin, provenance)
+	if orbit.IsRadLabISS(&source) {
+		if target.Source != source.Source || target.Format != source.Format {
+			target.Source, target.Format = source.Source, source.Format
+			orbitalSourceChanged = true
+			provenance["source"] = origin
+		}
+		for key, recorded := range source.Provenance {
+			if _, exists := provenance[key]; !exists {
+				provenance[key] = recorded
+			}
+		}
+		if source.OrbitalSourceSpeed != nil && (target.OrbitalSourceSpeed == nil ||
+			*target.OrbitalSourceSpeed != *source.OrbitalSourceSpeed || target.OrbitalSourceMethod != source.OrbitalSourceMethod) {
+			target.OrbitalSourceSpeed, target.OrbitalSourceMethod = source.OrbitalSourceSpeed, source.OrbitalSourceMethod
+			orbitalSourceChanged = true
+		}
+	}
 	if source.AtomCloud != nil {
 		recoverAtomCloudTelemetry(target, *source.AtomCloud, origin, provenance)
 	}
-	if len(provenance) == before {
+	if len(provenance) == before && !orbitalSourceChanged {
 		return false
 	}
 	target.Provenance = provenance
@@ -3952,6 +3979,10 @@ func linkSyncSource(ctx context.Context, store *database.Database, track, source
 }
 
 func reconcileExistingTrack(ctx context.Context, db *database.Database, track, source string, incoming []database.Marker, queueRefresh bool) error {
+	if orbit.Confirmed(track, incoming) {
+		return reconcileOrbitalTrack(ctx, db, track, incoming)
+	}
+
 	if _, err := recoverOriginalMeasurements(ctx.Done(), db, track, source, incoming); err != nil {
 		return err
 	}
@@ -4014,6 +4045,12 @@ func reconcileExistingTrack(ctx context.Context, db *database.Database, track, s
 		if !canAppend {
 			missing = nil
 		}
+		if orbit.Confirmed(track, originals) {
+			if err := loadOrbitalSourceMetadata(ctx, db, originals); err != nil {
+				return err
+			}
+			return repairOrbitLayers(ctx, db, track, originals, originals, missing)
+		}
 		all := calculateSpeedForMarkers(append(slices.Clone(originals), missing...))
 		missing = nil
 		for index, point := range all {
@@ -4031,6 +4068,202 @@ func reconcileExistingTrack(ctx context.Context, db *database.Database, track, s
 		return db.QueueTrackRefresh(ctx, track)
 	}
 	return nil
+}
+
+// Match acquisition positions and times so corrected dose readings can replace their originals.
+func reconcileOrbitalTrack(ctx context.Context, store *database.Database, track string, incoming []database.Marker) error {
+	previous, err := loadRawMarkersForZoomRebuild(ctx, store, store.Driver, track)
+	if err != nil {
+		return err
+	}
+	oldDetector, newDetector := orbit.DetectorPrefix(previous), orbit.DetectorPrefix(incoming)
+	if oldDetector != "" && newDetector != "" && oldDetector != newDetector {
+		return fmt.Errorf("measurement instrument does not match orbital track %s", track)
+	}
+	updated := slices.Clone(previous)
+	byTime := make(map[int64][]int, len(previous))
+	for index, marker := range previous {
+		byTime[marker.Date] = append(byTime[marker.Date], index)
+	}
+	matched := make([]bool, len(previous))
+	var added []database.Marker
+	pending := make(map[database.ArchiveMeasurement]struct{})
+	var replacements int
+	for _, marker := range incoming {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		position := environment.Location{Lat: marker.Lat, Lon: marker.Lon}
+		if !isValidDate(marker.Date) || !position.Valid() {
+			continue
+		}
+		applyOriginalMetadata(&marker)
+		marker.TrackID, marker.ID, marker.Zoom = track, 0, 0
+		match := -1
+		hits := 0
+		for _, index := range byTime[marker.Date] {
+			prior := previous[index]
+			if marker.Lat == prior.Lat && marker.Lon == prior.Lon || nearEnvironmentMarker(marker, prior) {
+				match = index
+				hits++
+			}
+		}
+		switch {
+		case hits == 1 && !matched[match]:
+			marker.ID = previous[match].ID
+			updated[match] = marker
+			matched[match] = true
+			replacements++
+		case hits == 1:
+			if database.ArchiveMeasurementOf(marker) != database.ArchiveMeasurementOf(updated[match]) {
+				return fmt.Errorf("ambiguous replacement for orbital marker %d", previous[match].ID)
+			}
+		case hits > 1:
+			return fmt.Errorf("ambiguous orbital measurements at %d", marker.Date)
+		default:
+			sample := database.ArchiveMeasurementOf(marker)
+			if _, duplicate := pending[sample]; !duplicate {
+				pending[sample] = struct{}{}
+				added = append(added, marker)
+			}
+		}
+	}
+	if replacements == 0 {
+		return fmt.Errorf("source measurements do not identify orbital track %s", track)
+	}
+	// A partial export may correct matching rows. Extending the run requires full coverage.
+	if replacements != len(previous) {
+		added = nil
+		if err := loadOrbitalSourceMetadata(ctx, store, updated); err != nil {
+			return err
+		}
+	}
+	return repairOrbitLayers(ctx, store, track, previous, updated, added)
+}
+
+func repairStoredOrbit(ctx context.Context, store *database.Database, track string) (bool, error) {
+	reference, err := store.ResolveOrbitTrack(ctx, track)
+	if err != nil {
+		return false, err
+	}
+	track = reference.StorageID
+	current, err := store.OrbitCalculationCurrent(ctx, track)
+	if err != nil {
+		return false, err
+	}
+	pending, err := store.TrackLayersNeedRepair(ctx, track)
+	if err != nil || current && !pending {
+		return false, err
+	}
+	originals, err := loadRawMarkersForZoomRebuild(ctx, store, store.Driver, track)
+	if err != nil {
+		return false, err
+	}
+	if err := loadOrbitalSourceMetadata(ctx, store, originals); err != nil {
+		return false, err
+	}
+	if !orbit.Confirmed(track, originals) {
+		return false, nil
+	}
+	return true, repairOrbitLayers(ctx, store, track, originals, originals, nil)
+}
+
+func loadOrbitalSourceMetadata(ctx context.Context, store *database.Database, originals []database.Marker) error {
+	for start := 0; start < len(originals); start += 500 {
+		page := originals[start:min(start+500, len(originals))]
+		keys := make([]string, 0, len(page))
+		positions := make([]int, 0, len(page))
+		for index, marker := range page {
+			if orbit.IsRadLabISS(marker.Original) || marker.Original != nil && marker.Original.OrbitalSpeedMethod != "" {
+				continue
+			}
+			keys = append(keys, database.EnvironmentMarkerKey(marker))
+			positions = append(positions, index)
+		}
+		if len(keys) == 0 {
+			continue
+		}
+		recovered, err := store.EnvironmentRecords(ctx, "recovered-original", keys, database.WorkloadArchive)
+		if err != nil {
+			return err
+		}
+		for index, key := range keys {
+			if recovered[key] != nil {
+				var original environment.Original
+				if err := json.Unmarshal(recovered[key], &original); err != nil {
+					return err
+				}
+				if orbit.IsRadLabISS(&original) {
+					page[positions[index]].Original = &original
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func repairOrbitLayers(ctx context.Context, store *database.Database, track string, originals, replacement, missing []database.Marker) error {
+	updated := append(slices.Clone(replacement), missing...)
+	for index := range updated {
+		applyOriginalMetadata(&updated[index])
+	}
+	orbit.Calculate(updated)
+	existing := make([]database.Marker, 0, len(originals))
+	added := make([]database.Marker, 0, len(missing))
+	for _, marker := range updated {
+		if marker.ID == 0 {
+			added = append(added, marker)
+		} else {
+			existing = append(existing, marker)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	reference, err := store.ResolveOrbitTrack(ctx, track)
+	if err != nil {
+		return err
+	}
+	publicID := reference.PublicID
+	if publicID == track && len(track) != 10 {
+		candidate := orbit.CompactTrackID(updated)
+		reference, err := store.ResolveOrbitTrack(ctx, candidate)
+		if err != nil {
+			return err
+		}
+		exists, err := store.TrackExists(ctx, candidate, store.Driver)
+		if err != nil {
+			return err
+		}
+		if !exists && reference.StorageID == candidate {
+			publicID = candidate
+		}
+	}
+	if len(added) == 0 && publicID == reference.PublicID && sameOrbitalMeasurements(originals, existing) {
+		current, err := store.OrbitCalculationCurrent(ctx, track)
+		if err != nil {
+			return err
+		}
+		pending, err := store.TrackLayersNeedRepair(ctx, track)
+		if err != nil || current && !pending {
+			return err
+		}
+	}
+	layers := precomputeMarkersForAllZoomLevels(updated)
+	for index := range layers {
+		layers[index].ID = 0
+	}
+	return store.ReplaceOrbitLayers(ctx, track, publicID, originals, existing, added, layers)
+}
+
+func sameOrbitalMeasurements(previous, current []database.Marker) bool {
+	return slices.EqualFunc(previous, current, func(before, after database.Marker) bool {
+		beforeArchive := environment.Value(before.Environmental).Archived
+		afterArchive := environment.Value(after.Environmental).Archived
+		before.Environmental, after.Environmental = nil, nil
+		before.DoseRateValid, after.DoseRateValid = false, false
+		return reflect.DeepEqual(before, after) && reflect.DeepEqual(beforeArchive, afterArchive)
+	})
 }
 
 // processTrackExportReader centralises the decoding and duplicate detection shared by
@@ -4086,26 +4319,89 @@ func processTrackExportReader(
 		return bounds, trackID, false, err
 	}
 
-	probe := pickIdentityProbe(markers, 128)
-	threshold := min(len(probe), 10)
-	if len(probe) > 0 {
-		if threshold == 0 {
-			threshold = len(probe)
+	orbital := orbit.Confirmed(trackID, markers)
+	existing := ""
+	if orbital && parsedTrackID != "" {
+		reference, err := db.ResolveOrbitTrack(ctx, parsedTrackID)
+		if err != nil {
+			return bounds, trackID, false, err
 		}
-		existing, detectErr := db.DetectExistingTrackID(probe, threshold, dbType)
-		if detectErr != nil {
-			return bounds, trackID, false, fmt.Errorf("detect duplicate: %w", detectErr)
+		candidate := reference.StorageID
+		history, found, err := db.FindImportHistory(ctx, "orbital-export", parsedTrackID, dbType)
+		if err != nil {
+			return bounds, trackID, false, err
 		}
-		if existing != "" {
-			if err := reconcileExistingTrack(ctx, db, existing, "chicha-export", markers, true); err != nil {
-				return bounds, existing, false, err
-			}
-			logT(existing, "CIM", "duplicate payload matches existing track; skipping import")
-			return bounds, existing, false, nil
+		if found {
+			candidate = history.TrackID
+		}
+		found, err = db.TrackExists(ctx, candidate, dbType)
+		if err != nil {
+			return bounds, trackID, false, err
+		}
+		if found {
+			existing = candidate
 		}
 	}
-
-	storedBounds, finalTrackID, err := processAndStoreMarkersWithContext(ctx, markers, trackID, db, dbType)
+	if existing == "" {
+		probe := pickIdentityProbe(markers, 128)
+		var err error
+		detector := ""
+		if orbital {
+			detector = orbit.DetectorPrefix(probe)
+		}
+		if detector != "" {
+			existing, err = db.DetectExistingOrbitalTrackID(probe, min(len(probe), 10), dbType, detector)
+		} else {
+			existing, err = db.DetectExistingTrackID(probe, min(len(probe), 10), dbType)
+		}
+		if err != nil {
+			return bounds, trackID, false, fmt.Errorf("detect duplicate: %w", err)
+		}
+	}
+	if existing != "" {
+		if orbital {
+			if err := reconcileOrbitalTrack(ctx, db, existing, markers); err != nil {
+				return bounds, existing, false, err
+			}
+		} else if err := reconcileExistingTrack(ctx, db, existing, "chicha-export", markers, true); err != nil {
+			return bounds, existing, false, err
+		}
+		if orbital && parsedTrackID != "" {
+			if err := db.EnsureImportHistory(ctx, "orbital-export", parsedTrackID, existing, "imported", "", dbType); err != nil {
+				return bounds, existing, false, err
+			}
+		}
+		return bounds, existing, false, nil
+	}
+	if orbital {
+		for index := range markers {
+			markers[index].Transport = database.OrbitTransport
+		}
+		trackID = orbit.CompactTrackID(markers)
+		reference, err := db.ResolveOrbitTrack(ctx, trackID)
+		if err != nil {
+			return bounds, trackID, false, err
+		}
+		exists, err := db.TrackExists(ctx, reference.StorageID, dbType)
+		if err != nil {
+			return bounds, trackID, false, err
+		}
+		if exists {
+			if err := reconcileOrbitalTrack(ctx, db, reference.StorageID, markers); err != nil {
+				return bounds, trackID, false, err
+			}
+			if parsedTrackID != "" {
+				if err := db.EnsureImportHistory(ctx, "orbital-export", parsedTrackID, reference.StorageID, "imported", "", dbType); err != nil {
+					return bounds, trackID, false, err
+				}
+			}
+			return bounds, reference.StorageID, false, nil
+		}
+	}
+	storedBounds, finalTrackID, err := processAndStoreMarkersWithContextOptions(ctx, markers, trackID, db, dbType, false, database.WorkloadUserUpload)
+	if err == nil && orbital && parsedTrackID != "" {
+		err = db.EnsureImportHistory(ctx, "orbital-export", parsedTrackID, finalTrackID, "imported", "", dbType)
+	}
 	if err != nil {
 		return storedBounds, finalTrackID, false, err
 	}
@@ -4550,7 +4846,6 @@ func processChichaTrackJSON(
 
 	markers := make([]database.Marker, 0, len(payload.Markers))
 	for _, item := range payload.Markers {
-		ts := extractUnixSeconds(item.TimeUnix, item.TimeUTC)
 		dose := item.DoseMicroSvH
 		if dose == 0 && item.DoseMicroRoentgenH != 0 {
 			dose = item.DoseMicroRoentgenH / microRoentgenPerMicroSievert
@@ -4613,6 +4908,8 @@ func processChichaTrackJSON(
 		if original == nil {
 			original = &environment.Original{Format: "chicha-track-json", Altitude: item.AltitudeM, Temperature: item.TemperatureC, Humidity: item.HumidityPercent, CountRate: item.CountRateCPS}
 		}
+		ts := orbit.NormalizeImportTime(original, item.TimeUnix, item.TimeUTC)
+		orbit.CaptureSource(original, item.SpeedMS, item.SpeedKMH)
 		markers = append(markers, database.Marker{
 			Original:         original,
 			ID:               0,
@@ -4648,21 +4945,6 @@ func processChichaTrackJSON(
 
 	logT(trackID, "ChichaJSON", "parsed %d markers", len(markers))
 	return processAndStoreMarkers(markers, trackID, db, dbType)
-}
-
-func extractUnixSeconds(timeUnix int64, timeUTC string) int64 {
-	if timeUnix > 1_000_000_000_000 {
-		return timeUnix / 1000
-	}
-	if timeUnix > 0 {
-		return timeUnix
-	}
-	if strings.TrimSpace(timeUTC) != "" {
-		if ts, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(timeUTC)); err == nil {
-			return ts.Unix()
-		}
-	}
-	return 0
 }
 
 func normalizeRadiationList(values []string) []string {
@@ -4858,8 +5140,13 @@ func processAndStoreMarkersWithContextOptions(
 		markers[i].TrackID = trackID
 	}
 
+	orbitalCandidate := orbit.IsLegacyTrack(trackID)
 	for index := range markers {
-		applyOriginalMetadata(&markers[index])
+		marker := &markers[index]
+		applyOriginalMetadata(marker)
+		orbitalCandidate = orbitalCandidate || marker.Transport == database.OrbitTransport ||
+			(marker.Original != nil && marker.Original.Format == "nasa-radlab-csv") ||
+			orbit.IsISSDetector(marker.Detector) || orbit.IsISSDetector(marker.DeviceName)
 	}
 
 	// ── step 3: light filters ───────────────────────────────────────
@@ -4872,14 +5159,36 @@ func processAndStoreMarkersWithContextOptions(
 		return bbox, trackID, fmt.Errorf("all markers filtered out")
 	}
 
+	// ── step 4: speed calculation (pure Go) ─────────────────────────
+	if orbitalCandidate {
+		markers = calculateSpeedForMarkers(markers)
+	} else {
+		markers = calculateTerrestrialSpeed(markers)
+	}
+	orbital := markers[0].Transport == database.OrbitTransport
+	if orbital && probeExisting {
+		compactID := orbit.CompactTrackID(markers)
+		if compactID != trackID {
+			exists, err := db.TrackExists(ctx, compactID, dbType)
+			if err != nil {
+				return bbox, trackID, err
+			}
+			if exists {
+				return bbox, trackID, fmt.Errorf("orbital track ID %s is already in use", compactID)
+			}
+			trackID = compactID
+			for index := range markers {
+				markers[index].TrackID = trackID
+			}
+		}
+	}
+
 	// Keep the track registry in sync so pagination queries avoid expensive DISTINCT scans.
 	if err := db.EnsureTrackPresence(ctx, trackID, dbType); err != nil {
 		return bbox, trackID, err
 	}
 
-	// ── step 4: speed calculation (pure Go) ─────────────────────────
-	markers = calculateSpeedForMarkers(markers)
-	if len(archiveSpeeds) != 0 && len(archiveSpeeds[0]) != 0 {
+	if !orbital && len(archiveSpeeds) != 0 && len(archiveSpeeds[0]) != 0 {
 		for index, marker := range markers {
 			if previousSpeed, known := archiveSpeeds[0][database.ArchiveMeasurementOf(marker)]; known {
 				markers[index].Speed = previousSpeed
@@ -4971,7 +5280,11 @@ func processAndStoreMarkersWithContextOptions(
 	<-progressDone
 
 	logT(trackID, "Store", "✔ stored (new %d markers)", len(allZoom))
-	if insertLane == database.WorkloadUserUpload {
+	if orbital {
+		if err := db.PublishOrbit(ctx, trackID); err != nil {
+			return bbox, trackID, err
+		}
+	} else if insertLane == database.WorkloadUserUpload {
 		if err := db.QueueTrackRefresh(context.Background(), trackID); err != nil {
 			logT(trackID, "DEM", "queue elevation: %v", err)
 		}
@@ -6236,7 +6549,7 @@ func uploadLocalFiles(ctx context.Context, filePaths []string, emitProgress func
 			var imported bool
 			bbox, trackID, imported, err = processTrackExportFile(ctx, openedFile, trackID, db, *dbType)
 			if err == nil && !imported {
-				logT(trackID, "Upload", "skipped duplicate legacy payload")
+				logT(trackID, "Upload", "reconciled existing legacy track")
 			}
 		case ".json":
 			raw, readErr := io.ReadAll(openedFile)
@@ -6253,7 +6566,7 @@ func uploadLocalFiles(ctx context.Context, filePaths []string, emitProgress func
 				bbox, trackID, err = processAtomFastData(raw, trackID, db, *dbType)
 			}
 			if err == nil && !imported {
-				logT(trackID, "Upload", "skipped duplicate track export JSON")
+				logT(trackID, "Upload", "reconciled existing JSON track")
 			}
 		case ".tgz", ".tar.gz":
 			backgroundImport = true
@@ -6359,12 +6672,12 @@ func uploadLocalFiles(ctx context.Context, filePaths []string, emitProgress func
 		}, http.StatusOK, nil
 	}
 
+	publicID := publicUploadedTrackID(ctx, db, trackID)
 	trackURL := "/"
 	if hasBounds {
 		trackURL = fmt.Sprintf(
-			"/trackid/%s?minLat=%f&minLon=%f&maxLat=%f&maxLon=%f&zoom=14&layer=%s",
-			trackID, global.MinLat, global.MinLon, global.MaxLat, global.MaxLon,
-			"OpenStreetMap",
+			"/trackid/%s?minLat=%f&minLon=%f&maxLat=%f&maxLon=%f&zoom=14",
+			publicID, global.MinLat, global.MinLon, global.MaxLat, global.MaxLon,
 		)
 	}
 	if spectrumNeedsManualPoint {
@@ -6373,7 +6686,7 @@ func uploadLocalFiles(ctx context.Context, filePaths []string, emitProgress func
 	}
 	return map[string]interface{}{
 		"status":                   "success",
-		"trackID":                  trackID,
+		"trackID":                  publicID,
 		"trackURL":                 trackURL,
 		"mapBounds":                global,
 		"hasMapBounds":             hasBounds,
@@ -6703,6 +7016,17 @@ func desktopAdminStatusHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func publicUploadedTrackID(ctx context.Context, store *database.Database, trackID string) string {
+	if store == nil || len(trackID) <= 10 {
+		return trackID
+	}
+	reference, err := store.ResolveOrbitTrack(ctx, trackID)
+	if err != nil {
+		return trackID
+	}
+	return reference.PublicID
+}
+
 func uploadHandler(w http.ResponseWriter, r *http.Request) {
 	const maximumUploadBytes = 110 << 20
 	r.Body = http.MaxBytesReader(w, r.Body, maximumUploadBytes)
@@ -6786,7 +7110,7 @@ func uploadHandler(w http.ResponseWriter, r *http.Request) {
 			var imported bool
 			bbox, trackID, imported, err = processTrackExportFile(r.Context(), f, trackID, db, *dbType)
 			if err == nil && !imported {
-				logT(trackID, "Upload", "skipped duplicate legacy payload")
+				logT(trackID, "Upload", "reconciled existing legacy track")
 			}
 		case ".json":
 			raw, readErr := io.ReadAll(f)
@@ -6804,7 +7128,7 @@ func uploadHandler(w http.ResponseWriter, r *http.Request) {
 				bbox, trackID, err = processAtomFastData(raw, trackID, db, *dbType)
 			}
 			if err == nil && !imported {
-				logT(trackID, "Upload", "skipped duplicate track export JSON")
+				logT(trackID, "Upload", "reconciled existing JSON track")
 			}
 		case ".tgz":
 			backgroundImport = true
@@ -6877,12 +7201,12 @@ func uploadHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	publicID := publicUploadedTrackID(r.Context(), db, trackID)
 	trackURL := "/"
 	if hasBounds {
 		trackURL = fmt.Sprintf(
-			"/trackid/%s?minLat=%f&minLon=%f&maxLat=%f&maxLon=%f&zoom=14&layer=%s",
-			trackID, global.MinLat, global.MinLon, global.MaxLat, global.MaxLon,
-			"OpenStreetMap")
+			"/trackid/%s?minLat=%f&minLon=%f&maxLat=%f&maxLon=%f&zoom=14",
+			publicID, global.MinLat, global.MinLon, global.MaxLat, global.MaxLon)
 	}
 	if spectrumNeedsManualPoint {
 		// Force modal-first UX for spectrum uploads that require an explicit user decision.
@@ -7377,6 +7701,10 @@ func geoIPLookup(ctx context.Context, ip string) (float64, float64, error) {
 }
 
 func mapHandler(w http.ResponseWriter, r *http.Request) {
+	renderMapPage(w, r, database.OrbitTrackReference{}, nil)
+}
+
+func renderMapPage(w http.ResponseWriter, r *http.Request, track database.OrbitTrackReference, initialBounds *database.TrackViewBounds) {
 	started := time.Now()
 	lang := getPreferredLanguage(r)
 	displayVersion := resolveDisplayVersion()
@@ -7404,7 +7732,29 @@ func mapHandler(w http.ResponseWriter, r *http.Request) {
 	// Default social preview stays stable so crawlers have a reliable fallback.
 	defaultSocialImage := activeLogoConfig.ImageURL
 
+	var orbitalRevision string
+	if db != nil && (track.StorageID != "" || db.Driver == "clickhouse") {
+		// Revision-aware map streams already validate cached viewport coverage.
+		revision, err := db.OrbitRevision(r.Context(), track.StorageID)
+		if err != nil {
+			log.Printf("map orbital revision: %v", err)
+		}
+		orbitalRevision = revision
+	}
+	view := r.URL.Query().Get("view")
+	if initialBounds == nil && track.StorageID != "" && orbitalRevision != "" && !strings.EqualFold(view, "2d") {
+		bounds, found, err := db.MarkerTrackBounds(r.Context(), track.StorageID, 0)
+		if err == nil && found {
+			initialBounds = &bounds
+		}
+	}
+	orbitalTrack := track.StorageID != "" && (orbitalRevision != "" ||
+		orbit.IsLegacyTrack(track.StorageID) && initialBounds != nil && initialBounds.MaxAltitudeM != nil && *initialBounds.MaxAltitudeM > 100_000)
 	data := struct {
+		OrbitalTrack        bool
+		OrbitalRevision     string
+		TrackStorageID      string
+		InitialTrackBounds  *database.TrackViewBounds
 		Version             string
 		DisplayDomain       string
 		AssetBase           string
@@ -7434,11 +7784,15 @@ func mapHandler(w http.ResponseWriter, r *http.Request) {
 		DesktopNativeUpload bool
 		ChichaGitHubURL     string
 	}{
+		OrbitalTrack:        orbitalTrack,
+		OrbitalRevision:     orbitalRevision,
+		TrackStorageID:      track.StorageID,
+		InitialTrackBounds:  initialBounds,
 		Version:             displayVersion,
 		DisplayDomain:       displayDomain,
 		AssetBase:           embeddedWebAssets.Base(),
 		ProfilerEnabled:     *profilerEnabled,
-		PreloadGlobe:        strings.EqualFold(r.URL.Query().Get("view"), "3d"),
+		PreloadGlobe:        strings.EqualFold(view, "3d") || (view == "" && initialBounds != nil),
 		Lang:                lang,
 		DefaultLat:          *defaultLat,
 		DefaultLon:          *defaultLon,
@@ -7734,14 +8088,34 @@ func trackHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "TrackID not provided", http.StatusBadRequest)
 		return
 	}
-	trackID := parts[2] // всё равно понадобится в JS
+	trackID := parts[2]
+	reference := database.OrbitTrackReference{StorageID: trackID, PublicID: trackID}
+	var initialBounds *database.TrackViewBounds
+	if db != nil {
+		resolved, err := db.ResolveOrbitTrack(r.Context(), trackID)
+		if err != nil {
+			log.Printf("resolve orbital track: %v", err)
+		} else {
+			reference = resolved
+		}
+		if reference.PublicID != trackID {
+			target := &url.URL{Path: "/trackid/" + reference.PublicID, RawQuery: r.URL.RawQuery}
+			http.Redirect(w, r, target.String(), http.StatusTemporaryRedirect)
+			return
+		}
+		if reference.PublicID != reference.StorageID || orbit.IsLegacyTrack(reference.StorageID) {
+			bounds, found, err := db.MarkerTrackBounds(r.Context(), reference.StorageID, 0)
+			if err == nil && found {
+				initialBounds = &bounds
+			}
+		}
+	}
 	recordActivity(r, database.AnalyticsEvent{
 		Kind:    "track_page_view",
-		TrackID: trackID,
+		TrackID: reference.StorageID,
 		Detail:  encodeActivityDetail(map[string]any{"track_id": trackID}),
 	})
-
-	mapHandler(w, r)
+	renderMapPage(w, r, reference, initialBounds)
 }
 
 // qrPngHandler generates a QR code image for a given URL.
@@ -7804,17 +8178,41 @@ func qrPngHandler(w http.ResponseWriter, r *http.Request) {
 func markerSpeedSelection(tags string) ([]database.SpeedRange, database.AircraftSelection) {
 	var ranges []database.SpeedRange
 	aircraft := database.AircraftUnfiltered
+	orbital := false
 	for _, tag := range strings.Split(tags, ",") {
-		if speedRange, known := speedCatalog[tag]; known {
-			ranges = append(ranges, database.SpeedRange(speedRange))
-			if tag == "plane" {
-				aircraft = database.AircraftInclude
-			} else if aircraft == database.AircraftUnfiltered {
-				aircraft = database.AircraftExclude
+		switch tag {
+		case "orbit":
+			orbital = true
+		case "flight":
+			ranges = append(ranges, database.SpeedRange(speedCatalog["plane"]))
+			if aircraft != database.AircraftInclude {
+				aircraft = database.AircraftFlight
+			}
+		default:
+			if speedRange, known := speedCatalog[tag]; known {
+				ranges = append(ranges, database.SpeedRange(speedRange))
+				if tag == "plane" {
+					aircraft = database.AircraftInclude
+				} else if aircraft == database.AircraftUnfiltered {
+					aircraft = database.AircraftExclude
+				}
 			}
 		}
 	}
+	if orbital {
+		switch aircraft {
+		case database.AircraftFlight:
+			aircraft = database.AircraftFlightAndOrbit
+		case database.AircraftUnfiltered, database.AircraftExclude:
+			aircraft = database.AircraftOrbit
+		}
+	}
 	return ranges, aircraft
+}
+
+func flightMarkerSelection(selection database.AircraftSelection) bool {
+	return selection == database.AircraftInclude || selection == database.AircraftOrbit ||
+		selection == database.AircraftFlight || selection == database.AircraftFlightAndOrbit
 }
 
 func airborneMatches(query url.Values) bool {
@@ -7877,6 +8275,13 @@ type environmentMessage struct {
 type markerGeoid func(environment.Location) *float64
 
 func attachEllipsoidHeight(marker *database.Marker, geoid markerGeoid) {
+	if marker.Transport == database.OrbitTransport {
+		if marker.AltitudeValid && marker.Altitude > 100_000 && marker.Altitude <= 2_000_000 {
+			height := marker.Altitude
+			marker.EllipsoidHeight = &height
+		}
+		return
+	}
 	if geoid == nil || marker.PopupAltitude == nil || marker.PopupAltitude.SeaLevel == nil {
 		return
 	}
@@ -8045,7 +8450,7 @@ func streamFilteredMarkers(boundary context.Context, store *database.Database, q
 	dateFrom, _ := strconv.ParseInt(query.Get("dateFrom"), 10, 64)
 	dateTo, _ := strconv.ParseInt(query.Get("dateTo"), 10, 64)
 	ranges, aircraft := markerSpeedSelection(query.Get("speeds"))
-	if len(ranges) == 0 {
+	if len(ranges) == 0 && aircraft != database.AircraftOrbit {
 		_ = send(environmentMessage{Event: "done"})
 		return
 	}
@@ -8055,13 +8460,17 @@ func streamFilteredMarkers(boundary context.Context, store *database.Database, q
 	var failures <-chan error
 	var summaries <-chan markerStreamSummary
 	if query.Get("playback") == "1" {
+		if spatial && (aircraft == database.AircraftOrbit && len(ranges) == 0 ||
+			aircraft == database.AircraftInclude && len(ranges) == 1) {
+			zoom = 0
+		}
 		markers, failures = store.StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 			boundary, zoom, minLat, minLon, maxLat, maxLon, dateFrom, dateTo, ranges, store.Driver, aircraft)
 	} else {
 		layerZoom := zoom
 		resolution := query.Get("resolution")
 		detailedFlight := resolution == "raw" ||
-			(resolution == "" && spatial && aircraft == database.AircraftInclude && zoom >= 15)
+			(resolution == "" && spatial && flightMarkerSelection(aircraft) && zoom >= 15)
 		if detailedFlight {
 			layerZoom = 0
 		}
@@ -8069,7 +8478,7 @@ func streamFilteredMarkers(boundary context.Context, store *database.Database, q
 			boundary, "", layerZoom, database.Bounds{MinLat: minLat, MinLon: minLon, MaxLat: maxLat, MaxLon: maxLon}, ranges, aircraft, cardTiming)
 		markers, summaries = summarizeMarkerStream(boundary, markers, parseMarkerStreamVisibleBounds(query), dateFrom, dateTo)
 		if !detailedFlight {
-			markers = aggregateMarkerCells(boundary, markers, nil, zoom, spatial && aircraft == database.AircraftInclude)
+			markers = aggregateMarkerCells(boundary, markers, nil, zoom, spatial && flightMarkerSelection(aircraft))
 		}
 	}
 	for markers != nil || failures != nil {
@@ -8309,14 +8718,14 @@ func writeVersionedMarkerRegion(store *database.Database, request *http.Request,
 	zoom := parseMarkerStreamZoom(query.Get("zoom"))
 	stagePrefix := "markers/"
 	ranges, aircraft := markerSpeedSelection(query.Get("speeds"))
-	spatial := query.Get("speeds") == "plane"
+	spatial := flightMarkerSelection(aircraft)
 	if spatial {
 		stagePrefix = "filtered/"
 	} else {
 		zoom = mapMarkerStreamZoom(zoom)
 	}
 	raw := query.Get("resolution") == "raw" ||
-		(spatial && query.Get("resolution") == "" && aircraft == database.AircraftInclude && zoom >= 15)
+		(spatial && query.Get("resolution") == "" && zoom >= 15)
 	layerZoom := zoom
 	if raw {
 		layerZoom = 0
@@ -8507,7 +8916,7 @@ func writeVersionedMarkerRegion(store *database.Database, request *http.Request,
 	if store.Driver == "pgx" {
 		read.PageSize = 4096
 	}
-	heightSelection := !raw && spatial && aircraft == database.AircraftInclude
+	heightSelection := !raw && spatial
 	var selectMarker func(*database.Marker) bool
 	if !raw && !heightSelection {
 		selectMarker = newMarkerCellSelection(zoom, false)
@@ -8828,7 +9237,7 @@ func markerRegionsHandler(store *database.Database, geoid markerGeoid, pool webd
 			query, err := url.ParseQuery(region.Query)
 			_, duplicate := seen[region.ID]
 			if err != nil || duplicate || region.ID < 0 ||
-				(region.Layer != "ped" && region.Layer != "car" && region.Layer != "plane") {
+				(region.Layer != "ped" && region.Layer != "car" && region.Layer != "plane" && region.Layer != "orbit") {
 				http.Error(writer, "Invalid marker region", http.StatusBadRequest)
 				return
 			}
@@ -8862,11 +9271,15 @@ func markerRegionsHandler(store *database.Database, geoid markerGeoid, pool webd
 				http.Error(writer, "Invalid marker region resolution", http.StatusBadRequest)
 				return
 			}
-			query.Set("speeds", region.Layer)
+			speedFilter := region.Layer
+			if speedFilter == "plane" {
+				speedFilter = "flight"
+			}
+			query.Set("speeds", speedFilter)
 			query.Set("realtime", "0")
 			query.Set("batch", "1")
 			query.Set("cursor", "1")
-			if region.Layer == "plane" {
+			if region.Layer == "plane" || region.Layer == "orbit" {
 				query.Set("spatial", "1")
 			}
 			seen[region.ID] = struct{}{}
@@ -8946,7 +9359,7 @@ func markerRegionsHandler(store *database.Database, geoid markerGeoid, pool webd
 			}
 			if !writeVersionedMarkerRegion(store, request, geoid, secret[:], cache, cardCache, emit, emitPrepared) {
 				stream := webdelivery.NewRegionStream(request, emit)
-				if region.Layer == "plane" {
+				if region.Layer == "plane" || region.Layer == "orbit" {
 					writeFilteredMarkerEvents(store, request, geoid, stream)
 				} else {
 					writeMarkerEvents(nil, request, store, geoid, stream, nil, time.Now())
@@ -9118,7 +9531,7 @@ func getMarkersHandler(w http.ResponseWriter, r *http.Request) {
 
 	// ----- ✈️🚗🚶 фильтр скорости  ---------------------------------
 	sr, aircraft := markerSpeedSelection(q.Get("speeds"))
-	if len(sr) == 0 && q.Get("speeds") != "" { // все выключены
+	if len(sr) == 0 && aircraft != database.AircraftOrbit && q.Get("speeds") != "" { // все выключены
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte("[]"))
 		return
@@ -9222,7 +9635,7 @@ func streamPlaybackHandler(w http.ResponseWriter, r *http.Request) {
 
 	// ----- speed filter ----------------------------------------------------
 	sr, aircraft := markerSpeedSelection(q.Get("speeds"))
-	if len(sr) == 0 && q.Get("speeds") != "" {
+	if len(sr) == 0 && aircraft != database.AircraftOrbit && q.Get("speeds") != "" {
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		return
 	}
@@ -9516,6 +9929,9 @@ func aggregateMarkerCells(ctx context.Context, base <-chan database.Marker, upda
 
 // Keep vertical details that are resolvable at the requested map scale.
 func flightHeightCell(marker database.Marker, scale float64) string {
+	if marker.Transport == database.OrbitTransport && marker.AltitudeValid {
+		return fmt.Sprintf(":orbit:%.0f", math.Floor(marker.Altitude/math.Max(1, 156543/scale)))
+	}
 	if marker.PopupAltitude == nil {
 		return ":unknown"
 	}
@@ -9629,7 +10045,7 @@ func writeMarkerEvents(headers http.Header, r *http.Request, store *database.Dat
 
 	// ----- speed filter ----------------------------------------------------
 	sr, aircraft := markerSpeedSelection(q.Get("speeds"))
-	if len(sr) == 0 && q.Get("speeds") != "" {
+	if len(sr) == 0 && aircraft != database.AircraftOrbit && q.Get("speeds") != "" {
 		finish("end")
 		return
 	}
@@ -10665,12 +11081,18 @@ func startLocalDEM(stop <-chan struct{}, config *enrichment.Config, geoid func(e
 func newSyncRunner(store *database.Database, refresh chan<- enrichment.RefreshRequest, safecastClient *safecastimport.Client, atomClient *atomfastimport.Client) tracksync.Runner {
 	return tracksync.Runner{DB: store, Refresh: refresh, DEM: *demModel, Recover: func(stop <-chan struct{}, track string) error {
 		return syncUpstream(stop, store, track, safecastClient, atomClient)
+	}, RepairOrbit: func(ctx context.Context, track string) (bool, error) {
+		return repairStoredOrbit(ctx, store, track)
 	}, Link: func(ctx context.Context, track, source, id string) error {
 		return linkSyncSource(ctx, store, track, source, id, safecastClient, atomClient)
 	}}
 }
 
 func runStandaloneSync(stop <-chan struct{}, store *database.Database, mode string) error {
+	if _, orbital := tracksync.OrbitMode(mode); orbital {
+		runner := newSyncRunner(store, nil, nil, nil)
+		return syncCommand(stop, mode, func(mode string, out io.Writer) error { return runner.Run(stop, mode, out) })
+	}
 	workersStop := make(chan struct{})
 	archiveHTTP, archiveDone := importhttp.NewClient(workersStop, 2*time.Second)
 	weatherHTTP, weatherDone := importhttp.NewClient(workersStop, 2*time.Second)
@@ -10715,7 +11137,7 @@ func resolveStorageFlags() error {
 }
 
 func main() {
-	flag.Var(&syncMode, "sync", "Refresh original track data, local terrain, altitude and weather for all tracks; resume or use --sync=restart")
+	flag.Var(&syncMode, "sync", "Refresh track sources and environment data; use --sync=orbits or --sync=orbits:<trackID> for orbital repairs")
 	flag.Parse()
 	if *buildRevision {
 		revision, _ := profiler.SourceRevision()

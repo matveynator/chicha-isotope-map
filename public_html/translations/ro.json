@@ -190,6 +190,7 @@
   "speed_filter_button_live_title": "Live",
   "speed_filter_button_live_subtitle": "radiație",
   "speed_filter_button_plane_title": "Avion",
+  "speed_filter_button_orbit_title": "Spațiu",
   "speed_filter_button_car_title": "Mașină",
   "speed_filter_button_ped_title": "Pe jos",
   "speed_filter_button_plane_range": "> 250 km/h",

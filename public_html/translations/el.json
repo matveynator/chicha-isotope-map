@@ -168,6 +168,7 @@
   "speed_filter_button_live_title": "Ζωντανά",
   "speed_filter_button_live_subtitle": "ακτινοβολία",
   "speed_filter_button_plane_title": "αεροσκάφος",
+  "speed_filter_button_orbit_title": "Διάστημα",
   "speed_filter_button_car_title": "αυτοκίνητο",
   "speed_filter_button_ped_title": "πεζός",
   "speed_filter_button_plane_range": "> 250 km/h",

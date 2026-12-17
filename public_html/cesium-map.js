@@ -182,6 +182,22 @@ function createPeloraCesiumScene(container, options) {
     scene.requestRender();
   }
 
+  function fitElevatedTrack(bounds) {
+    const {MinLat, MaxLat, West, East, MaxAltitudeM} = bounds;
+    const latitude = (MinLat + MaxLat) / 2;
+    const longitude = ((West + East) / 2 + 540) % 360 - 180;
+    const closestToEquator = Math.max(MinLat, Math.min(0, MaxLat));
+    const angularRadius = CesiumAPI.Math.toRadians((MaxLat - MinLat +
+      (East - West) * Math.cos(CesiumAPI.Math.toRadians(closestToEquator))) / 2);
+    // Bound the lateral extent of the entire track in the nadir-facing camera.
+    const lateralExtent = (scene.globe.ellipsoid.maximumRadius + MaxAltitudeM) *
+      Math.sin(Math.min(Math.PI / 2, angularRadius));
+    const frustum = scene.camera.frustum;
+    const narrowHalfAngle = Math.tan(frustum.fovy / 2) * Math.min(1, frustum.aspectRatio);
+    const clearance = Math.max(250, MaxAltitudeM * 0.08, lateralExtent / (0.85 * narrowHalfAngle));
+    restoreCamera([longitude, latitude, MaxAltitudeM + clearance, 0, -90, 0]);
+  }
+
   function cameraState() {
     const camera = scene.camera;
     const position = camera.positionCartographic;
@@ -542,6 +558,9 @@ function createPeloraCesiumScene(container, options) {
       return CesiumAPI.Cartesian3.fromArray(measurement.earthFixed);
     }
     if (!Number.isFinite(measurement.ellipsoidHeight)) return null;
+    if (measurement.transport === 'orbit') {
+      return CesiumAPI.Cartesian3.fromDegrees(measurement.lon, measurement.lat, measurement.ellipsoidHeight);
+    }
     const clearance = measurement.popupAltitude?.aboveGround;
     const explicitlyRelative = measurement.popupAltitude && !measurement.popupAltitude.groundEstimated;
     if (measurement.trackType !== 'plane' || (Number.isFinite(clearance) && clearance <= 0) ||
@@ -671,11 +690,6 @@ function createPeloraCesiumScene(container, options) {
     popup.hidden = !marker?.sourceMarker;
     if (popup.hidden) return;
     popup.innerHTML = options.popup(marker.sourceMarker);
-    if (primitiveByMarker.get(marker)?.altitudeUnknown) {
-      const unavailable = document.createElement('div');
-      unavailable.textContent = options.altitudeUnavailable;
-      popup.appendChild(unavailable);
-    }
   }, CesiumAPI.ScreenSpaceEventType.LEFT_CLICK);
   const stopTerrain = scene.globe.tileLoadProgressEvent.addEventListener(function(remaining) {
     options.counter?.('cesium-terrain-queue-peak',remaining,true);
@@ -748,7 +762,7 @@ function createPeloraCesiumScene(container, options) {
       if (!popup.hidden) popup.hidden = true;
       scene.requestRender();
     },
-    add: schedule, remove, restyle, setImagery, setView, cameraView, cameraState, restoreCamera,
+    add: schedule, remove, restyle, setImagery, setView, fitElevatedTrack, cameraView, cameraState, restoreCamera,
     zoomBy,
     destroy: function() {
       disposed = true;

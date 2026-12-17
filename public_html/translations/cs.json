@@ -186,6 +186,7 @@
   "speed_filter_button_live_title": "Online",
   "speed_filter_button_live_subtitle": "radiace",
   "speed_filter_button_plane_title": "letadlo",
+  "speed_filter_button_orbit_title": "Vesmír",
   "speed_filter_button_car_title": "auto",
   "speed_filter_button_ped_title": "pěšky",
   "speed_filter_button_plane_range": "> 250 km/h",

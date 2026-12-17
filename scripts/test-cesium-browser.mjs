@@ -1105,6 +1105,12 @@ try {
   if (measureGPUUploads) {
     console.log(JSON.stringify({gpuBufferUploads: await run('window.testGPUUploads')}));
   }
+  await call('Page.navigate', {url: origin + '/trackid/browser-orbit?view=3d&speed=plane'});
+  await until(`window.testCesiumPoints && [...testCesiumPoints.values()].some(point =>
+    point.id.sourceMarker?.trackID === 'browser-orbit' &&
+    point.id.sourceMarker?.speed === 7658 &&
+    Math.abs(Cesium.Cartographic.fromCartesian(point.position).height - 420000) < 1)`,
+    'The orbital track did not reach Cesium at its stored height');
   console.log('Cesium full page: all filter combinations, 3D terrain, airborne and orbital-height primitives passed');
   }
 } finally {

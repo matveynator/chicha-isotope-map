@@ -165,12 +165,12 @@ func (db *Database) SaveMarkerCardRecords(ctx context.Context, kind string, reco
 }
 
 func (db *Database) saveEnvironmentGroupsForMarkers(ctx context.Context, markers []Marker, groups ...environmentRecordGroup) error {
-	next := newPlaceholderGenerator(db.Driver)
-	var placeholders []string
-	var args []any
-	version := time.Now().UnixNano()
-	changesMarkers := false
+	query, args, err := db.environmentGroupsQuery(groups)
+	if err != nil || len(args) == 0 {
+		return err
+	}
 	var tracks []string
+	var changesMarkers bool
 	for _, group := range groups {
 		switch group.kind {
 		case "plane-agl", "plane-confirmed":
@@ -180,21 +180,6 @@ func (db *Database) saveEnvironmentGroupsForMarkers(ctx context.Context, markers
 		case MarkerCardTerrainKind, MarkerCardWeatherKind:
 			changesMarkers = changesMarkers || len(group.records) != 0
 		}
-		for _, record := range group.records {
-			payload, err := json.Marshal(record.Payload)
-			if err != nil {
-				return err
-			}
-			placeholders = append(placeholders, "("+next()+","+next()+","+next()+","+next()+")")
-			args = append(args, group.kind, record.Key, string(payload), version)
-		}
-	}
-	if len(args) == 0 {
-		return nil
-	}
-	query := formatSQL("INSERT INTO environment_records (kind,record_key,payload,version) VALUES %s", strings.Join(placeholders, ","))
-	if db.Driver != "clickhouse" {
-		query += " ON CONFLICT (kind,record_key) DO UPDATE SET payload=excluded.payload,version=excluded.version WHERE environment_records.version <= excluded.version"
 	}
 	return db.withSerializedConnectionFor(ctx, WorkloadEnvironment, func(boundary context.Context, connection *sql.DB) error {
 		if len(tracks) != 0 && !changesMarkers {
@@ -206,6 +191,31 @@ func (db *Database) saveEnvironmentGroupsForMarkers(ctx context.Context, markers
 		_, err := connection.ExecContext(boundary, query, args...)
 		return err
 	})
+}
+
+func (db *Database) environmentGroupsQuery(groups []environmentRecordGroup) (string, []any, error) {
+	next := newPlaceholderGenerator(db.Driver)
+	var placeholders []string
+	var args []any
+	version := time.Now().UnixNano()
+	for _, group := range groups {
+		for _, record := range group.records {
+			payload, err := json.Marshal(record.Payload)
+			if err != nil {
+				return "", nil, err
+			}
+			placeholders = append(placeholders, "("+next()+","+next()+","+next()+","+next()+")")
+			args = append(args, group.kind, record.Key, string(payload), version)
+		}
+	}
+	if len(args) == 0 {
+		return "", nil, nil
+	}
+	query := formatSQL("INSERT INTO environment_records (kind,record_key,payload,version) VALUES %s", strings.Join(placeholders, ","))
+	if db.Driver != "clickhouse" {
+		query += " ON CONFLICT (kind,record_key) DO UPDATE SET payload=excluded.payload,version=excluded.version WHERE environment_records.version <= excluded.version"
+	}
+	return query, args, nil
 }
 
 const environmentMarkerColumns = "id,date,lat,lon,speed,trackID,doseRate,countRate,COALESCE(device_name,''),COALESCE(detector,''),COALESCE(transport,''),altitude,temperature,humidity,COALESCE(original_metadata,'')"
@@ -329,15 +339,37 @@ func (db *Database) LoadEnvironmentDetails(ctx context.Context, markers []Marker
 	for start := 0; start < len(markers); start += 100 {
 		end := min(start+100, len(markers))
 		keys := make([]string, end-start)
+		var hasOrbital bool
 		for index, marker := range markers[start:end] {
+			if marker.Original != nil && marker.Original.OrbitalSpeedMethod != "" {
+				hasOrbital = true
+				details := &out[start+index]
+				details.Original = marker.Original
+				if marker.Environmental != nil {
+					details.Archived = marker.Environmental.Archived
+				}
+				continue
+			}
 			keys[index] = EnvironmentMarkerKey(marker)
+		}
+		lookupKeys := keys
+		if hasOrbital {
+			lookupKeys = make([]string, 0, len(keys))
+			for _, key := range keys {
+				if key != "" {
+					lookupKeys = append(lookupKeys, key)
+				}
+			}
+		}
+		if len(lookupKeys) == 0 {
+			continue
 		}
 		kinds := []string{"measurement", "recovered-original", LocalTerrainKind}
 		records := make(map[string]map[string]json.RawMessage, len(kinds))
 		for _, kind := range kinds {
 			records[kind] = make(map[string]json.RawMessage, len(keys))
 		}
-		if err := db.readEnvironmentRecords(ctx, kinds, keys, lane, func(kind, key, payload string) {
+		if err := db.readEnvironmentRecords(ctx, kinds, lookupKeys, lane, func(kind, key, payload string) {
 			projection := records[kind]
 			if _, found := projection[key]; !found {
 				projection[key] = json.RawMessage(payload)
@@ -346,6 +378,9 @@ func (db *Database) LoadEnvironmentDetails(ctx context.Context, markers []Marker
 			return nil, err
 		}
 		for index, marker := range markers[start:end] {
+			if keys[index] == "" {
+				continue
+			}
 			details := &out[start+index]
 			if payload := records["measurement"][keys[index]]; payload != nil {
 				if err := json.Unmarshal(payload, details); err != nil {

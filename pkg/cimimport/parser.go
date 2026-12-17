@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"time"
 
 	"github.com/matveynator/chicha-isotope-map/pkg/database"
 	"github.com/matveynator/chicha-isotope-map/pkg/environment"
+	"github.com/matveynator/chicha-isotope-map/pkg/orbit"
 	"github.com/matveynator/chicha-isotope-map/pkg/trackjson"
 )
 
@@ -23,6 +23,14 @@ import (
 // without relying on reflection-heavy generic maps, which keeps decoding
 // cheap and predictable for streaming uploads.
 type File struct {
+	Format string `json:"format,omitempty"`
+	Track  struct {
+		ID             string   `json:"trackID"`
+		DeviceName     string   `json:"deviceName"`
+		DetectorName   string   `json:"detectorName"`
+		DetectorType   string   `json:"detectorType"`
+		RadiationTypes []string `json:"radiationTypes"`
+	} `json:"track"`
 	TrackID     string            `json:"trackID"`
 	TrackIndex  int64             `json:"trackIndex"`
 	APIURL      string            `json:"apiURL"`
@@ -42,6 +50,9 @@ type markerPayload struct {
 	Archived           *environment.ArchivedDetails `json:"archived"`
 	Original           *environment.Original        `json:"original"`
 	ID                 int64                        `json:"id"`
+	TrackID            string                       `json:"trackID"`
+	DoseMilliSvH       float64                      `json:"doseRateMilliSvH"`
+	DoseMilliRoentgenH float64                      `json:"doseRateMilliRh"`
 	TimeUnix           int64                        `json:"timeUnix"`
 	TimeUTC            string                       `json:"timeUTC"`
 	Lat                float64                      `json:"lat"`
@@ -74,35 +85,47 @@ func Parse(r io.Reader) (File, error) {
 	if err := dec.Decode(&doc); err != nil {
 		return File{}, fmt.Errorf("%w: %v", ErrInvalidExportFormat, err)
 	}
+	if strings.EqualFold(doc.Format, "chicha-track-json") {
+		if doc.TrackID == "" {
+			doc.TrackID = strings.TrimSpace(doc.Track.ID)
+		}
+		if name := strings.TrimSpace(doc.Track.DeviceName); name != "" {
+			doc.DeviceName = name
+		}
+		for index := range doc.Markers {
+			marker := &doc.Markers[index]
+			if doc.TrackID == "" {
+				doc.TrackID = strings.TrimSpace(marker.TrackID)
+			}
+			if marker.DetectorName == "" {
+				marker.DetectorName = doc.Track.DetectorName
+			}
+			if marker.DetectorType == "" {
+				marker.DetectorType = doc.Track.DetectorType
+			}
+			if len(marker.RadiationTypes) == 0 {
+				marker.RadiationTypes = doc.Track.RadiationTypes
+			}
+		}
+	}
 	if len(doc.Markers) == 0 {
 		return File{}, fmt.Errorf("decode export: no markers present")
 	}
 	return doc, nil
 }
 
-// ToDatabaseMarkers converts the parsed payload into database markers while
-// computing the geographic bounds. A goroutine streams converted markers
-// through a channel so large tracks remain memory-friendly and follow the
-// project rule of communicating over channels instead of locks.
+// ToDatabaseMarkers converts the owned payload and computes bounds in the same pass.
 func (f File) ToDatabaseMarkers(defaultTrackID string) ([]database.Marker, database.Bounds) {
 	bounds := database.Bounds{MinLat: 90, MinLon: 180, MaxLat: -90, MaxLon: -180}
 	markers := make([]database.Marker, 0, len(f.Markers))
-	updates := make(chan database.Marker)
-
-	go func(trackID string) {
-		defer close(updates)
-		deviceName := strings.TrimSpace(f.DeviceName)
-		for _, raw := range f.Markers {
-			marker := convertMarker(raw)
-			marker.TrackID = trackID
-			if deviceName != "" {
-				marker.DeviceName = deviceName
-			}
-			updates <- marker
+	trackID := strings.TrimSpace(defaultTrackID)
+	deviceName := strings.TrimSpace(f.DeviceName)
+	for _, raw := range f.Markers {
+		marker := convertMarker(raw)
+		marker.TrackID = trackID
+		if deviceName != "" {
+			marker.DeviceName = deviceName
 		}
-	}(strings.TrimSpace(defaultTrackID))
-
-	for marker := range updates {
 		if marker.Lat < bounds.MinLat {
 			bounds.MinLat = marker.Lat
 		}
@@ -131,6 +154,13 @@ func convertMarker(raw markerPayload) database.Marker {
 	dose := raw.DoseMicroSvH
 	if dose == 0 && raw.DoseMicroRoentgenH != 0 {
 		dose = raw.DoseMicroRoentgenH / trackjson.MicroRoentgenPerMicroSievert
+	}
+
+	if dose == 0 && raw.DoseMilliSvH != 0 {
+		dose = raw.DoseMilliSvH * 1000
+	}
+	if dose == 0 && raw.DoseMilliRoentgenH != 0 {
+		dose = raw.DoseMilliRoentgenH * 10
 	}
 
 	speed := raw.SpeedMS
@@ -162,6 +192,9 @@ func convertMarker(raw markerPayload) database.Marker {
 	detectorType := strings.TrimSpace(raw.DetectorType)
 	if detectorType == "" {
 		detectorType = detectorTypeFromName(raw.DetectorName)
+		if detectorType == "" && orbit.IsISSDetector(raw.DetectorName) {
+			detectorType = strings.TrimSpace(raw.DetectorName)
+		}
 	}
 
 	radiation := strings.Join(normaliseRadiation(raw.RadiationTypes), ",")
@@ -175,6 +208,8 @@ func convertMarker(raw markerPayload) database.Marker {
 	if original == nil {
 		original = &environment.Original{Format: "chicha-export", Altitude: raw.AltitudeM, Temperature: raw.TemperatureC, Humidity: raw.HumidityPercent, CountRate: raw.CountRateCPS}
 	}
+	stamp := orbit.NormalizeImportTime(original, raw.TimeUnix, raw.TimeUTC)
+	orbit.CaptureSource(original, raw.SpeedMS, raw.SpeedKMH)
 	var imported *environment.Details
 	if raw.Environment != nil || raw.Airborne != nil || raw.Snow != nil {
 		imported = &environment.Details{Archived: &raw.ArchivedDetails}
@@ -185,7 +220,7 @@ func convertMarker(raw markerPayload) database.Marker {
 		Environmental:    imported,
 		Original:         original,
 		DoseRate:         dose,
-		Date:             normaliseUnix(raw.TimeUnix, raw.TimeUTC),
+		Date:             stamp,
 		Lon:              raw.Lon,
 		Lat:              raw.Lat,
 		CountRate:        environment.Value(raw.CountRateCPS),
@@ -200,22 +235,6 @@ func convertMarker(raw markerPayload) database.Marker {
 		HumidityValid:    humidityValid,
 		Zoom:             0,
 	}
-}
-
-// normaliseUnix translates mixed timestamp representations into plain seconds.
-// The exporter already follows this convention; the helper ensures future tweaks
-// do not leak milliseconds into the storage layer.
-func normaliseUnix(value int64, iso string) int64 {
-	switch {
-	case value > 1_000_000_000_000:
-		return value / 1000
-	case value > 0:
-		return value
-	}
-	if ts, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(iso)); err == nil {
-		return ts.Unix()
-	}
-	return 0
 }
 
 // normaliseRadiation deduplicates radiation channel hints so insert queries stay small.

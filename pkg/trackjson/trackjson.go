@@ -53,6 +53,7 @@ type MarkerPayload struct {
 	CountRateCPS           float64  `json:"countRateCPS"`
 	SpeedMS                float64  `json:"speedMS"`
 	SpeedKMH               float64  `json:"speedKMH"`
+	SpeedMethod            string   `json:"speedMethod,omitempty"`
 	TemperatureC           *float64 `json:"temperatureC,omitempty"`
 	HumidityPercent        *float64 `json:"humidityPercent,omitempty"`
 	DetectorName           string   `json:"detectorName,omitempty"`
@@ -81,6 +82,9 @@ func MakeMarkerPayload(marker database.Marker) (MarkerPayload, time.Time) {
 	} else if marker.Original != nil {
 		original := marker.Original.Public()
 		payload.Original = &original
+	}
+	if payload.Original != nil {
+		payload.SpeedMethod = payload.Original.OrbitalSpeedMethod
 	}
 	if marker.AltitudeValid {
 		altitude := marker.Altitude

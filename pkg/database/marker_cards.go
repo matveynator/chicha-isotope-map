@@ -53,12 +53,22 @@ func (db *Database) loadMarkerCards(ctx context.Context, markers []Marker, cache
 	unique := make([]string, 0, len(markers))
 	seen := make(map[string]struct{}, len(markers))
 	for index, marker := range markers {
+		if marker.Transport == OrbitTransport {
+			if marker.AltitudeValid {
+				recorded := marker.Altitude
+				markers[index].PopupAltitude = &environment.MarkerAltitude{Recorded: &recorded}
+			}
+			continue
+		}
 		key := MarkerCardKey(marker)
 		keys[index] = key
 		if _, found := seen[key]; !found {
 			seen[key] = struct{}{}
 			unique = append(unique, key)
 		}
+	}
+	if len(unique) == 0 {
+		return nil
 	}
 	payloads := make(map[string]markerCardPayload)
 	if cache != nil {
@@ -292,7 +302,14 @@ func (db *Database) streamMarkerCards(ctx context.Context, track string, zoom in
 		if nextPageSize == 0 {
 			nextPageSize = 256
 		}
-		base := "SELECT id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,COALESCE(device_name, '') AS device_name FROM markers WHERE " + where
+		orbital := track != "" || aircraft == AircraftInclude || aircraft == AircraftOrbit || aircraft == AircraftFlightAndOrbit
+		columns := "id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,COALESCE(device_name, '') AS device_name"
+		if orbital {
+			columns += `, CASE WHEN transport='orbit' THEN 1 ELSE 0 END AS orbital,
+				CASE WHEN transport='orbit' THEN altitude END AS orbit_height,
+				CASE WHEN transport='orbit' THEN COALESCE(detector,'') ELSE '' END AS orbit_detector`
+		}
+		base := formatSQL("SELECT %s FROM markers WHERE %s", columns, where)
 		cursor := formatSQL(" AND (date > %s OR (date = %s AND id > %s))",
 			placeholder(db.Driver, len(args)+1), placeholder(db.Driver, len(args)+2), placeholder(db.Driver, len(args)+3))
 		if db.Driver == "pgx" || db.Driver == "sqlite" {
@@ -303,7 +320,7 @@ func (db *Database) streamMarkerCards(ctx context.Context, track string, zoom in
 		nextQuery := base + cursor + formatSQL(" ORDER BY date,id LIMIT %d", nextPageSize)
 		ranked := db.Driver == "pgx" && read.SQLCellZoom > 0
 		if ranked {
-			nextQuery = rankMarkerPage(nextQuery, read.SQLCellZoom)
+			nextQuery = rankMarkerPage(nextQuery, read.SQLCellZoom, orbital)
 		}
 		var sample *MarkerCardTiming
 		if len(timing) > 0 && timing[0] != nil {
@@ -331,7 +348,7 @@ func (db *Database) streamMarkerCards(ctx context.Context, track string, zoom in
 				page = make([]Marker, 0, size)
 			}
 			started := time.Now()
-			page, sourceRows, last, err := db.markerCardPage(ctx, query, pageArgs, page, &scanTarget, useRank, firstSample)
+			page, sourceRows, last, err := db.markerCardPage(ctx, query, pageArgs, page, &scanTarget, useRank, orbital, firstSample)
 			if profiling {
 				stage := "markers/sql-next-page"
 				if initial {
@@ -489,7 +506,11 @@ func deliverPrefetchedMarkerPages(stop <-chan struct{}, depth int, read func([]M
 
 // A record in the full ordered stream must also set a record on its page.
 // Carry the original keyset boundary even if the last row is discarded.
-func rankMarkerPage(pageQuery string, zoom int) string {
+func rankMarkerPage(pageQuery string, zoom int, orbital bool) string {
+	extraColumns := ""
+	if orbital {
+		extraColumns = ",orbital,orbit_height,orbit_detector"
+	}
 	scale := int64(1) << min(zoom, 20)
 	return formatSQL(`WITH page AS MATERIALIZED (%s), ranked AS (
 		SELECT page.*, ROW_NUMBER() OVER (PARTITION BY trunc(lat*%d),trunc(lon*%d)
@@ -501,13 +522,13 @@ func rankMarkerPage(pageQuery string, zoom int) string {
 			ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS previous
 		FROM ranked
 	), boundary AS (SELECT date,id,COUNT(*) OVER () AS source_count FROM page ORDER BY date DESC,id DESC LIMIT 1)
-	SELECT records.id,doseRate,records.date,lon,lat,countRate,zoom,speed,trackID,device_name,
+	SELECT records.id,doseRate,records.date,lon,lat,countRate,zoom,speed,trackID,device_name%s,
 		boundary.date,boundary.id,boundary.source_count
 	FROM records CROSS JOIN boundary WHERE previous IS NULL OR strength < previous ORDER BY records.date,records.id`,
-		pageQuery, scale, scale, scale, scale)
+		pageQuery, scale, scale, scale, scale, extraColumns)
 }
 
-func (db *Database) markerCardPage(ctx context.Context, query string, args []any, page []Marker, marker *Marker, ranked bool, timing *MarkerCardTiming) ([]Marker, int, MarkerCardPosition, error) {
+func (db *Database) markerCardPage(ctx context.Context, query string, args []any, page []Marker, marker *Marker, ranked, includeOrbit bool, timing *MarkerCardTiming) ([]Marker, int, MarkerCardPosition, error) {
 	var started time.Time
 	if timing != nil {
 		started = time.Now()
@@ -522,14 +543,26 @@ func (db *Database) markerCardPage(ctx context.Context, query string, args []any
 	}
 	var last MarkerCardPosition
 	var sourceRows int
+	var orbital bool
+	var altitude sql.NullFloat64
 	destinations := []any{&marker.ID, &marker.DoseRate, &marker.Date, &marker.Lon, &marker.Lat,
 		&marker.CountRate, &marker.Zoom, &marker.Speed, &marker.TrackID, &marker.DeviceName}
+	if includeOrbit {
+		destinations = append(destinations, &orbital, &altitude, &marker.Detector)
+	}
 	if ranked {
 		destinations = append(destinations, &last.Date, &last.ID, &sourceRows)
 	}
 	for rows.Next() {
 		if err := rows.Scan(destinations...); err != nil {
 			return nil, 0, MarkerCardPosition{}, fmt.Errorf("scan marker card: %w", err)
+		}
+		if includeOrbit {
+			marker.Transport, marker.TrackType = "", ""
+			marker.Altitude, marker.AltitudeValid = altitude.Float64, altitude.Valid
+			if orbital {
+				marker.Transport, marker.TrackType = OrbitTransport, "plane"
+			}
 		}
 		if timing != nil && len(page) == 0 {
 			timing.FirstRow = time.Since(started)

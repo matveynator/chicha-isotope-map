@@ -168,6 +168,7 @@
   "speed_filter_button_live_title": "Langsung",
   "speed_filter_button_live_subtitle": "radiasi",
   "speed_filter_button_plane_title": "kapal terbang",
+  "speed_filter_button_orbit_title": "Angkasa lepas",
   "speed_filter_button_car_title": "kereta",
   "speed_filter_button_ped_title": "berjalan",
   "speed_filter_button_plane_range": "> 250 km/j",

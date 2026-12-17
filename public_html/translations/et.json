@@ -190,6 +190,7 @@
   "speed_filter_button_live_title": "Reaalajas",
   "speed_filter_button_live_subtitle": "kiirgus",
   "speed_filter_button_plane_title": "Lennuk",
+  "speed_filter_button_orbit_title": "Kosmos",
   "speed_filter_button_car_title": "Auto",
   "speed_filter_button_ped_title": "Jalgsi",
   "speed_filter_button_plane_range": "> 250 km/h",

@@ -168,6 +168,7 @@
   "speed_filter_button_live_title": "Na żywo",
   "speed_filter_button_live_subtitle": "promieniowanie",
   "speed_filter_button_plane_title": "samolot",
+  "speed_filter_button_orbit_title": "Kosmos",
   "speed_filter_button_car_title": "auto",
   "speed_filter_button_ped_title": "pieszo",
   "speed_filter_button_plane_range": "> 250 km/h",

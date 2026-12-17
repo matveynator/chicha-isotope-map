@@ -31,11 +31,12 @@ type Progress struct {
 }
 
 type Runner struct {
-	DB      *database.Database
-	DEM     string
-	Refresh chan<- enrichment.RefreshRequest
-	Recover func(<-chan struct{}, string) error
-	Link    func(context.Context, string, string, string) error
+	DB          *database.Database
+	DEM         string
+	Refresh     chan<- enrichment.RefreshRequest
+	Recover     func(<-chan struct{}, string) error
+	RepairOrbit func(context.Context, string) (bool, error)
+	Link        func(context.Context, string, string, string) error
 }
 
 func (runner Runner) Progress(ctx context.Context) (Progress, error) {
@@ -108,6 +109,9 @@ func (runner Runner) Run(stop <-chan struct{}, mode string, out io.Writer) error
 		case <-boundary.Done():
 		}
 	}()
+	if track, orbital := OrbitMode(mode); orbital {
+		return runner.repairOrbits(boundary, track, out)
+	}
 	if track, source, sourceID, ok := parseLink(mode); ok {
 		if runner.Link == nil {
 			return fmt.Errorf("source linking is unavailable")
@@ -252,7 +256,61 @@ func (runner Runner) refresh(stop <-chan struct{}, track string, after int64) en
 	}
 }
 
+func OrbitMode(mode string) (string, bool) {
+	if mode == "orbits" {
+		return "", true
+	}
+	track, selected := strings.CutPrefix(mode, "orbits:")
+	return track, selected && validTrack(track)
+}
+
+func (runner Runner) repairOrbits(ctx context.Context, track string, out io.Writer) error {
+	if runner.RepairOrbit == nil {
+		return fmt.Errorf("orbital repair is unavailable")
+	}
+	if track != "" {
+		changed, err := runner.RepairOrbit(ctx, track)
+		if err != nil {
+			return err
+		}
+		if changed {
+			_, err = fmt.Fprintf(out, "Орбитальный трек обновлён — %s\n", track)
+		} else {
+			_, err = fmt.Fprintf(out, "Трек уже обновлён либо орбита не подтверждена — %s\n", track)
+		}
+		return err
+	}
+	var after string
+	var repaired int
+	for {
+		candidates, err := runner.DB.OrbitCandidates(ctx, after)
+		if err != nil {
+			return err
+		}
+		if len(candidates) == 0 {
+			_, err := fmt.Fprintf(out, "Орбитальных треков обновлено — %d\n", repaired)
+			return err
+		}
+		for _, candidate := range candidates {
+			changed, err := runner.RepairOrbit(ctx, candidate)
+			if err != nil {
+				return fmt.Errorf("orbital repair %s: %w", candidate, err)
+			}
+			if changed {
+				repaired++
+				if _, err := fmt.Fprintf(out, "Орбитальный трек обновлён — %s\n", candidate); err != nil {
+					return err
+				}
+			}
+			after = candidate
+		}
+	}
+}
+
 func ValidMode(mode string) bool {
+	if _, orbital := OrbitMode(mode); orbital {
+		return true
+	}
 	if mode == "continue" || mode == "restart" || mode == "status" {
 		return true
 	}

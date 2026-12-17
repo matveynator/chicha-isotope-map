@@ -36,6 +36,9 @@ const (
 	AircraftUnfiltered AircraftSelection = iota
 	AircraftInclude
 	AircraftExclude
+	AircraftOrbit
+	AircraftFlight
+	AircraftFlightAndOrbit
 )
 
 // A west boundary beyond the east boundary spans the antimeridian.
@@ -61,6 +64,32 @@ func wideMarkerViewport(minLat, minLon, maxLat, maxLon float64) bool {
 func appendMarkerSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []SpeedRange, dbType string, aircraft []AircraftSelection, wide bool) {
 	if len(aircraft) == 0 || aircraft[0] == AircraftUnfiltered {
 		appendSpeedRangeClause(sb, args, ranges, dbType)
+		return
+	}
+	switch aircraft[0] {
+	case AircraftFlight:
+		sb.WriteString(" AND (transport IS NULL OR transport<>'orbit')")
+		appendMarkerSpeedFilter(sb, args, ranges, dbType, []AircraftSelection{AircraftInclude}, wide)
+		return
+	case AircraftOrbit, AircraftFlightAndOrbit:
+		sb.WriteString(" AND ((altitude>100000 AND speed BETWEEN 5000 AND 10000")
+		if wide {
+			// A world viewport can start from the published orbital track IDs.
+			sb.WriteString(" AND trackID IN (SELECT record_key FROM environment_records WHERE kind='orbit-revision-v1' AND record_key<>'')")
+		} else {
+			sb.WriteString(" AND transport='orbit'")
+		}
+		sb.WriteString(")")
+		if aircraft[0] == AircraftFlightAndOrbit || len(ranges) > 0 {
+			sb.WriteString(" OR (1=1")
+			selection := AircraftExclude
+			if aircraft[0] == AircraftFlightAndOrbit {
+				selection = AircraftFlight
+			}
+			appendMarkerSpeedFilter(sb, args, ranges, dbType, []AircraftSelection{selection}, wide)
+			sb.WriteString(")")
+		}
+		sb.WriteString(")")
 		return
 	}
 	qualified := "SELECT record_key FROM environment_records WHERE kind IN ('plane-agl','plane-confirmed') AND payload='true'"
@@ -127,6 +156,10 @@ func appendMarkerSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []
 func appendPlaybackTrackSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []SpeedRange, dbType string, aircraft []AircraftSelection, status AircraftStatus) {
 	if len(aircraft) == 0 || aircraft[0] == AircraftUnfiltered {
 		appendSpeedRangeClause(sb, args, ranges, dbType)
+		return
+	}
+	if aircraft[0] == AircraftOrbit || aircraft[0] == AircraftFlight || aircraft[0] == AircraftFlightAndOrbit {
+		appendMarkerSpeedFilter(sb, args, ranges, dbType, aircraft, false)
 		return
 	}
 	if status == AircraftConfirmed {

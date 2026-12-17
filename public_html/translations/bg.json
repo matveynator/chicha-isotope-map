@@ -190,6 +190,7 @@
   "speed_filter_button_live_title": "На живо",
   "speed_filter_button_live_subtitle": "радиация",
   "speed_filter_button_plane_title": "Самолет",
+  "speed_filter_button_orbit_title": "Космос",
   "speed_filter_button_car_title": "Автомобил",
   "speed_filter_button_ped_title": "Пеша",
   "speed_filter_button_plane_range": "> 250 km/h",

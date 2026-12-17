@@ -190,6 +190,7 @@
   "speed_filter_button_live_title": "Regstreeks",
   "speed_filter_button_live_subtitle": "straling",
   "speed_filter_button_plane_title": "Vliegtuig",
+  "speed_filter_button_orbit_title": "Ruimte",
   "speed_filter_button_car_title": "Motor",
   "speed_filter_button_ped_title": "Stap",
   "speed_filter_button_plane_range": "> 250 km/h",

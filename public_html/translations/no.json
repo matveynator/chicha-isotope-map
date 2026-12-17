@@ -168,6 +168,7 @@
   "speed_filter_button_live_title": "Live",
   "speed_filter_button_live_subtitle": "stråling",
   "speed_filter_button_plane_title": "fly",
+  "speed_filter_button_orbit_title": "Verdensrommet",
   "speed_filter_button_car_title": "bil",
   "speed_filter_button_ped_title": "til fots",
   "speed_filter_button_plane_range": "> 250 km/t",

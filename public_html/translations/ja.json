@@ -168,6 +168,7 @@
   "speed_filter_button_live_title": "ライブ",
   "speed_filter_button_live_subtitle": "放射線",
   "speed_filter_button_plane_title": "飛行機",
+  "speed_filter_button_orbit_title": "宇宙",
   "speed_filter_button_car_title": "車",
   "speed_filter_button_ped_title": "徒歩",
   "speed_filter_button_plane_range": "> 250 km/h",
