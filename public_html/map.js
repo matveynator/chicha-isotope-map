@@ -915,6 +915,16 @@ function legendRowsForScheme(scheme) {
   return normalizeLegendScheme(scheme) === legendSchemeSafecast ? safecastLegendRows() : defaultLegendRows();
 }
 
+// The compact signal samples the existing palette; the expanded legend
+// and marker interpolation still use every original Safecast stop.
+function compactLegendRowsForScheme(scheme) {
+  if (normalizeLegendScheme(scheme) !== legendSchemeSafecast) {
+    return defaultLegendRows();
+  }
+  const representativeStops = [6554, 213, 23, 3];
+  return representativeStops.map(uRh => schemeSafecastHex.find(stop => stop.uRh === uRh));
+}
+
 function renderLegendSchemeControls() {
   const scheme = normalizeLegendScheme(currentLegendScheme);
   const label = legendSchemeLabel(scheme);
@@ -930,7 +940,7 @@ function renderLegendSchemeControls() {
 
   const dotsNode = document.querySelector('#legend .legend-gradient-bar');
   if (dotsNode) {
-    dotsNode.innerHTML = legendRowsForScheme(scheme).map(function(row) {
+    dotsNode.innerHTML = compactLegendRowsForScheme(scheme).map(function(row) {
       return '<span class="legend-dot" style="background:' + escapeHtml(row.color) + ';"></span>';
     }).join('');
   }

@@ -415,6 +415,37 @@ try {
     source: 'Object.defineProperty(Document.prototype, "hasFocus", {value: () => false});'
   });
   await open('view=2d');
+  const legendShape = await run(`(() => {
+    const legend = document.getElementById('legend');
+    const read = () => ({
+      dots: Array.from(legend.querySelectorAll('.legend-dot'), node => node.style.backgroundColor),
+      rows: legend.querySelectorAll('.legend-panel-row').length,
+      height: legend.getBoundingClientRect().height,
+    });
+    const alara = read();
+    setLegendScheme('safecast', {skipUrl:true, skipReload:true});
+    const safecast = read();
+    return {alara, safecast};
+  })()`);
+  assert.equal(legendShape.alara.dots.length, 4);
+  assert.deepEqual(legendShape.safecast.dots, ['rgb(255, 255, 0)', 'rgb(255, 0, 0)', 'rgb(0, 255, 255)', 'rgb(0, 0, 139)']);
+  assert.equal(legendShape.safecast.rows, 15, 'Expanded Safecast legend must keep every palette stop');
+  assert.equal(legendShape.safecast.height, legendShape.alara.height, 'Compact legends must have the same size');
+  const legendPosition = await run(`(() => {
+    const rect = document.getElementById('legend').getBoundingClientRect();
+    return {x:rect.left + rect.width / 2, y:rect.top + rect.height / 2};
+  })()`);
+  await call('Input.dispatchMouseEvent', {type:'mouseMoved', ...legendPosition});
+  await until(`(() => {
+    const legend = document.getElementById('legend');
+    const panel = legend.querySelector('.legend-panel-body');
+    return getComputedStyle(panel).visibility === 'visible' &&
+      Number(getComputedStyle(panel).opacity) > 0.99 &&
+      panel.getBoundingClientRect().right < legend.getBoundingClientRect().left &&
+      panel.querySelectorAll('.legend-panel-row').length === 15;
+  })()`, 'Hover must reveal the full Safecast palette to the left of the compact legend');
+  await call('Input.dispatchMouseEvent', {type:'mouseMoved', x:1, y:1});
+  await run("setLegendScheme('default', {skipUrl:true, skipReload:true})");
   assert(await run(`(() => {
     const filters = Array.from(document.querySelectorAll('.speed-filter-control input'));
     const expected = window.safecastRealtimeEnabled ? ['sfLive', 'sfPed', 'sfCar', 'sfPlane', 'sfOrbit'] : ['sfPed', 'sfCar', 'sfPlane', 'sfOrbit'];
