@@ -90,66 +90,62 @@ func (db *Database) OrbitCandidates(ctx context.Context, after string) ([]string
 }
 
 func (db *Database) ReplaceOrbitLayers(ctx context.Context, track, publicID string, previous, updated, raw, layers []Marker) error {
-	if err := db.copyOrbitCards(ctx, previous, updated); err != nil {
-		return err
-	}
 	return db.replaceTrackLayers(ctx, track, publicID, previous, raw, layers, updated)
 }
 
-func (db *Database) copyOrbitCards(ctx context.Context, previous, updated []Marker) error {
-	oldKeys := make(map[int64]string, len(previous))
-	for _, marker := range previous {
-		oldKeys[marker.ID] = MarkerCardKey(marker)
-	}
-	for start := 0; start < len(updated); start += 100 {
-		keys := make([]string, 0, 100)
-		targets := make(map[string]string)
-		for _, marker := range updated[start:min(start+100, len(updated))] {
-			oldKey, newKey := oldKeys[marker.ID], MarkerCardKey(marker)
-			if oldKey != newKey {
-				keys = append(keys, oldKey)
-				targets[oldKey] = newKey
-			}
-		}
-		for _, kind := range []string{MarkerCardTerrainKind, MarkerCardWeatherKind} {
-			records, err := db.EnvironmentRecords(ctx, kind, keys, WorkloadArchive)
-			if err != nil {
-				return err
-			}
-			updates := make([]EnvironmentRecord, 0, len(records))
-			for key, payload := range records {
-				updates = append(updates, EnvironmentRecord{Key: targets[key], Payload: json.RawMessage(payload)})
-			}
-			if len(updates) > 0 {
-				if err := db.SaveEnvironmentRecords(ctx, kind, updates); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
+func orbitUpdateColumns() []string {
+	return []string{"lon", "lat", "doseRate", "countRate", "speed", "altitude",
+		"detector", "radiation", "temperature", "humidity", "device_id", "device_name",
+		"tube", "country", "original_metadata"}
+}
+
+func orbitUpdateValues(marker Marker) []any {
+	return []any{marker.Lon, marker.Lat, marker.DoseRate, marker.CountRate, marker.Speed,
+		nullableFloat64(marker.AltitudeValid, marker.Altitude), marker.Detector, marker.Radiation,
+		nullableFloat64(marker.TemperatureValid, marker.Temperature), nullableFloat64(marker.HumidityValid, marker.Humidity),
+		marker.DeviceID, marker.DeviceName, marker.Tube, marker.Country, originalMetadata(marker)}
 }
 
 func (db *Database) updateOrbitRows(ctx context.Context, tx *sql.Tx, track string, markers []Marker) error {
-	next := newPlaceholderGenerator(db.Driver)
-	query := formatSQL(`UPDATE markers SET speed=%s,detector=%s,device_name=%s,transport=%s,altitude=%s,original_metadata=%s WHERE trackID=%s AND zoom=0 AND id=%s`,
-		next(), next(), next(), next(), next(), next(), next(), next())
-	statement, err := tx.PrepareContext(ctx, query)
-	if err != nil {
-		return err
+	columns := orbitUpdateColumns()
+	types := []string{"BIGINT", "DOUBLE PRECISION", "DOUBLE PRECISION", "DOUBLE PRECISION", "DOUBLE PRECISION", "DOUBLE PRECISION",
+		"DOUBLE PRECISION", "TEXT", "TEXT", "DOUBLE PRECISION", "DOUBLE PRECISION", "TEXT", "TEXT", "TEXT", "TEXT", "TEXT"}
+	assignments := make([]string, len(columns))
+	for index, column := range columns {
+		assignments[index] = column + "=orbital." + column
 	}
-	defer statement.Close()
-	for _, marker := range markers {
-		if _, err := statement.ExecContext(ctx, marker.Speed, marker.Detector, marker.DeviceName, OrbitTransport, orbitAltitude(marker), originalMetadata(marker), track, marker.ID); err != nil {
-			return fmt.Errorf("update orbital marker %d: %w", marker.ID, err)
+	for start := 0; start < len(markers); start += 250 {
+		page := markers[start:min(start+250, len(markers))]
+		next := newPlaceholderGenerator(db.Driver)
+		var values strings.Builder
+		arguments := make([]any, 0, len(page)*len(types)+2)
+		for index, marker := range page {
+			if index > 0 {
+				values.WriteByte(',')
+			}
+			values.WriteByte('(')
+			for column, sqlType := range types {
+				if column > 0 {
+					values.WriteByte(',')
+				}
+				if db.Driver == "pgx" {
+					values.WriteString("CAST(" + next() + " AS " + sqlType + ")")
+				} else {
+					values.WriteString(next())
+				}
+			}
+			values.WriteByte(')')
+			arguments = append(arguments, marker.ID)
+			arguments = append(arguments, orbitUpdateValues(marker)...)
 		}
-	}
-	return nil
-}
-
-func orbitAltitude(marker Marker) any {
-	if marker.AltitudeValid {
-		return marker.Altitude
+		query := formatSQL(`WITH orbital(id,%s) AS (VALUES %s)
+			UPDATE markers SET %s,transport=%s FROM orbital
+			WHERE markers.trackID=%s AND markers.zoom=0 AND markers.id=orbital.id`,
+			strings.Join(columns, ","), values.String(), strings.Join(assignments, ","), next(), next())
+		arguments = append(arguments, OrbitTransport, track)
+		if _, err := tx.ExecContext(ctx, query, arguments...); err != nil {
+			return fmt.Errorf("update orbital markers: %w", err)
+		}
 	}
 	return nil
 }
@@ -158,16 +154,19 @@ func orbitAltitude(marker Marker) any {
 func (db *Database) updateClickHouseOrbit(ctx context.Context, track string, markers []Marker) error {
 	for start := 0; start < len(markers); start += 250 {
 		page := markers[start:min(start+250, len(markers))]
-		columns := []string{"speed", "detector", "device_name", "altitude", "original_metadata"}
+		columns := orbitUpdateColumns()
+		rowValues := make([][]any, len(page))
+		for index, marker := range page {
+			rowValues[index] = orbitUpdateValues(marker)
+		}
 		var arguments []any
 		var assignments []string
 		for index, column := range columns {
 			var expression strings.Builder
 			expression.WriteString(column + "=CASE id")
-			for _, marker := range page {
-				fields := [5]any{marker.Speed, marker.Detector, marker.DeviceName, orbitAltitude(marker), originalMetadata(marker)}
+			for row, marker := range page {
 				expression.WriteString(" WHEN ? THEN ?")
-				arguments = append(arguments, marker.ID, fields[index])
+				arguments = append(arguments, marker.ID, rowValues[row][index])
 			}
 			expression.WriteString(" ELSE " + column + " END")
 			assignments = append(assignments, expression.String())
@@ -178,8 +177,9 @@ func (db *Database) updateClickHouseOrbit(ctx context.Context, track string, mar
 			ids = append(ids, "?")
 			arguments = append(arguments, marker.ID)
 		}
-		query := "ALTER TABLE markers UPDATE " + strings.Join(assignments, ",") +
-			",transport=? WHERE trackID=? AND zoom=0 AND id IN (" + strings.Join(ids, ",") + ") SETTINGS mutations_sync=2"
+		query := formatSQL(`ALTER TABLE markers UPDATE %s,transport=?
+			WHERE trackID=? AND zoom=0 AND id IN (%s) SETTINGS mutations_sync=2`,
+			strings.Join(assignments, ","), strings.Join(ids, ","))
 		if _, err := db.DB.ExecContext(ctx, query, arguments...); err != nil {
 			return err
 		}

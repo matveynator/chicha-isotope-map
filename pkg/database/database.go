@@ -3327,6 +3327,17 @@ func (db *Database) DetectExistingTrackID(
 	dbType string, // "pgx" | "sqlite" | "chai" | …
 ) (string, error) {
 
+	return db.detectExistingTrackID(markers, threshold, dbType, "")
+}
+
+// DetectExistingOrbitalTrackID matches the instrument and indexed sample positions.
+// A revised dose value cannot identify a different physical sample.
+func (db *Database) DetectExistingOrbitalTrackID(markers []Marker, threshold int, dbType, detector string) (string, error) {
+	return db.detectExistingTrackID(markers, threshold, dbType, detector)
+}
+
+func (db *Database) detectExistingTrackID(markers []Marker, threshold int, dbType, detector string) (string, error) {
+
 	if len(markers) == 0 {
 		return "", nil // nothing to compare
 	}
@@ -3346,7 +3357,10 @@ func (db *Database) DetectExistingTrackID(
 	seen := make(map[identityPoint]struct{})
 	unique := make([]identityPoint, 0, len(markers))
 	for _, m := range markers {
-		p := identityPoint{lat: m.Lat, lon: m.Lon, date: m.Date, dose: m.DoseRate}
+		p := identityPoint{lat: m.Lat, lon: m.Lon, date: m.Date}
+		if detector == "" {
+			p.dose = m.DoseRate
+		}
 		if _, ok := seen[p]; ok {
 			continue
 		}
@@ -3366,7 +3380,11 @@ func (db *Database) DetectExistingTrackID(
 		var sb strings.Builder
 		// We write the SELECT+GROUP BY statement by hand so we can reuse it
 		// for every engine without relying on vendor-specific helpers.
-		sb.WriteString("SELECT trackID, COUNT(*) FROM (SELECT DISTINCT trackID,lat,lon,date,doseRate FROM markers WHERE zoom=0 AND (")
+		sb.WriteString("SELECT trackID, COUNT(*) FROM (SELECT DISTINCT trackID,lat,lon,date")
+		if detector == "" {
+			sb.WriteString(",doseRate")
+		}
+		sb.WriteString(" FROM markers WHERE zoom=0 AND (")
 
 		args := make([]interface{}, 0, len(block)*4)
 		argPos := 0
@@ -3388,14 +3406,21 @@ func (db *Database) DetectExistingTrackID(
 			sb.WriteString(ph())
 			sb.WriteString(" AND date = ")
 			sb.WriteString(ph())
-			sb.WriteString(" AND doseRate = ")
-			sb.WriteString(ph())
+			args = append(args, point.lat, point.lon, point.date)
+			if detector == "" {
+				sb.WriteString(" AND doseRate = ")
+				sb.WriteString(ph())
+				args = append(args, point.dose)
+			}
 			sb.WriteString(")")
-
-			args = append(args, point.lat, point.lon, point.date, point.dose)
 		}
 
-		sb.WriteString(")) AS samples GROUP BY trackID")
+		sb.WriteString(")")
+		if detector != "" {
+			sb.WriteString(" AND (LOWER(detector) LIKE " + ph() + " OR LOWER(device_name) LIKE " + ph() + ")")
+			args = append(args, detector+"%", detector+"%")
+		}
+		sb.WriteString(") AS samples GROUP BY trackID")
 
 		rows, err := db.DB.Query(sb.String(), args...)
 		if err != nil {

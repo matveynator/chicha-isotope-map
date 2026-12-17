@@ -37,6 +37,8 @@ const (
 	AircraftInclude
 	AircraftExclude
 	AircraftOrbit
+	AircraftFlight
+	AircraftFlightAndOrbit
 )
 
 // A west boundary beyond the east boundary spans the antimeridian.
@@ -64,16 +66,27 @@ func appendMarkerSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []
 		appendSpeedRangeClause(sb, args, ranges, dbType)
 		return
 	}
-	if aircraft[0] == AircraftOrbit {
+	switch aircraft[0] {
+	case AircraftFlight:
+		sb.WriteString(" AND (transport IS NULL OR transport<>'orbit')")
+		appendMarkerSpeedFilter(sb, args, ranges, dbType, []AircraftSelection{AircraftInclude}, wide)
+		return
+	case AircraftOrbit, AircraftFlightAndOrbit:
+		sb.WriteString(" AND ((altitude>100000 AND speed BETWEEN 5000 AND 10000")
 		if wide {
 			// A world viewport can start from the published orbital track IDs.
-			sb.WriteString(" AND (trackID IN (SELECT record_key FROM environment_records WHERE kind='orbit-revision-v1' AND record_key<>'')")
+			sb.WriteString(" AND trackID IN (SELECT record_key FROM environment_records WHERE kind='orbit-revision-v1' AND record_key<>'')")
 		} else {
-			sb.WriteString(" AND (transport='orbit'")
+			sb.WriteString(" AND transport='orbit'")
 		}
-		if len(ranges) > 0 {
+		sb.WriteString(")")
+		if aircraft[0] == AircraftFlightAndOrbit || len(ranges) > 0 {
 			sb.WriteString(" OR (1=1")
-			appendMarkerSpeedFilter(sb, args, ranges, dbType, []AircraftSelection{AircraftExclude}, wide)
+			selection := AircraftExclude
+			if aircraft[0] == AircraftFlightAndOrbit {
+				selection = AircraftFlight
+			}
+			appendMarkerSpeedFilter(sb, args, ranges, dbType, []AircraftSelection{selection}, wide)
 			sb.WriteString(")")
 		}
 		sb.WriteString(")")
@@ -145,7 +158,7 @@ func appendPlaybackTrackSpeedFilter(sb *strings.Builder, args *[]interface{}, ra
 		appendSpeedRangeClause(sb, args, ranges, dbType)
 		return
 	}
-	if aircraft[0] == AircraftOrbit {
+	if aircraft[0] == AircraftOrbit || aircraft[0] == AircraftFlight || aircraft[0] == AircraftFlightAndOrbit {
 		appendMarkerSpeedFilter(sb, args, ranges, dbType, aircraft, false)
 		return
 	}

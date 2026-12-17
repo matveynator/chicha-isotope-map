@@ -3283,12 +3283,10 @@ function renderTrackViewMarker(marker, zoomLevel, index) {
       return;
     }
     rendered = createMapRealtimeMarker([marker.lat, marker.lon], icon)
-    .addTo(map)
     .bindTooltip(() => getTooltipContent(marker), { direction:'top', className:'custom-tooltip', offset:[0,-8], interactive:true })
     .bindPopup(getPopupContent(marker), { className: 'live-marker-popup' });
   } else {
     rendered = createDoseMarkerWithContrastOutline(marker.lat, marker.lon, marker.doseRate, marker.speed, zoomLevel)
-    .addTo(map)
     .bindTooltip(() => getTooltipContent(marker), { direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true });
     bindTrackMarkerPopup(rendered, marker);
   }
@@ -3302,6 +3300,7 @@ function renderTrackViewMarker(marker, zoomLevel, index) {
   removeMarkerByKey(markerKey);
   rendered.markerKey = markerKey;
   circleMarkers[markerKey] = rendered;
+  rendered.addTo(map);
   if (!isLive) {
     attachTrackMarkerHitTarget(rendered, marker, map);
   }
@@ -3524,11 +3523,8 @@ function trackViewMarkerIsVisibleOnScreen(marker) {
   if (!map || !marker || typeof marker.lat !== 'number' || typeof marker.lon !== 'number') {
     return false;
   }
-  const bounds = map.getBounds();
-  if (!bounds) {
-    return false;
-  }
-  return bounds.contains(L.latLng(marker.lat, marker.lon));
+  const viewport = visibleMeasurementViewport();
+  return Boolean(viewport && boundsContainPoint(viewport.bounds, marker.lat, marker.lon));
 }
 
 function createTrackViewPlaybackPlan(pointCount) {
@@ -3648,7 +3644,7 @@ async function startTrackViewPlayback() {
         return aDate - bDate;
       });
     const visibleTrackMarkers = sortedTrackMarkers.filter(trackViewMarkerIsVisibleOnScreen);
-    const normalized = visibleTrackMarkers.length ? visibleTrackMarkers : sortedTrackMarkers;
+    const normalized = spatialMapSession || visibleTrackMarkers.length ? visibleTrackMarkers : sortedTrackMarkers;
     if (normalized.length) {
       showPlaybackCalendarForMarker(normalized[0]);
     }
@@ -4938,7 +4934,8 @@ document.addEventListener('DOMContentLoaded', function () {
   }) : null;
 
   if (initialSpatialView) {
-    spatialInitialLayer = 'OpenStreetMap';
+    const requestedLayer = normalizeBaseLayerName(urlParams.get('layer'));
+    spatialInitialLayer = requestedLayer || (window.peloraOrbitalTrack ? 'Google Satellite' : 'OpenStreetMap');
     pendingSharedCamera = parseSharedCamera(urlParams.get('camera'));
   }
 
@@ -5467,7 +5464,7 @@ function createDateRangeSlider(){
     const tags = [];
     if (state.ped) tags.push('ped');
     if (state.car) tags.push('car');
-    if (state.plane) tags.push('plane');
+    if (state.plane) tags.push('flight');
     if (state.orbit) tags.push('orbit');
     return tags;
   }
@@ -5486,7 +5483,7 @@ function createDateRangeSlider(){
       speeds: speedTags.join(','),
       playback: '1',
     });
-    if (speedTags.some(isFlightMarkerLayer)) params.set('spatial', '1');
+    if (spatialMapSession && speedTags.some(isFlightMarkerLayer)) params.set('spatial', '1');
     return new Promise(function(resolve, reject) {
       const stream = openFilteredMarkerStream(params);
       let currentTrack = null;
@@ -5527,29 +5524,7 @@ function createDateRangeSlider(){
   }
 
   function addPlaybackMarker(marker, zoomLevel, index) {
-    const markerKey = marker.id || [
-      marker.trackID || 'track',
-      marker.date,
-      marker.lat,
-      marker.lon,
-      index,
-    ].join(':');
-    const prevLayer = circleMarkers[markerKey];
-    if (prevLayer) {
-      // Drop stale layers with the same key so reset/cleanup can always remove every playback marker.
-      removeMarkerByKey(markerKey);
-    }
-    const circle = createDoseMarkerWithContrastOutline(marker.lat, marker.lon, marker.doseRate, marker.speed, zoomLevel)
-    .addTo(map)
-    .bindTooltip(() => getTooltipContent(marker), { direction:'top', className:'custom-tooltip track-marker-tooltip', offset:[0,-8], interactive:true });
-    bindTrackMarkerPopup(circle, marker);
-
-    circle.doseRate = marker.doseRate;
-    circle.date = marker.date;
-    circle.isRealtime = false;
-    circle.markerKey = markerKey;
-    circleMarkers[markerKey] = circle;
-    attachTrackMarkerHitTarget(circle, marker, map);
+    renderTrackViewMarker(marker, zoomLevel, index);
     showPlaybackCalendarForMarker(marker);
     playbackMarkersRendered = true;
   }
@@ -6099,20 +6074,27 @@ function markerDetectorStoreLabel(locale) {
   return translate('marker_detector_get_one');
 }
 
-function renderMarkerDetector(detectorName, trackID, clickable, labelKey) {
-  const storeURL = detectorStoreURL(detectorName, trackID);
+function radlabInstrumentURL(detectorName) {
+  const match = detectorName.match(/\b(lidal|dostel[12])\b/i);
+  const radlab = 'https://visualization.osdr.nasa.gov/radlab/gui/';
+  return match ? radlab + 'knowledgebase/' + match[1].toLowerCase() : radlab + 'overview/';
+}
+
+function renderMarkerDetector(detectorName, trackID, clickable, labelKey, instrumentURL = '') {
+  const storeURL = instrumentURL ? '' : detectorStoreURL(detectorName, trackID);
   const name = escapeHtml(detectorName || (storeURL ? 'AtomFast' : ''));
   if (!name) return '';
   const locale = currentAppLocale();
   const direction = /^(ar|fa|he|ps|ur)(?:-|$)/.test(locale) ? 'rtl' : 'ltr';
   const label = escapeHtml(translate(labelKey));
-  const linkAttributes = clickable && storeURL
-    ? `href="${escapeHtml(storeURL)}" target="_blank" rel="noopener noreferrer"`
+  const detectorURL = instrumentURL || storeURL;
+  const linkAttributes = clickable && detectorURL
+    ? `href="${escapeHtml(detectorURL)}" target="_blank" rel="noopener noreferrer"`
     : '';
   const detector = linkAttributes
     ? `<a class="marker-detector-name" ${linkAttributes} dir="auto" title="${name}"><bdi>${name}</bdi></a>`
     : `<bdi class="marker-detector-name" dir="auto" title="${name}">${name}</bdi>`;
-  const storeLink = linkAttributes
+  const storeLink = linkAttributes && storeURL
     ? `<a class="marker-detector-store" ${linkAttributes}><bdi>${escapeHtml(markerDetectorStoreLabel(locale))}</bdi><span aria-hidden="true">↗</span></a>`
     : '';
   return `<div class="marker-detector-row" lang="${escapeHtml(locale)}" dir="${direction}">
@@ -6267,7 +6249,8 @@ function renderMarkerDetector(detectorName, trackID, clickable, labelKey) {
     const showGroundAltitude = Number.isFinite(groundMetres) && (groundMetres > 10 || groundMetres <= -0.5);
     const altitudeBlock = buildTrackMarkerAltitude(altitude, showGroundAltitude ? groundMetres : undefined);
     const detectorName = markerDetectorName(marker) || marker.tube || '';
-    const detector = renderMarkerDetector(detectorName, trackID, fixed, 'live_marker_detector');
+    const instrumentURL = marker.transport === 'orbit' && detectorName ? radlabInstrumentURL(detectorName) : '';
+    const detector = renderMarkerDetector(detectorName, trackID, fixed, 'live_marker_detector', instrumentURL);
     const detectorBlock = detector
       ? `<span class="track-marker-row-icon" aria-hidden="true">${buildTrackBubbleIcon('filters_settings')}</span>${detector}`
       : '';
@@ -6580,8 +6563,7 @@ function markerLayerEnabled(name, state) {
     case 'plane':
       return !!state.plane;
     case 'orbit':
-      // The aircraft layer already includes every spacecraft.
-      return !!state.orbit && !state.plane;
+      return !!state.orbit;
     case 'car':
       return !!state.car;
     case 'ped':
@@ -7373,7 +7355,7 @@ function attachMarkerDownload(download, listener, peripheral, replay = true) {
 }
 
 function isFlightMarkerLayer(layerName) {
-  return layerName === 'plane' || layerName === 'orbit';
+  return layerName === 'plane' || layerName === 'orbit' || layerName === 'flight';
 }
 
 function startMarkerLayerStream(layerName, params, viewKey, handlers, refreshCache = false, peripheral = false) {
@@ -8398,7 +8380,7 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
   function buildStreamParamsForBounds(layerName, region) {
     const params = new URLSearchParams({
       zoom: region.zoom, ...measurementRequestBounds(region.bounds),
-      speeds: layerName, realtime: '0',
+      speeds: layerName === 'plane' ? 'flight' : layerName, realtime: '0',
     });
     if (region.raw || (!spatialMapSession && isFlightMarkerLayer(layerName) && region.zoom >= 15)) {
       params.set('resolution', 'raw');
@@ -10486,7 +10468,7 @@ function loadMapFromUrl() {
   if (themeParam) {
     saveForcedThemePreference(themeParam);
   }
-  setLegendScheme(normalizeLegendScheme(params.get('legend')), { skipUrl: true, skipReload: true });
+  setLegendScheme(normalizeLegendScheme(params.get('legend') || (window.peloraOrbitalTrack ? 'safecast' : '')), { skipUrl: true, skipReload: true });
   const speedParam = parseSpeedFilterParam(params.get('speed') || (params.get('airborne') === '1' ? 'plane' : ''));
   if (speedParam) {
     saveSpeedFilterState(speedParam);
@@ -10514,6 +10496,7 @@ function loadMapFromUrl() {
   /* base layer from URL, browser memory, or default */
   const urlLayerName = params.has('layer') ? decodeURIComponent(params.get('layer')) : '';
   const layer = normalizeBaseLayerName(urlLayerName) ||
+    (window.peloraOrbitalTrack ? 'Google Satellite' : null) ||
     loadStoredBaseLayerName() ||
     normalizeBaseLayerName(storedView && storedView.layer) ||
     normalizeBaseLayerName(defaultCfg.layer) ||

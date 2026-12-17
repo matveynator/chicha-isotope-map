@@ -114,29 +114,18 @@ func Parse(r io.Reader) (File, error) {
 	return doc, nil
 }
 
-// ToDatabaseMarkers converts the parsed payload into database markers while
-// computing the geographic bounds. A goroutine streams converted markers
-// through a channel so large tracks remain memory-friendly and follow the
-// project rule of communicating over channels instead of locks.
+// ToDatabaseMarkers converts the owned payload and computes bounds in the same pass.
 func (f File) ToDatabaseMarkers(defaultTrackID string) ([]database.Marker, database.Bounds) {
 	bounds := database.Bounds{MinLat: 90, MinLon: 180, MaxLat: -90, MaxLon: -180}
 	markers := make([]database.Marker, 0, len(f.Markers))
-	updates := make(chan database.Marker)
-
-	go func(trackID string) {
-		defer close(updates)
-		deviceName := strings.TrimSpace(f.DeviceName)
-		for _, raw := range f.Markers {
-			marker := convertMarker(raw)
-			marker.TrackID = trackID
-			if deviceName != "" {
-				marker.DeviceName = deviceName
-			}
-			updates <- marker
+	trackID := strings.TrimSpace(defaultTrackID)
+	deviceName := strings.TrimSpace(f.DeviceName)
+	for _, raw := range f.Markers {
+		marker := convertMarker(raw)
+		marker.TrackID = trackID
+		if deviceName != "" {
+			marker.DeviceName = deviceName
 		}
-	}(strings.TrimSpace(defaultTrackID))
-
-	for marker := range updates {
 		if marker.Lat < bounds.MinLat {
 			bounds.MinLat = marker.Lat
 		}

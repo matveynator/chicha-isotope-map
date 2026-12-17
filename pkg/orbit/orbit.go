@@ -39,26 +39,45 @@ func IsLegacyTrack(track string) bool {
 
 // IsISSDetector recognizes the label carried by older exports without RadLab metadata.
 func IsISSDetector(label string) bool {
+	return issInstrument(label) != ""
+}
+
+func issInstrument(label string) string {
 	label = strings.TrimSpace(label)
 	if len(label) < 3 || !strings.EqualFold(label[:3], "ISS") {
-		return false
+		return ""
 	}
 	station, remaining, separator := strings.Cut(label, "/")
 	if !separator || !strings.EqualFold(strings.TrimSpace(station), "ISS") {
-		return false
+		return ""
 	}
 	detector, remaining, separator := strings.Cut(remaining, "/")
 	if !separator {
-		return false
+		return ""
 	}
 	detector = strings.TrimSpace(detector)
 	if !strings.EqualFold(detector, "DosTel1") && !strings.EqualFold(detector, "DosTel2") && !strings.EqualFold(detector, "Lidal") {
-		return false
+		return ""
 	}
 	module, _, _ := strings.Cut(remaining, "/")
 	module = strings.TrimSpace(module)
-	return strings.EqualFold(module, "Columbus") ||
-		strings.EqualFold(module, "Columbus ABSORBED PROXY Q=1")
+	if strings.EqualFold(module, "Columbus") || strings.EqualFold(module, "Columbus ABSORBED PROXY Q=1") {
+		return strings.ToLower(detector)
+	}
+	return ""
+}
+
+func DetectorPrefix(markers []database.Marker) string {
+	for _, marker := range markers {
+		instrument := issInstrument(marker.Detector)
+		if instrument == "" {
+			instrument = issInstrument(marker.DeviceName)
+		}
+		if instrument != "" {
+			return "iss / " + instrument + " / columbus"
+		}
+	}
+	return ""
 }
 
 // CompactTrackID uses the same ten-character alphabet as ordinary uploads.
@@ -109,12 +128,12 @@ func orbitalHeight(marker database.Marker) (float64, bool) {
 	if marker.Original != nil && marker.Original.Altitude != nil {
 		height, valid = *marker.Original.Altitude, true
 	}
-	return height, valid && height >= 120_000 && height <= 2_000_000
+	return height, valid && height > 100_000 && height <= 2_000_000
 }
 
 // CaptureSource keeps attributed input separate from the speed the map projects.
 func CaptureSource(original *environment.Original, metresPerSecond, kilometresPerHour float64) {
-	if !IsRadLabISS(original) || original.OrbitalSourceSpeed != nil {
+	if !IsRadLabISS(original) || original.OrbitalSourceSpeed != nil || original.OrbitalSpeedMethod != "" {
 		return
 	}
 	method := strings.ToLower(strings.TrimSpace(original.Provenance["speed_method"]))

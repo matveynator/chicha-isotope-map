@@ -339,15 +339,37 @@ func (db *Database) LoadEnvironmentDetails(ctx context.Context, markers []Marker
 	for start := 0; start < len(markers); start += 100 {
 		end := min(start+100, len(markers))
 		keys := make([]string, end-start)
+		var hasOrbital bool
 		for index, marker := range markers[start:end] {
+			if marker.Original != nil && marker.Original.OrbitalSpeedMethod != "" {
+				hasOrbital = true
+				details := &out[start+index]
+				details.Original = marker.Original
+				if marker.Environmental != nil {
+					details.Archived = marker.Environmental.Archived
+				}
+				continue
+			}
 			keys[index] = EnvironmentMarkerKey(marker)
+		}
+		lookupKeys := keys
+		if hasOrbital {
+			lookupKeys = make([]string, 0, len(keys))
+			for _, key := range keys {
+				if key != "" {
+					lookupKeys = append(lookupKeys, key)
+				}
+			}
+		}
+		if len(lookupKeys) == 0 {
+			continue
 		}
 		kinds := []string{"measurement", "recovered-original", LocalTerrainKind}
 		records := make(map[string]map[string]json.RawMessage, len(kinds))
 		for _, kind := range kinds {
 			records[kind] = make(map[string]json.RawMessage, len(keys))
 		}
-		if err := db.readEnvironmentRecords(ctx, kinds, keys, lane, func(kind, key, payload string) {
+		if err := db.readEnvironmentRecords(ctx, kinds, lookupKeys, lane, func(kind, key, payload string) {
 			projection := records[kind]
 			if _, found := projection[key]; !found {
 				projection[key] = json.RawMessage(payload)
@@ -356,6 +378,9 @@ func (db *Database) LoadEnvironmentDetails(ctx context.Context, markers []Marker
 			return nil, err
 		}
 		for index, marker := range markers[start:end] {
+			if keys[index] == "" {
+				continue
+			}
 			details := &out[start+index]
 			if payload := records["measurement"][keys[index]]; payload != nil {
 				if err := json.Unmarshal(payload, details); err != nil {
@@ -374,9 +399,6 @@ func (db *Database) LoadEnvironmentDetails(ctx context.Context, markers []Marker
 					return nil, err
 				}
 				details.Original = &original
-			}
-			if marker.Original != nil && marker.Original.OrbitalSpeedMethod != "" {
-				details.Original = marker.Original
 			}
 			if payload := records[LocalTerrainKind][keys[index]]; payload != nil {
 				result := environment.Value(details.Environment)
