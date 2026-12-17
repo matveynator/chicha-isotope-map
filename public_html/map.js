@@ -6075,9 +6075,9 @@ function markerDetectorStoreLabel(locale) {
 }
 
 function radlabInstrumentURL(detectorName) {
-  const match = detectorName.match(/\b(lidal|dostel[12])\b/i);
+  const match = detectorName.match(/^ISS\s*\/\s*([a-z0-9][a-z0-9-]*)\b/i);
   const radlab = 'https://visualization.osdr.nasa.gov/radlab/gui/';
-  return match ? radlab + 'knowledgebase/' + match[1].toLowerCase() : radlab + 'overview/';
+  return match ? radlab + 'knowledgebase/' + encodeURIComponent(match[1]) : radlab + 'overview/';
 }
 
 function renderMarkerDetector(detectorName, trackID, clickable, labelKey, instrumentURL = '') {

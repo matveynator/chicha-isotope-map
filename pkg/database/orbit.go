@@ -186,3 +186,33 @@ func (db *Database) updateClickHouseOrbit(ctx context.Context, track string, mar
 	}
 	return nil
 }
+
+// RadLabLegacyTracks limits reconciliation to existing orbital tracks in the
+// imported interval. Monthly tracks have their own source identity record.
+func (db *Database) RadLabLegacyTracks(ctx context.Context, from, until int64) ([]string, error) {
+	next := newPlaceholderGenerator(db.Driver)
+	query := formatSQL(`SELECT DISTINCT trackID FROM markers
+		WHERE zoom=0 AND date >= %s AND date < %s
+		AND (trackID LIKE 'ISS%%' OR trackID IN (
+			SELECT record_key FROM environment_records WHERE kind='orbit-revision-v1' AND record_key<>''
+		))
+		AND trackID NOT IN (SELECT record_key FROM environment_records WHERE kind='radlab-month-track')
+		ORDER BY trackID`, next(), next())
+	var tracks []string
+	err := db.withSerializedConnectionFor(ctx, WorkloadArchive, func(boundary context.Context, conn *sql.DB) error {
+		rows, err := conn.QueryContext(boundary, query, from, until)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var track string
+			if err := rows.Scan(&track); err != nil {
+				return err
+			}
+			tracks = append(tracks, track)
+		}
+		return rows.Err()
+	})
+	return tracks, err
+}
