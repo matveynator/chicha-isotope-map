@@ -186,3 +186,36 @@ test('a finished strip frees its slot while the other strips share an open respo
     [4, true], [5, true], [0, true], [1, true], [2, true], [3, true]
   ]);
 });
+
+test('reopening a disk-backed track replays all parts and refetches an evicted part', async () => {
+  const trackStart = mapSource.indexOf('  function openTrackDownload()');
+  const trackEnd = mapSource.indexOf('\n}', trackStart);
+  const trackSource = mapSource.slice(trackStart, trackEnd);
+  for (const missingPart of [false, true]) {
+    const received = [];
+    let complete;
+    const finished = new Promise(resolve => { complete = resolve; });
+    const recent = {state:'ready', savedAt:Date.now(), diskManifest:{generation:'fixture', partCount:2},
+      markers:new Map(), cacheable:true, cursor:'previous-track-end'};
+    runInNewContext('(function() {\n' + trackSource + '\n})()', {
+      trackDownloadKey:'track', forceReload:false, markerCacheFreshMilliseconds:300000,
+      markerDownloads:new Map([['track', recent]]), markerStreamSource:null,
+      window:{indexedDB:{}}, navigator:{onLine:true}, isActiveLoad:() => true,
+      receiveTrackMarker:marker => received.push(marker.id),
+      finishTrack:() => complete('cache'),
+      resetTrackDownload:() => { received.length = 0; },
+      useTrackViewport() {},
+      offlineCacheStorage:{
+        async readMarkerStream() { return {...recent.diskManifest, savedAt:recent.savedAt}; },
+        async readMarkerPart(_generation, index) {
+          return missingPart && index === 1 ? null : [{id:index + 1}];
+        }
+      },
+      markerCacheScope:() => 'track', trackQuery:{}, trackParams:{},
+      receiveTrackBounds() {}, failTrack:() => complete('error'),
+      attachMarkerDownload(download) { assert.equal(download.cursor, ''); complete('network'); return () => {}; }
+    });
+    assert.equal(await finished, missingPart ? 'network' : 'cache');
+    assert.deepEqual(received, missingPart ? [] : [1, 2]);
+  }
+});

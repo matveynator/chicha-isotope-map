@@ -23,8 +23,9 @@ type markerCardCacheRequest struct {
 }
 
 type markerCardCacheReply struct {
-	hits                      map[string]markerCardPayload
-	bytes, entries, evictions uint64
+	hits           map[string]markerCardPayload
+	bytes, entries int
+	evictions      uint64
 }
 
 // MarkerCardCache retains encoded records, including confirmed absences, for a
@@ -69,7 +70,7 @@ func (cache *MarkerCardCache) run() {
 					hits[key.key] = element.Value.(markerCardCacheEntry).payload
 				}
 			}
-			request.reply <- markerCardCacheReply{hits, uint64(bytes), uint64(lru.Len()), evictions}
+			request.reply <- markerCardCacheReply{hits, bytes, lru.Len(), evictions}
 		case batch := <-cache.stores:
 			for _, entry := range batch {
 				if weight(entry) > markerCardCacheBytes {

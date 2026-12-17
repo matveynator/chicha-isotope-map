@@ -72,11 +72,11 @@ func (db *Database) loadMarkerCards(ctx context.Context, markers []Marker, cache
 				uncached = append(uncached, key)
 			}
 		}
-		profiler.Count(ctx, "markers/card-cache-hits", uint64(len(unique)-len(uncached)))
-		profiler.Count(ctx, "markers/card-cache-misses", uint64(len(uncached)))
+		profiler.CountSize(ctx, "markers/card-cache-hits", int64(len(unique)-len(uncached)))
+		profiler.CountSize(ctx, "markers/card-cache-misses", int64(len(uncached)))
 		if profiler.Enabled(ctx) {
-			profiler.Count(ctx, "markers/card-cache-bytes", reply.bytes)
-			profiler.Count(ctx, "markers/card-cache-entries", reply.entries)
+			profiler.CountSize(ctx, "markers/card-cache-bytes", int64(reply.bytes))
+			profiler.CountSize(ctx, "markers/card-cache-entries", int64(reply.entries))
 			profiler.Count(ctx, "markers/card-cache-evictions", reply.evictions)
 			profiler.Count(ctx, "markers/card-budget-bytes", markerCardCacheBytes)
 		}
@@ -85,7 +85,7 @@ func (db *Database) loadMarkerCards(ctx context.Context, markers []Marker, cache
 	profiling := profiler.Enabled(ctx)
 	var cardRows uint64
 	if profiling {
-		profiler.Count(ctx, "markers/card-keys", uint64(len(unique)))
+		profiler.CountSize(ctx, "markers/card-keys", int64(len(unique)))
 		defer func() { profiler.Count(ctx, "markers/card-rows", cardRows) }()
 	}
 	err := db.readEnvironmentRecords(ctx, []string{MarkerCardTerrainKind, MarkerCardWeatherKind}, unique, WorkloadWebRead, func(kind, key, payload string) {
@@ -338,8 +338,8 @@ func (db *Database) streamMarkerCards(ctx context.Context, track string, zoom in
 					stage = "markers/sql-initial-page"
 				}
 				profiler.Stage(ctx, stage, started, time.Since(started))
-				profiler.Count(ctx, "markers/sql-rows-read", uint64(len(page)))
-				profiler.Count(ctx, "markers/sql-page-candidates", uint64(sourceRows))
+				profiler.CountSize(ctx, "markers/sql-rows-read", int64(len(page)))
+				profiler.CountSize(ctx, "markers/sql-page-candidates", int64(sourceRows))
 			}
 			initial = false
 			after = &last

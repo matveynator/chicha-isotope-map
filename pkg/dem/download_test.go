@@ -24,8 +24,8 @@ func testResponse(body []byte) *http.Response {
 
 func TestDownloadCatalogueResume(t *testing.T) {
 	source := t.TempDir()
-	writeTestTile(t, source, "N49E014")
-	payload, err := os.ReadFile(filepath.Join(source, tileFilename("N49E014", SRTM90)))
+	writeTestTile(t, source, "n49e014")
+	payload, err := os.ReadFile(filepath.Join(source, tileFilename("n49e014", SRTM90)))
 	if err != nil {
 		t.Fatal(err)
 	}

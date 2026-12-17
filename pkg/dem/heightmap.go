@@ -31,7 +31,7 @@ type heightmapTile struct{ level, x, y int }
 // StartMap shares immutable decoded rasters between the relief renderer and
 // enrichment. The elevation-only entry point also uses the same cache design.
 func StartMap(stop <-chan struct{}, directory string, model Model, priority chan<- string, coverage <-chan map[string]struct{}, downloaded <-chan struct{}, undulation func(Point) (float64, bool), geoidRevision string, logf func(string, ...any)) (chan<- Request, http.Handler, <-chan struct{}) {
-	cache := startRasterCache(stop, directory, model, logf)
+	cache := startRasterCache(stop, directory, model, diskSpaceAvailable, logf)
 	requests, elevationDone := startElevation(stop, cache, priority, coverage, downloaded)
 	handler := heightmapHandler(stop, cache, undulation, geoidRevision)
 	done := make(chan struct{})
@@ -44,7 +44,7 @@ func StartMap(stop <-chan struct{}, directory string, model Model, priority chan
 }
 
 func HeightmapHandler(stop <-chan struct{}, directory string, model Model, undulation func(Point) (float64, bool)) (http.Handler, <-chan struct{}) {
-	cache := startRasterCache(stop, directory, model, nil)
+	cache := startRasterCache(stop, directory, model, diskSpaceAvailable, nil)
 	return heightmapHandler(stop, cache, undulation, ""), cache.done
 }
 

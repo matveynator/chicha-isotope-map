@@ -8895,7 +8895,8 @@ function updateMarkers(forceReload, retainTrackPreview){
 
   function openTrackDownload() {
     let download = markerDownloads.get(trackDownloadKey);
-    const ready = download?.state === 'ready' && !forceReload && Date.now() - download.savedAt < markerCacheFreshMilliseconds;
+    const ready = download?.state === 'ready' && !download.diskManifest && !forceReload &&
+      Date.now() - download.savedAt < markerCacheFreshMilliseconds;
     if (ready) {
       markerStreamSource = {close() {}, refreshViewport: useTrackViewport};
       if (download.trackBounds) receiveTrackBounds(download.trackBounds);
@@ -8903,7 +8904,7 @@ function updateMarkers(forceReload, retainTrackPreview){
       finishTrack(true);
       return;
     }
-    if (!download || !download.cacheable || download.state === 'failed' ||
+    if (!download || download.diskManifest || !download.cacheable || download.state === 'failed' ||
         (download.state === 'ready' && !download.cursor)) {
       download = {
         key: trackDownloadKey, scope: markerCacheScope(trackQuery), query: trackQuery,
@@ -8923,7 +8924,8 @@ function updateMarkers(forceReload, retainTrackPreview){
     markerStreamSource = {close: detach};
   }
 
-  if (forceReload || window.desktopWebViewMode || !window.indexedDB || markerDownloads.has(trackDownloadKey)) {
+  const cachedDownload = markerDownloads.get(trackDownloadKey);
+  if (forceReload || window.desktopWebViewMode || !window.indexedDB || (cachedDownload && !cachedDownload.diskManifest)) {
     openTrackDownload();
     return;
   }
@@ -8953,7 +8955,10 @@ function updateMarkers(forceReload, retainTrackPreview){
       finishTrack(true);
     } catch (error) {
       console.warn('track cache read failed:', error);
-      if (readingCache && isActiveLoad()) openTrackDownload();
+      if (readingCache && isActiveLoad()) {
+        resetTrackDownload();
+        openTrackDownload();
+      }
     }
   }
   restoreTrackDownload();

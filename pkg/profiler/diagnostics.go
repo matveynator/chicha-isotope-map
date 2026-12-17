@@ -83,6 +83,14 @@ func Count(ctx context.Context, name string, value uint64) {
 	}
 }
 
+// CountSize accepts sizes and row counts reported by APIs with signed return types.
+func CountSize(ctx context.Context, name string, size int64) {
+	if size <= 0 {
+		return
+	}
+	Count(ctx, name, uint64(size))
+}
+
 // Counter lets background subsystems report work without borrowing an HTTP request.
 func (s *Service) Counter(name string, value uint64) {
 	s.counter(name, value, markerTraceScope{})

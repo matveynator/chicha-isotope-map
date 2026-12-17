@@ -213,10 +213,11 @@ type PreparedMarkerReader struct {
 
 func (reader *PreparedMarkerReader) InMemory() bool { return reader.memory }
 
-func (reader *PreparedMarkerReader) Close() {
-	if reader.file != nil {
-		reader.file.Close()
+func (reader *PreparedMarkerReader) Close() error {
+	if reader.file == nil {
+		return nil
 	}
+	return reader.file.Close()
 }
 
 func (cache *PreparedMarkerCache) Open(key string) (*PreparedMarkerReader, error) {
@@ -229,20 +230,25 @@ func (cache *PreparedMarkerCache) Open(key string) (*PreparedMarkerReader, error
 	if stored := <-reply; stored != "" {
 		return &PreparedMarkerReader{Reader: strings.NewReader(stored), memory: true}, nil
 	}
-	file, err := os.Open(filepath.Join(cache.directory, key+".block"))
+	root, err := os.OpenRoot(cache.directory)
 	if err != nil {
+		return nil, err
+	}
+	file, openErr := root.Open(key + ".block")
+	if err := errors.Join(openErr, root.Close()); err != nil {
+		if file != nil {
+			err = errors.Join(err, file.Close())
+		}
 		return nil, err
 	}
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() > preparedMarkerLimit {
-		file.Close()
-		return nil, errors.New("invalid prepared marker file")
+		return nil, errors.Join(errors.New("invalid prepared marker file"), err, file.Close())
 	}
 	if info.Size() <= preparedMarkerMemoryFileLimit {
 		contents, err := io.ReadAll(io.LimitReader(file, preparedMarkerMemoryFileLimit+1))
 		if err != nil || int64(len(contents)) != info.Size() {
-			file.Close()
-			return nil, errors.New("cannot load prepared marker file")
+			return nil, errors.Join(errors.New("cannot load prepared marker file"), err, file.Close())
 		}
 		return &PreparedMarkerReader{Reader: bytes.NewReader(contents), file: file}, nil
 	}
@@ -276,10 +282,15 @@ func (cache *PreparedMarkerCache) Remove(key string, reader *PreparedMarkerReade
 	if err != nil {
 		return
 	}
-	path := filepath.Join(cache.directory, key+".block")
-	current, err := os.Stat(path)
+	root, err := os.OpenRoot(cache.directory)
+	if err != nil {
+		return
+	}
+	defer func() { _ = root.Close() }()
+	name := key + ".block"
+	current, err := root.Stat(name)
 	if err == nil && os.SameFile(opened, current) {
-		_ = os.Remove(path)
+		_ = root.Remove(name)
 	}
 }
 
@@ -301,15 +312,19 @@ func (cache *PreparedMarkerCache) Create() *PreparedMarkerWriter {
 }
 
 func (writer *PreparedMarkerWriter) Add(kind byte, date, id int64, source string) error {
-	if len(source) > 4<<20 || writer.contents.Len()+preparedMarkerHeader+len(source) > writer.limit {
+	size := len(source)
+	if size > 4<<20 || writer.contents.Len()+preparedMarkerHeader+size > writer.limit {
 		return errors.New("prepared marker package exceeds limit")
 	}
 	var header [preparedMarkerHeader]byte
 	header[0] = kind | preparedMarkerPlain
-	binary.BigEndian.PutUint64(header[1:9], uint64(date))
-	binary.BigEndian.PutUint64(header[9:17], uint64(id))
-	binary.BigEndian.PutUint32(header[17:21], uint32(len(source)))
-	binary.BigEndian.PutUint32(header[21:25], uint32(len(source)))
+	if _, err := binary.Encode(header[1:17], binary.BigEndian, []int64{date, id}); err != nil {
+		return err
+	}
+	// #nosec G115 -- size is a string length bounded to 4 MiB above.
+	payloadSize := uint32(size)
+	binary.BigEndian.PutUint32(header[17:21], payloadSize)
+	binary.BigEndian.PutUint32(header[21:25], payloadSize)
 	writer.contents.Write(header[:])
 	writer.contents.WriteString(source)
 	return nil
@@ -398,8 +413,12 @@ func ReadPreparedMarkerBlock(reader *PreparedMarkerReader) (PreparedMarkerBlock,
 			return PreparedMarkerBlock{}, errors.New("invalid prepared marker block checksum")
 		}
 	}
-	block := PreparedMarkerBlock{Kind: kind, Plain: plain, Date: int64(binary.BigEndian.Uint64(header[1:9])),
-		ID: int64(binary.BigEndian.Uint64(header[9:17])), RawBytes: int(rawBytes), Payload: payload}
+	var position [2]int64
+	if _, err := binary.Decode(header[1:17], binary.BigEndian, position[:]); err != nil {
+		return PreparedMarkerBlock{}, err
+	}
+	block := PreparedMarkerBlock{Kind: kind, Plain: plain, Date: position[0],
+		ID: position[1], RawBytes: int(rawBytes), Payload: payload}
 	if kind != PreparedSummary {
 		decoded, err := preparedMarkerPayload(block)
 		if err != nil {
@@ -421,8 +440,7 @@ func preparedMarkerPayload(block PreparedMarkerBlock) ([]byte, error) {
 			return nil, err
 		}
 		payload, err = io.ReadAll(io.LimitReader(decoded, int64(block.RawBytes)+1))
-		decoded.Close()
-		if err != nil {
+		if err := errors.Join(err, decoded.Close()); err != nil {
 			return nil, err
 		}
 	}
