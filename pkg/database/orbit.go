@@ -10,12 +10,15 @@ import (
 )
 
 const orbitRevisionKind = "orbit-revision-v1"
+const orbitCalculationKind = "orbit-calculation"
+const orbitCalculationVersion = "coordinates-first-v2"
 
 func orbitProjection(track string) []environmentRecordGroup {
 	revision := time.Now().UnixNano()
 	return []environmentRecordGroup{
 		{"plane-confirmed", []EnvironmentRecord{{Key: track, Payload: true}}},
 		{orbitRevisionKind, []EnvironmentRecord{{Key: track, Payload: revision}, {Key: "", Payload: revision}}},
+		{orbitCalculationKind, []EnvironmentRecord{{Key: track, Payload: orbitCalculationVersion}}},
 	}
 }
 
@@ -29,10 +32,24 @@ func (db *Database) OrbitRevision(ctx context.Context, track string) (string, er
 	return string(records[track]), err
 }
 
+func (db *Database) OrbitCalculationCurrent(ctx context.Context, track string) (bool, error) {
+	records, err := db.EnvironmentRecords(ctx, orbitCalculationKind, []string{track}, WorkloadArchive)
+	var version string
+	if err != nil || len(records[track]) == 0 {
+		return false, err
+	}
+	err = json.Unmarshal(records[track], &version)
+	return version == orbitCalculationVersion, err
+}
+
 func (db *Database) OrbitCandidates(ctx context.Context, after string) ([]string, error) {
 	next := newPlaceholderGenerator(db.Driver)
-	query := formatSQL(`SELECT DISTINCT trackID FROM tracks WHERE trackID > %s AND trackID LIKE %s ORDER BY trackID LIMIT 64`, next(), next())
-	rows, err := db.DB.QueryContext(ctx, query, after, "ISS%")
+	query := formatSQL(`SELECT DISTINCT track_name FROM (
+		SELECT trackID AS track_name FROM tracks WHERE trackID > %s AND trackID LIKE %s
+		UNION ALL
+		SELECT record_key AS track_name FROM environment_records WHERE kind='orbit-revision-v1' AND record_key > %s
+	) AS orbital_tracks ORDER BY track_name LIMIT 64`, next(), next(), next())
+	rows, err := db.DB.QueryContext(ctx, query, after, "ISS%", after)
 	if err != nil {
 		return nil, err
 	}

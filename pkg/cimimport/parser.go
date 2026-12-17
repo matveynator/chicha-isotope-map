@@ -23,6 +23,14 @@ import (
 // without relying on reflection-heavy generic maps, which keeps decoding
 // cheap and predictable for streaming uploads.
 type File struct {
+	Format string `json:"format,omitempty"`
+	Track  struct {
+		ID             string   `json:"trackID"`
+		DeviceName     string   `json:"deviceName"`
+		DetectorName   string   `json:"detectorName"`
+		DetectorType   string   `json:"detectorType"`
+		RadiationTypes []string `json:"radiationTypes"`
+	} `json:"track"`
 	TrackID     string            `json:"trackID"`
 	TrackIndex  int64             `json:"trackIndex"`
 	APIURL      string            `json:"apiURL"`
@@ -42,6 +50,9 @@ type markerPayload struct {
 	Archived           *environment.ArchivedDetails `json:"archived"`
 	Original           *environment.Original        `json:"original"`
 	ID                 int64                        `json:"id"`
+	TrackID            string                       `json:"trackID"`
+	DoseMilliSvH       float64                      `json:"doseRateMilliSvH"`
+	DoseMilliRoentgenH float64                      `json:"doseRateMilliRh"`
 	TimeUnix           int64                        `json:"timeUnix"`
 	TimeUTC            string                       `json:"timeUTC"`
 	Lat                float64                      `json:"lat"`
@@ -73,6 +84,29 @@ func Parse(r io.Reader) (File, error) {
 	var doc File
 	if err := dec.Decode(&doc); err != nil {
 		return File{}, fmt.Errorf("%w: %v", ErrInvalidExportFormat, err)
+	}
+	if strings.EqualFold(doc.Format, "chicha-track-json") {
+		if doc.TrackID == "" {
+			doc.TrackID = strings.TrimSpace(doc.Track.ID)
+		}
+		if name := strings.TrimSpace(doc.Track.DeviceName); name != "" {
+			doc.DeviceName = name
+		}
+		for index := range doc.Markers {
+			marker := &doc.Markers[index]
+			if doc.TrackID == "" {
+				doc.TrackID = strings.TrimSpace(marker.TrackID)
+			}
+			if marker.DetectorName == "" {
+				marker.DetectorName = doc.Track.DetectorName
+			}
+			if marker.DetectorType == "" {
+				marker.DetectorType = doc.Track.DetectorType
+			}
+			if len(marker.RadiationTypes) == 0 {
+				marker.RadiationTypes = doc.Track.RadiationTypes
+			}
+		}
 	}
 	if len(doc.Markers) == 0 {
 		return File{}, fmt.Errorf("decode export: no markers present")
@@ -133,6 +167,13 @@ func convertMarker(raw markerPayload) database.Marker {
 		dose = raw.DoseMicroRoentgenH / trackjson.MicroRoentgenPerMicroSievert
 	}
 
+	if dose == 0 && raw.DoseMilliSvH != 0 {
+		dose = raw.DoseMilliSvH * 1000
+	}
+	if dose == 0 && raw.DoseMilliRoentgenH != 0 {
+		dose = raw.DoseMilliRoentgenH * 10
+	}
+
 	speed := raw.SpeedMS
 	if speed == 0 && raw.SpeedKMH != 0 {
 		speed = raw.SpeedKMH / 3.6
@@ -162,6 +203,9 @@ func convertMarker(raw markerPayload) database.Marker {
 	detectorType := strings.TrimSpace(raw.DetectorType)
 	if detectorType == "" {
 		detectorType = detectorTypeFromName(raw.DetectorName)
+		if detectorType == "" && orbit.IsISSDetector(raw.DetectorName) {
+			detectorType = strings.TrimSpace(raw.DetectorName)
+		}
 	}
 
 	radiation := strings.Join(normaliseRadiation(raw.RadiationTypes), ",")

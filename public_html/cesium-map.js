@@ -690,11 +690,6 @@ function createPeloraCesiumScene(container, options) {
     popup.hidden = !marker?.sourceMarker;
     if (popup.hidden) return;
     popup.innerHTML = options.popup(marker.sourceMarker);
-    if (primitiveByMarker.get(marker)?.altitudeUnknown) {
-      const unavailable = document.createElement('div');
-      unavailable.textContent = options.altitudeUnavailable;
-      popup.appendChild(unavailable);
-    }
   }, CesiumAPI.ScreenSpaceEventType.LEFT_CLICK);
   const stopTerrain = scene.globe.tileLoadProgressEvent.addEventListener(function(remaining) {
     options.counter?.('cesium-terrain-queue-peak',remaining,true);

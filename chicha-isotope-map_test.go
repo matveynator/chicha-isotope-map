@@ -1860,8 +1860,9 @@ func testSyncOrbitalTrack(t *testing.T, driver string) {
 		t.Fatalf("reimported %d points: %v", len(reimported), err)
 	}
 	for index, marker := range reimported {
-		if marker.ID != before[index].ID || marker.Speed != 7658.174729350798 ||
-			marker.Original.OrbitalSpeedMethod != "source-circular-estimate" {
+		if marker.ID != before[index].ID || marker.Speed < 7600 || marker.Speed > 7700 ||
+			marker.Original.OrbitalSpeedMethod != "coordinate-estimate" ||
+			environment.Value(marker.Original.OrbitalSourceSpeed) != 7658.174729350798 {
 			t.Fatalf("reimport lost attributed source speed: %+v / %+v", marker, marker.Original)
 		}
 	}

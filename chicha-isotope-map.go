@@ -4067,12 +4067,12 @@ func reconcileExistingTrack(ctx context.Context, db *database.Database, track, s
 }
 
 func repairStoredOrbit(ctx context.Context, store *database.Database, track string) (bool, error) {
-	revision, err := store.OrbitRevision(ctx, track)
+	current, err := store.OrbitCalculationCurrent(ctx, track)
 	if err != nil {
 		return false, err
 	}
 	pending, err := store.TrackLayersNeedRepair(ctx, track)
-	if err != nil || revision != "" && !pending {
+	if err != nil || current && !pending {
 		return false, err
 	}
 	originals, err := loadRawMarkersForZoomRebuild(ctx, store, store.Driver, track)
@@ -4955,7 +4955,8 @@ func processAndStoreMarkersWithContextOptions(
 		marker := &markers[index]
 		applyOriginalMetadata(marker)
 		orbitalCandidate = orbitalCandidate || marker.Transport == database.OrbitTransport ||
-			(marker.Original != nil && marker.Original.Format == "nasa-radlab-csv")
+			(marker.Original != nil && marker.Original.Format == "nasa-radlab-csv") ||
+			orbit.IsISSDetector(marker.Detector) || orbit.IsISSDetector(marker.DeviceName)
 	}
 
 	// ── step 3: light filters ───────────────────────────────────────
@@ -4968,11 +4969,6 @@ func processAndStoreMarkersWithContextOptions(
 		return bbox, trackID, fmt.Errorf("all markers filtered out")
 	}
 
-	// Keep the track registry in sync so pagination queries avoid expensive DISTINCT scans.
-	if err := db.EnsureTrackPresence(ctx, trackID, dbType); err != nil {
-		return bbox, trackID, err
-	}
-
 	// ── step 4: speed calculation (pure Go) ─────────────────────────
 	if orbitalCandidate {
 		markers = calculateSpeedForMarkers(markers)
@@ -4980,6 +4976,28 @@ func processAndStoreMarkersWithContextOptions(
 		markers = calculateTerrestrialSpeed(markers)
 	}
 	orbital := markers[0].Transport == database.OrbitTransport
+	if orbital && probeExisting {
+		compactID := orbit.CompactTrackID(markers)
+		if compactID != trackID {
+			exists, err := db.TrackExists(ctx, compactID, dbType)
+			if err != nil {
+				return bbox, trackID, err
+			}
+			if exists {
+				return bbox, trackID, fmt.Errorf("orbital track ID %s is already in use", compactID)
+			}
+			trackID = compactID
+			for index := range markers {
+				markers[index].TrackID = trackID
+			}
+		}
+	}
+
+	// Keep the track registry in sync so pagination queries avoid expensive DISTINCT scans.
+	if err := db.EnsureTrackPresence(ctx, trackID, dbType); err != nil {
+		return bbox, trackID, err
+	}
+
 	if !orbital && len(archiveSpeeds) != 0 && len(archiveSpeeds[0]) != 0 {
 		for index, marker := range markers {
 			if previousSpeed, known := archiveSpeeds[0][database.ArchiveMeasurementOf(marker)]; known {

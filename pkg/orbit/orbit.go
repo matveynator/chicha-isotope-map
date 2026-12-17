@@ -1,6 +1,9 @@
 package orbit
 
 import (
+	"crypto/sha256"
+	"encoding/base32"
+	"encoding/binary"
 	"math"
 	"net/url"
 	"regexp"
@@ -34,6 +37,47 @@ func IsLegacyTrack(track string) bool {
 	return strings.HasPrefix(track, "ISS_") && legacyISS.MatchString(track)
 }
 
+// IsISSDetector recognizes the label carried by older exports without RadLab metadata.
+func IsISSDetector(label string) bool {
+	label = strings.TrimSpace(label)
+	if len(label) < 3 || !strings.EqualFold(label[:3], "ISS") {
+		return false
+	}
+	station, remaining, separator := strings.Cut(label, "/")
+	if !separator || !strings.EqualFold(strings.TrimSpace(station), "ISS") {
+		return false
+	}
+	detector, remaining, separator := strings.Cut(remaining, "/")
+	if !separator {
+		return false
+	}
+	detector = strings.TrimSpace(detector)
+	if !strings.EqualFold(detector, "DosTel1") && !strings.EqualFold(detector, "DosTel2") {
+		return false
+	}
+	module, _, _ := strings.Cut(remaining, "/")
+	module = strings.TrimSpace(module)
+	return strings.EqualFold(module, "Columbus") ||
+		strings.EqualFold(module, "Columbus ABSORBED PROXY Q=1")
+}
+
+// CompactTrackID uses the same ten-character alphabet as ordinary uploads.
+func CompactTrackID(markers []database.Marker) string {
+	const length = 10
+	hash := sha256.New()
+	var fields [48]byte
+	for _, marker := range markers {
+		binary.BigEndian.PutUint64(fields[0:8], uint64(marker.Date)) // #nosec G115 -- use the timestamp bit representation in the track fingerprint.
+		binary.BigEndian.PutUint64(fields[8:16], math.Float64bits(marker.Lat))
+		binary.BigEndian.PutUint64(fields[16:24], math.Float64bits(marker.Lon))
+		binary.BigEndian.PutUint64(fields[24:32], math.Float64bits(marker.Altitude))
+		binary.BigEndian.PutUint64(fields[32:40], math.Float64bits(marker.DoseRate))
+		binary.BigEndian.PutUint64(fields[40:48], math.Float64bits(marker.CountRate))
+		_, _ = hash.Write(fields[:])
+	}
+	return base32.StdEncoding.EncodeToString(hash.Sum(nil))[:length]
+}
+
 func Confirmed(track string, markers []database.Marker) bool {
 	legacy := IsLegacyTrack(track)
 	var plausible int
@@ -44,7 +88,7 @@ func Confirmed(track string, markers []database.Marker) bool {
 		if IsRadLabISS(marker.Original) {
 			return true
 		}
-		if legacy {
+		if legacy || IsISSDetector(marker.Detector) || IsISSDetector(marker.DeviceName) {
 			if _, ok := orbitalHeight(marker); ok {
 				plausible++
 				if plausible >= 2 {
@@ -253,18 +297,23 @@ func Calculate(markers []database.Marker) {
 		marker.Transport = database.OrbitTransport
 		marker.Speed = 0
 		original.OrbitalSpeedMethod = unavailable
-		if IsRadLabISS(&original) && original.OrbitalSourceSpeed != nil && orbitalSpeed(*original.OrbitalSourceSpeed) &&
-			(original.OrbitalSourceMethod == sourceMeasured || original.OrbitalSourceMethod == sourceEstimate) {
+		hasSourceSpeed := IsRadLabISS(&original) && original.OrbitalSourceSpeed != nil &&
+			orbitalSpeed(*original.OrbitalSourceSpeed)
+		if hasSourceSpeed && original.OrbitalSourceMethod == sourceMeasured {
 			marker.Speed = *original.OrbitalSourceSpeed
-			original.OrbitalSpeedMethod = original.OrbitalSourceMethod
+			original.OrbitalSpeedMethod = sourceMeasured
 		} else {
 			if index > 0 {
 				marker.Speed = segmentSpeed(positions[index-1], positions[index])
-			} else if len(markers) > 1 {
+			}
+			if marker.Speed == 0 && index+1 < len(markers) {
 				marker.Speed = segmentSpeed(positions[index], positions[index+1])
 			}
 			if marker.Speed > 0 {
 				original.OrbitalSpeedMethod = positionEstimate
+			} else if hasSourceSpeed && original.OrbitalSourceMethod == sourceEstimate {
+				marker.Speed = *original.OrbitalSourceSpeed
+				original.OrbitalSpeedMethod = sourceEstimate
 			}
 		}
 		marker.Detector = cleanDetector(marker.Detector, &original)

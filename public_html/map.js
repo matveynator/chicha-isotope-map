@@ -2802,7 +2802,6 @@ function syncSpatialMap(enabled) {
       view = createPeloraCesiumScene(surface, {
         color: getGradientColor,
         popup: getPopupContent,
-        altitudeUnavailable: translate('marker_altitude_unavailable'),
         failed: spatialMapFailed,
         ready: function() {
           if (generation !== spatialMapGeneration) return;
