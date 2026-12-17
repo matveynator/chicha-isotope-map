@@ -415,6 +415,101 @@ try {
     source: 'Object.defineProperty(Document.prototype, "hasFocus", {value: () => false});'
   });
   await open('view=2d');
+  assert(await run(`(() => {
+    const filters = Array.from(document.querySelectorAll('.speed-filter-control input'));
+    const expected = window.safecastRealtimeEnabled ? ['sfLive', 'sfPed', 'sfCar', 'sfPlane', 'sfOrbit'] : ['sfPed', 'sfCar', 'sfPlane', 'sfOrbit'];
+    return filters.map(input => input.id).join(',') === expected.join(',') &&
+      filters.every(input => input.checked === (input.id === 'sfPed' || input.id === 'sfCar')) &&
+      (!window.safecastRealtimeEnabled || document.querySelector('#sfLive').closest('label').getClientRects().length > 0);
+  })()`), 'Fresh filter order and defaults must match the toolbar');
+  assert(await run(`(() => {
+    const button = document.querySelector('#shortLinkDisplay');
+    return button instanceof HTMLButtonElement && button.getClientRects().length > 0 && !button.dataset.href;
+  })()`), 'Short-link button should be visible before any preview');
+  assert(await run(`(() => {
+    const selectors = ['.leaflet-control-zoom', '.speed-filter-control'];
+    const rightSelectors = ['.upload-btn', '#locateButton', '.map-base-layer-control', '#mapViewModeButton', '#qrButton', '#shortLinkDisplay'];
+    const bounds = list => list.map(selector => document.querySelector(selector).getBoundingClientRect());
+    const left = bounds(selectors), right = bounds(rightSelectors);
+    const ordered = column => column.every((rect, i) => i === 0 || column[i - 1].bottom <= rect.top + 1);
+    const short = right[right.length - 1], button = document.querySelector('#shortLinkDisplay');
+    const center = document.elementFromPoint(short.left + short.width / 2, short.top + short.height / 2);
+    return ordered(left) && ordered(right) && left.every(r => r.right < innerWidth / 2) &&
+      right.every(r => r.left > innerWidth / 2 && Math.abs(r.right - short.right) <= 1) &&
+      left[1].top - left[0].bottom <= 16 && button.contains(center) &&
+      rightSelectors.every(selector => {
+        const node = document.querySelector(selector);
+        const rect = node.getBoundingClientRect();
+        return node.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+      });
+  })()`), 'Desktop controls should form two ordered, clickable columns');
+  assert(await run(`(() => {
+    const layer = document.querySelector('.map-base-layer-control');
+    const toggle = layer.querySelector('.leaflet-control-layers-toggle');
+    const locate = document.querySelector('#locateButton');
+    const reference = locate.getBoundingClientRect();
+    const bounds = layer.getBoundingClientRect();
+    const icon = locate.querySelector('img').getBoundingClientRect();
+    return Math.abs(bounds.width - reference.width) <= 1 &&
+      Math.abs(bounds.height - reference.height) <= 1 &&
+      getComputedStyle(layer).padding === '0px' &&
+      getComputedStyle(layer).borderRadius === getComputedStyle(locate).borderRadius &&
+      getComputedStyle(toggle).backgroundSize === icon.width + 'px ' + icon.height + 'px';
+  })()`), 'Base map switch must match the circle and icon size of other desktop controls');
+  // Simulate a ready preview without contacting the short-link service.
+  // Stop background preview updates while checking this artificial URL.
+  await run(`(() => {
+    window.removeEventListener('focus', handleShortLinkFocus);
+    handleShortLinkBlur();
+    if (shortLinkAbort) { shortLinkAbort.abort(); shortLinkAbort = null; }
+    pendingShortLinkFull = '';
+    resetShortLinkPreview();
+  })()`);
+  const collapsedLink = await run(`(() => {
+    const link = document.querySelector('#shortLinkDisplay');
+    const initial = link.getBoundingClientRect();
+    applyShortLink({short: 'https://example.test/12345', target: location.href + '#test-preview'});
+    return {left: initial.left, right: initial.right, x: initial.left + initial.width / 2, y: initial.top + initial.height / 2};
+  })()`);
+  assert(collapsedLink, 'Could not initialise short-link preview');
+  await call('Input.dispatchMouseEvent', {type:'mouseMoved', x:collapsedLink.x, y:collapsedLink.y});
+  const shortLinkGeometry = `(() => {
+    const button = document.querySelector('#shortLinkDisplay');
+    const link = button.getBoundingClientRect();
+    const qr = document.querySelector('#qrButton').getBoundingClientRect();
+    const initial = ${JSON.stringify(collapsedLink)};
+    return {ok: Math.abs(initial.right - qr.right) <= 1 &&
+      Math.abs(link.right - qr.right) <= 1 &&
+      link.left < initial.left - 20 && link.top >= qr.bottom - 1,
+      link: link.toJSON(), qr: qr.toJSON(), hover: button.matches(':hover'),
+      width: getComputedStyle(button).width, preview: button.dataset.href};
+  })()`;
+  let linkGeometry;
+  await until(async () => {
+    linkGeometry = await run(shortLinkGeometry);
+    return linkGeometry?.ok;
+  }, 'The short link should expand to the left without moving its right edge')
+    .catch(error => { throw new Error(error.message + '; geometry=' + JSON.stringify(linkGeometry)); });
+  await until(`(() => {
+    const tip = document.querySelector('.control-tooltip--visible');
+    const link = document.querySelector('#shortLinkDisplay').getBoundingClientRect();
+    return tip && tip.getBoundingClientRect().right <= link.left;
+  })()`, 'The short-link tooltip should appear to the left');
+  await call('Input.dispatchMouseEvent', {type:'mouseMoved', x:1, y:1});
+  await run(`(() => {
+    document.querySelector('#shortLinkDisplay').blur();
+    resetShortLinkPreview();
+    window.addEventListener('focus', handleShortLinkFocus);
+  })()`);
+  for (const selector of ['.upload-btn', '#locateButton', '.leaflet-control-layers-toggle', '#mapViewModeButton', '#qrButton']) {
+    await run(`document.querySelector(${JSON.stringify(selector)}).dispatchEvent(new MouseEvent('mouseenter'))`);
+    await until(`(() => {
+      const target = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+      const tip = document.querySelector('.control-tooltip--visible');
+      return tip && tip.getBoundingClientRect().right <= target.left;
+    })()`, 'Desktop tooltip should appear to the left of ' + selector);
+    await run(`document.querySelector(${JSON.stringify(selector)}).dispatchEvent(new MouseEvent('mouseleave'))`);
+  }
   // Cache metrics and attribution can move the legend during startup.
   await until('markerSettledToken === markerLoadToken && Object.keys(circleMarkers).length > 0',
     'Initial measurements did not settle before testing the legend');
@@ -473,90 +568,7 @@ try {
   }, 'Hover must reveal the full Safecast palette to the left of the compact legend')
     .catch(error => { throw new Error(error.message + '; geometry=' + JSON.stringify(legendHover)); });
   await call('Input.dispatchMouseEvent', {type:'mouseMoved', x:1, y:1});
-  await run("setLegendScheme('default', {skipUrl:true, skipReload:true})");
-  assert(await run(`(() => {
-    const filters = Array.from(document.querySelectorAll('.speed-filter-control input'));
-    const expected = window.safecastRealtimeEnabled ? ['sfLive', 'sfPed', 'sfCar', 'sfPlane', 'sfOrbit'] : ['sfPed', 'sfCar', 'sfPlane', 'sfOrbit'];
-    return filters.map(input => input.id).join(',') === expected.join(',') &&
-      filters.every(input => input.checked === (input.id === 'sfPed' || input.id === 'sfCar')) &&
-      (!window.safecastRealtimeEnabled || document.querySelector('#sfLive').closest('label').getClientRects().length > 0);
-  })()`), 'Fresh filter order and defaults must match the toolbar');
-  assert(await run(`(() => {
-    const button = document.querySelector('#shortLinkDisplay');
-    return button instanceof HTMLButtonElement && button.getClientRects().length > 0 && !button.dataset.href;
-  })()`), 'Short-link button should be visible before any preview');
-  assert(await run(`(() => {
-    const selectors = ['.leaflet-control-zoom', '.speed-filter-control'];
-    const rightSelectors = ['.upload-btn', '#locateButton', '.map-base-layer-control', '#mapViewModeButton', '#qrButton', '#shortLinkDisplay'];
-    const bounds = list => list.map(selector => document.querySelector(selector).getBoundingClientRect());
-    const left = bounds(selectors), right = bounds(rightSelectors);
-    const ordered = column => column.every((rect, i) => i === 0 || column[i - 1].bottom <= rect.top + 1);
-    const short = right[right.length - 1], button = document.querySelector('#shortLinkDisplay');
-    const center = document.elementFromPoint(short.left + short.width / 2, short.top + short.height / 2);
-    return ordered(left) && ordered(right) && left.every(r => r.right < innerWidth / 2) &&
-      right.every(r => r.left > innerWidth / 2 && Math.abs(r.right - short.right) <= 1) &&
-      left[1].top - left[0].bottom <= 16 && button.contains(center) &&
-      rightSelectors.every(selector => {
-        const node = document.querySelector(selector);
-        const rect = node.getBoundingClientRect();
-        return node.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
-      });
-  })()`), 'Desktop controls should form two ordered, clickable columns');
-  assert(await run(`(() => {
-    const layer = document.querySelector('.map-base-layer-control');
-    const toggle = layer.querySelector('.leaflet-control-layers-toggle');
-    const locate = document.querySelector('#locateButton');
-    const reference = locate.getBoundingClientRect();
-    const bounds = layer.getBoundingClientRect();
-    const icon = locate.querySelector('img').getBoundingClientRect();
-    return Math.abs(bounds.width - reference.width) <= 1 &&
-      Math.abs(bounds.height - reference.height) <= 1 &&
-      getComputedStyle(layer).padding === '0px' &&
-      getComputedStyle(layer).borderRadius === getComputedStyle(locate).borderRadius &&
-      getComputedStyle(toggle).backgroundSize === icon.width + 'px ' + icon.height + 'px';
-  })()`), 'Base map switch must match the circle and icon size of other desktop controls');
-  // Simulate a ready preview without contacting the short-link service.
-  const collapsedLink = await run(`(() => {
-    const link = document.querySelector('#shortLinkDisplay');
-    const initial = link.getBoundingClientRect();
-    applyShortLink({short: 'https://example.test/12345', target: location.href + '#test-preview'});
-    return {left: initial.left, right: initial.right, x: initial.left + initial.width / 2, y: initial.top + initial.height / 2};
-  })()`);
-  assert(collapsedLink, 'Could not initialise short-link preview');
-  await call('Input.dispatchMouseEvent', {type:'mouseMoved', x:collapsedLink.x, y:collapsedLink.y});
-  const shortLinkGeometry = `(() => {
-    const button = document.querySelector('#shortLinkDisplay');
-    const link = button.getBoundingClientRect();
-    const qr = document.querySelector('#qrButton').getBoundingClientRect();
-    const initial = ${JSON.stringify(collapsedLink)};
-    return {ok: Math.abs(initial.right - qr.right) <= 1 &&
-      Math.abs(link.right - qr.right) <= 1 &&
-      link.left < initial.left - 20 && link.top >= qr.bottom - 1,
-      link: link.toJSON(), qr: qr.toJSON(), hover: button.matches(':hover'),
-      width: getComputedStyle(button).width, preview: button.dataset.href};
-  })()`;
-  let linkGeometry;
-  await until(async () => {
-    linkGeometry = await run(shortLinkGeometry);
-    return linkGeometry?.ok;
-  }, 'The short link should expand to the left without moving its right edge')
-    .catch(error => { throw new Error(error.message + '; geometry=' + JSON.stringify(linkGeometry)); });
-  await until(`(() => {
-    const tip = document.querySelector('.control-tooltip--visible');
-    const link = document.querySelector('#shortLinkDisplay').getBoundingClientRect();
-    return tip && tip.getBoundingClientRect().right <= link.left;
-  })()`, 'The short-link tooltip should appear to the left');
-  await call('Input.dispatchMouseEvent', {type:'mouseMoved', x:1, y:1});
-  await run(`document.querySelector('#shortLinkDisplay').blur(); resetShortLinkPreview();`);
-  for (const selector of ['.upload-btn', '#locateButton', '.leaflet-control-layers-toggle', '#mapViewModeButton', '#qrButton']) {
-    await run(`document.querySelector(${JSON.stringify(selector)}).dispatchEvent(new MouseEvent('mouseenter'))`);
-    await until(`(() => {
-      const target = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
-      const tip = document.querySelector('.control-tooltip--visible');
-      return tip && tip.getBoundingClientRect().right <= target.left;
-    })()`, 'Desktop tooltip should appear to the left of ' + selector);
-    await run(`document.querySelector(${JSON.stringify(selector)}).dispatchEvent(new MouseEvent('mouseleave'))`);
-  }
+  await run("document.getElementById('legendSchemeToggle').click()");
   assert(await run(`(() => {
     const orbit = document.getElementById('sfOrbit');
     orbit.click();
@@ -565,7 +577,7 @@ try {
       new URLSearchParams(location.search).get('legend') === 'safecast';
     orbit.click();
     const retained = !orbit.checked && currentLegendScheme === 'safecast';
-    setLegendScheme('default', {skipReload:true});
+    setLegendScheme('default');
     return switched && retained;
   })()`), 'Entering orbit must immediately select Safecast without forcing a reset on exit');
   await until('Object.keys(circleMarkers).length > 0','No ground measurements');
@@ -776,7 +788,7 @@ try {
     setBaseLayer('Google Satellite');
     saveForcedThemePreference('dark');
     document.documentElement.dataset.theme = 'dark';
-    setLegendScheme('safecast', {skipReload:true});
+    setLegendScheme('safecast');
     saveDateRangeState([1700030001,1700030021]);
     saveDateRangeMode('month');
     updateUrl();
