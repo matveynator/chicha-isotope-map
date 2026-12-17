@@ -4711,8 +4711,15 @@ body, html {
     left: auto;
     align-items: flex-end;
   }
-  .map-share-controls > * {
+  .map-share-controls > *,
+  .map-share-controls #shortLinkDisplay {
     align-self: flex-end;
+  }
+
+  /* Keep the link icon aligned with the QR button while its label expands
+     into the map. The ID selector also overrides the original left stack. */
+  .map-share-controls #shortLinkDisplay {
+    transition: width 180ms ease, max-width 180ms ease, color 180ms ease, opacity 180ms ease, background 180ms ease, border-color 140ms ease, box-shadow 140ms ease, transform 90ms ease;
   }
   .map-share-controls #shortLinkDisplay::before {
     left: auto;

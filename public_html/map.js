@@ -4123,7 +4123,8 @@ function attachControlTooltip(target, options) {
     let left = rect.left + (rect.width / 2) - (tipRect.width / 2);
     let top = rect.top - tipRect.height - margin;
 
-    switch (opts.placement) {
+    const placement = typeof opts.placement === 'function' ? opts.placement() : opts.placement;
+    switch (placement) {
       case 'bottom':
         top = rect.bottom + margin;
         left = rect.left + (rect.width / 2) - (tipRect.width / 2);
@@ -4819,9 +4820,25 @@ document.addEventListener('DOMContentLoaded', function () {
     offset: 8,
   });
 
+  // Sharing controls live on the right on desktop, and on the left on mobile.
+  // Resolve the side on every positioning pass so resizing also works.
+  const shareTooltipPlacement = () => window.matchMedia('(min-width: 768px)').matches ? 'left' : 'right';
+  const viewModeButton = document.getElementById('mapViewModeButton');
+  attachControlTooltip(viewModeButton, {
+    placement: shareTooltipPlacement,
+    content: () => viewModeButton?.getAttribute('aria-label'),
+    offset: 8,
+  });
+  const desktopAdminButton = document.getElementById('desktopAdminToggle');
+  attachControlTooltip(desktopAdminButton, {
+    placement: 'left',
+    content: () => translate('desktop_admin_panel_title'),
+    offset: 8,
+  });
+
   var qrBtn = document.getElementById('qrButton');
   attachControlTooltip(qrBtn, {
-    placement: 'right',
+    placement: shareTooltipPlacement,
     content: function () { return translate('qr_button_tooltip'); },
     offset: 8,
   });
@@ -4829,7 +4846,7 @@ document.addEventListener('DOMContentLoaded', function () {
   var shortLink = document.getElementById('shortLinkDisplay');
   if (shortLink) {
     var shortLinkHandle = attachControlTooltip(shortLink, {
-      placement: 'right',
+      placement: shareTooltipPlacement,
       content: function () { return translate('short_link_tooltip'); },
       maxWidth: 260,
       offset: 8,

@@ -437,6 +437,38 @@ try {
     return ordered(left) && ordered(right) && left.every(r => r.right < innerWidth / 2) &&
       right.every(r => r.left > innerWidth / 2) && button.contains(center);
   })()`), 'Desktop controls should form two ordered, clickable columns');
+  // Simulate a ready preview without contacting the short-link service.
+  await run(`(() => {
+    const link = document.querySelector('#shortLinkDisplay');
+    window.testShortLinkCollapsed = link.getBoundingClientRect().toJSON();
+    link.dataset.href = 'https://example.test/12345';
+    setShortLinkLabel(link.dataset.href);
+    applyShortLinkMeasuredWidth('--short-link-url-width', link.dataset.href);
+    link.focus();
+  })()`);
+  await until(`(() => {
+    const link = document.querySelector('#shortLinkDisplay').getBoundingClientRect();
+    const qr = document.querySelector('#qrButton').getBoundingClientRect();
+    const initial = window.testShortLinkCollapsed;
+    return Math.abs(initial.right - qr.right) <= 1 &&
+      Math.abs(link.right - qr.right) <= 1 &&
+      link.left < initial.left - 20 && link.top >= qr.bottom - 1;
+  })()`, 'The short link should expand to the left without moving its right edge');
+  await until(`(() => {
+    const tip = document.querySelector('.control-tooltip--visible');
+    const link = document.querySelector('#shortLinkDisplay').getBoundingClientRect();
+    return tip && tip.getBoundingClientRect().right <= link.left;
+  })()`, 'The short-link tooltip should appear to the left');
+  await run(`document.querySelector('#shortLinkDisplay').blur(); resetShortLinkPreview();`);
+  for (const selector of ['.upload-btn', '#mapViewModeButton', '#qrButton']) {
+    await run(`document.querySelector(${JSON.stringify(selector)}).dispatchEvent(new MouseEvent('mouseenter'))`);
+    await until(`(() => {
+      const target = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+      const tip = document.querySelector('.control-tooltip--visible');
+      return tip && tip.getBoundingClientRect().right <= target.left;
+    })()`, 'Desktop tooltip should appear to the left of ' + selector);
+    await run(`document.querySelector(${JSON.stringify(selector)}).dispatchEvent(new MouseEvent('mouseleave'))`);
+  }
   await until('Object.keys(circleMarkers).length > 0','No ground measurements');
   assert.equal(await run('typeof Cesium'), 'undefined', '2D loaded Cesium');
   assert.equal(await run('performance.getEntriesByType("resource").some(r=>r.name.endsWith("/Cesium.js"))'),false,
