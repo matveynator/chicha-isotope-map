@@ -7,6 +7,8 @@
 Self-hosted public radiation map for importing, analyzing, and visualizing
 measurements from Radiacode, AtomFast, and bGeigie Safecast devices.
 
+Radiacode `.zrctrk` archives (ZIP containing a KMZ/KML track) can be uploaded directly through the web or desktop interface. Dose rate, CPS, reported elevation and GPS accuracy are retained. Local timestamps use the existing fixed-track timezone convention; a supplied KML timestamp takes precedence. The reduced real-data examples in `rawdata/radiacode/*-excerpt.zrctrk` contain two measurements each with decorative icons omitted.
+
 <img width="1280" height="673" alt="SafeCast fork of Chicha-Isotope-Map in action" src="https://github.com/user-attachments/assets/3fbc59df-86d9-451e-a408-143d4eed784a" />
 
 [simplemap.SafeCast.org fork of Chicha-Isotope-Map](https://simplemap.safecast.org) in action in Fukushima workshop 2026.
