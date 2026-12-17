@@ -921,7 +921,7 @@ function compactLegendRowsForScheme(scheme) {
   if (normalizeLegendScheme(scheme) !== legendSchemeSafecast) {
     return defaultLegendRows();
   }
-  const representativeStops = [6554, 213, 23, 3];
+  const representativeStops = [6554, 131, 23, 3];
   return representativeStops.map(uRh => schemeSafecastHex.find(stop => stop.uRh === uRh));
 }
 
@@ -5160,6 +5160,11 @@ document.addEventListener('DOMContentLoaded', function () {
             state.car   = div.querySelector('#sfCar').checked;
             state.ped   = div.querySelector('#sfPed').checked;
             saveSpeedFilterState(state);   // remember choice
+            // Orbit spans several orders of magnitude. Switch palette only
+            // when entering this mode; manual legend choices remain possible.
+            if (state.orbit && !prevState.orbit && currentLegendScheme !== legendSchemeSafecast) {
+              setLegendScheme(legendSchemeSafecast, { skipUrl: true, skipReload: true });
+            }
             if (shouldOnlyToggleLive(prevState, state)) {
               updateLiveLayerOnly(state);  // refresh only realtime markers
             } else {
@@ -10503,11 +10508,13 @@ function loadMapFromUrl() {
   if (themeParam) {
     saveForcedThemePreference(themeParam);
   }
-  setLegendScheme(normalizeLegendScheme(params.get('legend') || (window.peloraOrbitalTrack ? 'safecast' : '')), { skipUrl: true, skipReload: true });
   const speedParam = parseSpeedFilterParam(params.get('speed') || (params.get('airborne') === '1' ? 'plane' : ''));
   if (speedParam) {
     saveSpeedFilterState(speedParam);
   }
+  // An explicitly shared legend takes precedence over the orbital default.
+  const orbitEnabled = !isTrackView && loadSpeedFilterState().orbit;
+  setLegendScheme(normalizeLegendScheme(params.get('legend') || ((window.peloraOrbitalTrack || orbitEnabled) ? 'safecast' : '')), { skipUrl: true, skipReload: true });
   const dateRange = parseDateRangeParams(params);
   if (dateRange) {
     saveDateRangeState(dateRange);

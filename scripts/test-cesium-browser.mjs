@@ -428,7 +428,7 @@ try {
     return {alara, safecast};
   })()`);
   assert.equal(legendShape.alara.dots.length, 4);
-  assert.deepEqual(legendShape.safecast.dots, ['rgb(255, 255, 0)', 'rgb(255, 0, 0)', 'rgb(0, 255, 255)', 'rgb(0, 0, 139)']);
+  assert.deepEqual(legendShape.safecast.dots, ['rgb(255, 255, 0)', 'rgb(255, 20, 147)', 'rgb(0, 255, 255)', 'rgb(0, 0, 139)']);
   assert.equal(legendShape.safecast.rows, 15, 'Expanded Safecast legend must keep every palette stop');
   assert.equal(legendShape.safecast.height, legendShape.alara.height, 'Compact legends must have the same size');
   const legendPosition = await run(`(() => {
@@ -529,6 +529,17 @@ try {
     })()`, 'Desktop tooltip should appear to the left of ' + selector);
     await run(`document.querySelector(${JSON.stringify(selector)}).dispatchEvent(new MouseEvent('mouseleave'))`);
   }
+  assert(await run(`(() => {
+    const orbit = document.getElementById('sfOrbit');
+    orbit.click();
+    const switched = orbit.checked && currentLegendScheme === 'safecast' &&
+      document.getElementById('legend').dataset.legendScheme === 'safecast' &&
+      new URLSearchParams(location.search).get('legend') === 'safecast';
+    orbit.click();
+    const retained = !orbit.checked && currentLegendScheme === 'safecast';
+    setLegendScheme('default', {skipReload:true});
+    return switched && retained;
+  })()`), 'Entering orbit must immediately select Safecast without forcing a reset on exit');
   await until('Object.keys(circleMarkers).length > 0','No ground measurements');
   assert.equal(await run('typeof Cesium'), 'undefined', '2D loaded Cesium');
   assert.equal(await run('performance.getEntriesByType("resource").some(r=>r.name.endsWith("/Cesium.js"))'),false,
