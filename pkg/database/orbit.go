@@ -11,19 +11,43 @@ import (
 
 const orbitRevisionKind = "orbit-revision-v1"
 const orbitCalculationKind = "orbit-calculation"
-const orbitCalculationVersion = "coordinates-first-v2"
+const orbitCalculationVersion = "coordinates-first-v3"
+const orbitReferenceKind = "orbit-track-reference"
 
-func orbitProjection(track string) []environmentRecordGroup {
+func orbitProjection(track, publicID string) []environmentRecordGroup {
 	revision := time.Now().UnixNano()
-	return []environmentRecordGroup{
+	groups := []environmentRecordGroup{
 		{"plane-confirmed", []EnvironmentRecord{{Key: track, Payload: true}}},
 		{orbitRevisionKind, []EnvironmentRecord{{Key: track, Payload: revision}, {Key: "", Payload: revision}}},
 		{orbitCalculationKind, []EnvironmentRecord{{Key: track, Payload: orbitCalculationVersion}}},
 	}
+	if publicID != "" && publicID != track {
+		reference := OrbitTrackReference{StorageID: track, PublicID: publicID}
+		groups = append(groups, environmentRecordGroup{orbitReferenceKind, []EnvironmentRecord{
+			{Key: track, Payload: reference}, {Key: publicID, Payload: reference},
+		}})
+	}
+	return groups
+}
+
+type OrbitTrackReference struct {
+	StorageID string
+	PublicID  string
+}
+
+// ResolveOrbitTrack gives repaired tracks a public hash while retaining their stored IDs.
+func (db *Database) ResolveOrbitTrack(ctx context.Context, id string) (OrbitTrackReference, error) {
+	reference := OrbitTrackReference{StorageID: id, PublicID: id}
+	records, err := db.EnvironmentRecords(ctx, orbitReferenceKind, []string{id}, WorkloadWebRead)
+	if err != nil || len(records[id]) == 0 {
+		return reference, err
+	}
+	err = json.Unmarshal(records[id], &reference)
+	return reference, err
 }
 
 func (db *Database) PublishOrbit(ctx context.Context, track string) error {
-	return db.saveEnvironmentGroups(ctx, orbitProjection(track)...)
+	return db.saveEnvironmentGroups(ctx, orbitProjection(track, "")...)
 }
 
 // OrbitRevision versions both per-track exports and historical viewport caches.
@@ -65,11 +89,11 @@ func (db *Database) OrbitCandidates(ctx context.Context, after string) ([]string
 	return tracks, rows.Err()
 }
 
-func (db *Database) ReplaceOrbitLayers(ctx context.Context, track string, previous, updated, raw, layers []Marker) error {
+func (db *Database) ReplaceOrbitLayers(ctx context.Context, track, publicID string, previous, updated, raw, layers []Marker) error {
 	if err := db.copyOrbitCards(ctx, previous, updated); err != nil {
 		return err
 	}
-	return db.replaceTrackLayers(ctx, track, previous, raw, layers, updated)
+	return db.replaceTrackLayers(ctx, track, publicID, previous, raw, layers, updated)
 }
 
 func (db *Database) copyOrbitCards(ctx context.Context, previous, updated []Marker) error {

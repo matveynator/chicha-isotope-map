@@ -4067,6 +4067,11 @@ func reconcileExistingTrack(ctx context.Context, db *database.Database, track, s
 }
 
 func repairStoredOrbit(ctx context.Context, store *database.Database, track string) (bool, error) {
+	reference, err := store.ResolveOrbitTrack(ctx, track)
+	if err != nil {
+		return false, err
+	}
+	track = reference.StorageID
 	current, err := store.OrbitCalculationCurrent(ctx, track)
 	if err != nil {
 		return false, err
@@ -4132,11 +4137,30 @@ func repairOrbitLayers(ctx context.Context, store *database.Database, track stri
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	reference, err := store.ResolveOrbitTrack(ctx, track)
+	if err != nil {
+		return err
+	}
+	publicID := reference.PublicID
+	if publicID == track && len(track) != 10 {
+		candidate := orbit.CompactTrackID(updated)
+		reference, err := store.ResolveOrbitTrack(ctx, candidate)
+		if err != nil {
+			return err
+		}
+		exists, err := store.TrackExists(ctx, candidate, store.Driver)
+		if err != nil {
+			return err
+		}
+		if !exists && reference.StorageID == candidate {
+			publicID = candidate
+		}
+	}
 	layers := precomputeMarkersForAllZoomLevels(updated)
 	for index := range layers {
 		layers[index].ID = 0
 	}
-	return store.ReplaceOrbitLayers(ctx, track, originals, existing, added, layers)
+	return store.ReplaceOrbitLayers(ctx, track, publicID, originals, existing, added, layers)
 }
 
 // processTrackExportReader centralises the decoding and duplicate detection shared by
@@ -6480,11 +6504,12 @@ func uploadLocalFiles(ctx context.Context, filePaths []string, emitProgress func
 		}, http.StatusOK, nil
 	}
 
+	publicID := publicUploadedTrackID(ctx, db, trackID)
 	trackURL := "/"
 	if hasBounds {
 		trackURL = fmt.Sprintf(
 			"/trackid/%s?minLat=%f&minLon=%f&maxLat=%f&maxLon=%f&zoom=14&layer=%s",
-			trackID, global.MinLat, global.MinLon, global.MaxLat, global.MaxLon,
+			publicID, global.MinLat, global.MinLon, global.MaxLat, global.MaxLon,
 			"OpenStreetMap",
 		)
 	}
@@ -6494,7 +6519,7 @@ func uploadLocalFiles(ctx context.Context, filePaths []string, emitProgress func
 	}
 	return map[string]interface{}{
 		"status":                   "success",
-		"trackID":                  trackID,
+		"trackID":                  publicID,
 		"trackURL":                 trackURL,
 		"mapBounds":                global,
 		"hasMapBounds":             hasBounds,
@@ -6824,6 +6849,17 @@ func desktopAdminStatusHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func publicUploadedTrackID(ctx context.Context, store *database.Database, trackID string) string {
+	if store == nil || len(trackID) <= 10 {
+		return trackID
+	}
+	reference, err := store.ResolveOrbitTrack(ctx, trackID)
+	if err != nil {
+		return trackID
+	}
+	return reference.PublicID
+}
+
 func uploadHandler(w http.ResponseWriter, r *http.Request) {
 	const maximumUploadBytes = 110 << 20
 	r.Body = http.MaxBytesReader(w, r.Body, maximumUploadBytes)
@@ -6996,11 +7032,12 @@ func uploadHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	publicID := publicUploadedTrackID(r.Context(), db, trackID)
 	trackURL := "/"
 	if hasBounds {
 		trackURL = fmt.Sprintf(
 			"/trackid/%s?minLat=%f&minLon=%f&maxLat=%f&maxLon=%f&zoom=14&layer=%s",
-			trackID, global.MinLat, global.MinLon, global.MaxLat, global.MaxLon,
+			publicID, global.MinLat, global.MinLon, global.MaxLat, global.MaxLon,
 			"OpenStreetMap")
 	}
 	if spectrumNeedsManualPoint {
@@ -7496,6 +7533,10 @@ func geoIPLookup(ctx context.Context, ip string) (float64, float64, error) {
 }
 
 func mapHandler(w http.ResponseWriter, r *http.Request) {
+	renderMapPage(w, r, database.OrbitTrackReference{}, nil)
+}
+
+func renderMapPage(w http.ResponseWriter, r *http.Request, track database.OrbitTrackReference, initialBounds *database.TrackViewBounds) {
 	started := time.Now()
 	lang := getPreferredLanguage(r)
 	displayVersion := resolveDisplayVersion()
@@ -7524,23 +7565,25 @@ func mapHandler(w http.ResponseWriter, r *http.Request) {
 	defaultSocialImage := activeLogoConfig.ImageURL
 
 	var orbitalRevision string
-	if db != nil {
-		path, trackView := strings.CutPrefix(r.URL.Path, "/trackid/")
+	if db != nil && (track.StorageID != "" || db.Driver == "clickhouse") {
 		// Revision-aware map streams already validate cached viewport coverage.
-		if trackView || db.Driver == "clickhouse" {
-			track, _, _ := strings.Cut(path, "/")
-			if !trackView {
-				track = ""
-			}
-			revision, err := db.OrbitRevision(r.Context(), track)
-			if err != nil {
-				log.Printf("map orbital revision: %v", err)
-			}
-			orbitalRevision = revision
+		revision, err := db.OrbitRevision(r.Context(), track.StorageID)
+		if err != nil {
+			log.Printf("map orbital revision: %v", err)
+		}
+		orbitalRevision = revision
+	}
+	view := r.URL.Query().Get("view")
+	if initialBounds == nil && track.StorageID != "" && orbitalRevision != "" && !strings.EqualFold(view, "2d") {
+		bounds, found, err := db.MarkerTrackBounds(r.Context(), track.StorageID, 0)
+		if err == nil && found {
+			initialBounds = &bounds
 		}
 	}
 	data := struct {
 		OrbitalRevision     string
+		TrackStorageID      string
+		InitialTrackBounds  *database.TrackViewBounds
 		Version             string
 		DisplayDomain       string
 		AssetBase           string
@@ -7571,11 +7614,13 @@ func mapHandler(w http.ResponseWriter, r *http.Request) {
 		ChichaGitHubURL     string
 	}{
 		OrbitalRevision:     orbitalRevision,
+		TrackStorageID:      track.StorageID,
+		InitialTrackBounds:  initialBounds,
 		Version:             displayVersion,
 		DisplayDomain:       displayDomain,
 		AssetBase:           embeddedWebAssets.Base(),
 		ProfilerEnabled:     *profilerEnabled,
-		PreloadGlobe:        strings.EqualFold(r.URL.Query().Get("view"), "3d"),
+		PreloadGlobe:        strings.EqualFold(view, "3d") || (view == "" && initialBounds != nil),
 		Lang:                lang,
 		DefaultLat:          *defaultLat,
 		DefaultLon:          *defaultLon,
@@ -7871,14 +7916,34 @@ func trackHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "TrackID not provided", http.StatusBadRequest)
 		return
 	}
-	trackID := parts[2] // всё равно понадобится в JS
+	trackID := parts[2]
+	reference := database.OrbitTrackReference{StorageID: trackID, PublicID: trackID}
+	var initialBounds *database.TrackViewBounds
+	if db != nil {
+		resolved, err := db.ResolveOrbitTrack(r.Context(), trackID)
+		if err != nil {
+			log.Printf("resolve orbital track: %v", err)
+		} else {
+			reference = resolved
+		}
+		if reference.PublicID != trackID {
+			target := &url.URL{Path: "/trackid/" + reference.PublicID, RawQuery: r.URL.RawQuery}
+			http.Redirect(w, r, target.String(), http.StatusTemporaryRedirect)
+			return
+		}
+		if reference.PublicID != reference.StorageID || orbit.IsLegacyTrack(reference.StorageID) {
+			bounds, found, err := db.MarkerTrackBounds(r.Context(), reference.StorageID, 0)
+			if err == nil && found {
+				initialBounds = &bounds
+			}
+		}
+	}
 	recordActivity(r, database.AnalyticsEvent{
 		Kind:    "track_page_view",
-		TrackID: trackID,
+		TrackID: reference.StorageID,
 		Detail:  encodeActivityDetail(map[string]any{"track_id": trackID}),
 	})
-
-	mapHandler(w, r)
+	renderMapPage(w, r, reference, initialBounds)
 }
 
 // qrPngHandler generates a QR code image for a given URL.

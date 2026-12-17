@@ -170,10 +170,10 @@ func (db *Database) TrackLayersNeedRepair(ctx context.Context, track string) (bo
 // where transactions are available. ClickHouse retains a repair intent until
 // both layers have been written.
 func (db *Database) ReplaceTrackLayers(ctx context.Context, track string, previous, raw, layers []Marker) error {
-	return db.replaceTrackLayers(ctx, track, previous, raw, layers, nil)
+	return db.replaceTrackLayers(ctx, track, "", previous, raw, layers, nil)
 }
 
-func (db *Database) replaceTrackLayers(ctx context.Context, track string, previous, raw, layers, orbital []Marker) error {
+func (db *Database) replaceTrackLayers(ctx context.Context, track, publicID string, previous, raw, layers, orbital []Marker) error {
 	query := formatSQL(`DELETE FROM markers WHERE trackID=%s AND zoom>0`, placeholder(db.Driver, 1))
 	if db.Driver == "clickhouse" {
 		if err := db.SaveEnvironmentRecords(ctx, "track-layer-repair", []EnvironmentRecord{{Key: track, Payload: true}}); err != nil {
@@ -192,7 +192,7 @@ func (db *Database) replaceTrackLayers(ctx context.Context, track string, previo
 			return err
 		}
 		if len(orbital) > 0 {
-			if err := db.saveEnvironmentGroups(ctx, orbitProjection(track)...); err != nil {
+			if err := db.saveEnvironmentGroups(ctx, orbitProjection(track, publicID)...); err != nil {
 				return err
 			}
 		}
@@ -224,7 +224,7 @@ func (db *Database) replaceTrackLayers(ctx context.Context, track string, previo
 			if err := db.updateOrbitRows(run, tx, track, orbital); err != nil {
 				return err
 			}
-			projection, args, err := db.environmentGroupsQuery(orbitProjection(track))
+			projection, args, err := db.environmentGroupsQuery(orbitProjection(track, publicID))
 			if err != nil {
 				return err
 			}

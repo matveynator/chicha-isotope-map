@@ -237,6 +237,8 @@
       // Expose upstream attribution ingredients so sources remain localized.
       window.peloraAssetBase = {{.AssetBase}};
       window.peloraOrbitalRevision = {{.OrbitalRevision}};
+      window.peloraTrackStorageID = {{.TrackStorageID}};
+      window.peloraInitialTrackBounds = {{.InitialTrackBounds}};
       window.chichaVersion = {{ printf "%q" .Version }};
       window.chichaGitHubURL = {{ printf "%q" .ChichaGitHubURL }};
       // Only show the GitHub tooltip when the logo still points to GitHub.

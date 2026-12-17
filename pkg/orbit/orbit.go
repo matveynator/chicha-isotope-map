@@ -22,7 +22,7 @@ const (
 	unavailable      = "unavailable"
 )
 
-var legacyISS = regexp.MustCompile(`^ISS_DosTel[12]_Columbus_(?:(?:absorbed-proxy|dose-equivalent)_)?[0-9]{8}T[0-9]{6}Z_[0-9a-f]{10}$`)
+var legacyISS = regexp.MustCompile(`(?i)^ISS_(?:DosTel[12]|Lidal)_Columbus_(?:(?:absorbed-proxy|dose-equivalent)_)?[0-9]{8}T[0-9]{6}Z_[0-9a-f]{10}$`)
 
 func IsRadLabISS(original *environment.Original) bool {
 	if original == nil || original.Format != "nasa-radlab-csv" || original.Source != "NASA OSDR RadLab" {
@@ -34,7 +34,7 @@ func IsRadLabISS(original *environment.Original) bool {
 }
 
 func IsLegacyTrack(track string) bool {
-	return strings.HasPrefix(track, "ISS_") && legacyISS.MatchString(track)
+	return len(track) >= 4 && strings.EqualFold(track[:4], "ISS_") && legacyISS.MatchString(track)
 }
 
 // IsISSDetector recognizes the label carried by older exports without RadLab metadata.
@@ -52,7 +52,7 @@ func IsISSDetector(label string) bool {
 		return false
 	}
 	detector = strings.TrimSpace(detector)
-	if !strings.EqualFold(detector, "DosTel1") && !strings.EqualFold(detector, "DosTel2") {
+	if !strings.EqualFold(detector, "DosTel1") && !strings.EqualFold(detector, "DosTel2") && !strings.EqualFold(detector, "Lidal") {
 		return false
 	}
 	module, _, _ := strings.Cut(remaining, "/")

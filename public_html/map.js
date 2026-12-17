@@ -2835,8 +2835,9 @@ function syncSpatialMap(enabled) {
     setBaseLayer(layer);
     if (pendingSharedCamera) {
       view.restoreCamera(pendingSharedCamera);
-      trackViewInitialHeightFitDone = true;
+      trackViewHasSharedCamera = true;
       pendingSharedCamera = null;
+      fitInitialElevatedTrack(view);
     } else if (!fitInitialElevatedTrack(view)) {
       view.setView(map.getCenter(), map.getZoom());
     }
@@ -3355,6 +3356,7 @@ function fitInitialElevatedTrack(view) {
   if (!view || trackViewInitialHeightFitDone || !bounds || !(bounds.MaxAltitudeM > 0) ||
       ![bounds.West, bounds.East, bounds.MaxAltitudeM].every(Number.isFinite)) return false;
   trackViewInitialHeightFitDone = true;
+  if (trackViewHasSharedCamera && view.cameraState()[2] > bounds.MaxAltitudeM) return false;
   view.fitElevatedTrack(bounds);
   return true;
 }
@@ -3772,7 +3774,8 @@ let trackViewPlaybackOriginalLocation = null;
 let trackViewProgrammaticFitPending = false;
 let trackViewInitialFitDone = false;
 let trackViewInitialHeightFitDone = false;
-let trackViewInitialSpatialBounds = null;
+let trackViewHasSharedCamera = false;
+let trackViewInitialSpatialBounds = window.peloraInitialTrackBounds || null;
 let trackViewMarkers = [];
 let trackViewMarkersReady = false;
 let trackViewReloadTimer = null;
@@ -4903,7 +4906,8 @@ document.addEventListener('DOMContentLoaded', function () {
   const requestedViewMode = urlParams.get('view');
   mapViewModeExplicit = requestedViewMode === '2d' || requestedViewMode === '3d';
   const legacyTransport = parseSpeedFilterParam(urlParams.get('speed') || (urlParams.get('airborne') === '1' ? 'plane' : ''));
-  const initialSpatialView = mapViewModeExplicit ? requestedViewMode === '3d' : Boolean(legacyTransport?.plane);
+  const initialSpatialView = mapViewModeExplicit ? requestedViewMode === '3d' :
+    Boolean(legacyTransport?.plane || (isTrackView && trackViewInitialSpatialBounds?.MaxAltitudeM > 0));
   spatialImagery = {
     'OpenStreetMap': {url: osmRasterTileURL, maximumLevel: 18, attribution: osmAttributionHTML},
     'Google Satellite': {url: googleSat, maximumLevel: 20, attribution: '© Google'}
@@ -6249,7 +6253,7 @@ function renderMarkerDetector(detectorName, trackID, clickable, labelKey) {
     const doseRate = typeof marker.doseRate === 'number' && isFinite(marker.doseRate) ? marker.doseRate : 0;
     const doseColor = getGradientColor(doseRate);
     const statusLabel = translate(doseCategory(doseRate));
-    const trackID = marker.trackID ? String(marker.trackID) : '';
+    const trackID = marker.trackID === window.peloraTrackStorageID && currentTrackID ? currentTrackID : String(marker.trackID || '');
     const markerTrackType = marker.transport === 'orbit' ? 'orbit' : (marker.trackType ||
       (marker.speed >= 70 ? 'plane' : marker.speed >= 7 ? 'car' : 'ped'));
     const trackTypeIcon = {ped: 'pedestrian', car: 'car', plane: 'airplane', orbit: 'rocket'}[markerTrackType];
@@ -8689,12 +8693,12 @@ function updateMarkers(forceReload, retainTrackPreview){
   const trackBoundsToRequest = spatialMapSession ? bounds : expandBoundsSnapshot(bounds, 0.5);
   const params = {zoom, ...measurementRequestBounds(trackBoundsToRequest)};
   if (currentTrackID) {
-    params.trackID = currentTrackID; // focus on a single track when set
+    params.trackID = window.peloraTrackStorageID || currentTrackID;
     const filters = loadSpeedFilterState();
     if (filters.plane || filters.orbit) params.spatial = 1;
     params.spatialHeight = 1;
     params.realtime = 0;
-    if (!trackViewInitialFitDone) params.initialTrack = 1;
+    if (!trackViewInitialFitDone || (spatialMapSession && !trackViewInitialSpatialBounds)) params.initialTrack = 1;
     if (!shouldLimitTrackViewToViewport() || trackViewInitialViewportFallbackPending) {
       params.minLat = -90;
       params.minLon = -180;
@@ -8819,9 +8823,13 @@ function updateMarkers(forceReload, retainTrackPreview){
   }
 
   function receiveTrackBounds(bounds) {
-    if (!isActiveLoad() || trackViewInitialFitDone) return;
+    if (!isActiveLoad()) return;
     if (![bounds.MinLat, bounds.MinLon, bounds.MaxLat, bounds.MaxLon].every(Number.isFinite)) return;
     trackViewInitialSpatialBounds = bounds;
+    if (trackViewInitialFitDone) {
+      if (fitInitialElevatedTrack(spatialMapSession?.view)) useSpatialViewport(spatialMapSession.view.cameraView());
+      return;
+    }
     trackBounds = L.latLngBounds([bounds.MinLat, bounds.MinLon], [bounds.MaxLat, bounds.MaxLon]);
     fitTrackViewBoundsToScreen(trackBounds);
     refreshTrackZoom = shouldLimitTrackViewToViewport() && map.getZoom() !== zoom;

@@ -697,6 +697,12 @@ func (h *Handler) handleTracksByMonth(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) serveTrackData(w http.ResponseWriter, r *http.Request, trackID string) {
 	ctx := r.Context()
 
+	reference, err := h.DB.ResolveOrbitTrack(ctx, trackID)
+	if err != nil {
+		h.handleCacheError(w, "orbital track reference", err)
+		return
+	}
+	trackID = reference.StorageID
 	revision, revisionErr := h.DB.OrbitRevision(ctx, trackID)
 	cacheKey := "track:data:" + strconv.Quote(trackID)
 	if revision != "" {
@@ -707,14 +713,14 @@ func (h *Handler) serveTrackData(w http.ResponseWriter, r *http.Request, trackID
 		return
 	}
 	data, err := h.cachedJSONWithTTL(ctx, cacheKey, 30*time.Second, func(ctx context.Context) ([]byte, error) {
-		return h.buildTrackDataJSON(ctx, trackID)
+		return h.buildTrackDataJSON(ctx, trackID, reference.PublicID)
 	})
 	if err != nil {
 		h.handleCacheError(w, fmt.Sprintf("track %s", trackID), err)
 		return
 	}
 
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%s", trackjson.SafeExportFilename(trackID)))
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%s", trackjson.SafeExportFilename(reference.PublicID)))
 	writeJSONBytes(w, data)
 }
 
@@ -981,7 +987,7 @@ func (h *Handler) buildTracksByMonthJSON(ctx context.Context, year, month int, s
 	return data, nil
 }
 
-func (h *Handler) buildTrackDataJSON(ctx context.Context, trackID string) ([]byte, error) {
+func (h *Handler) buildTrackDataJSON(ctx context.Context, trackID, publicID string) ([]byte, error) {
 	summary, err := h.DB.GetTrackSummary(ctx, trackID, h.DBType)
 	if err != nil {
 		return nil, newAPIError(http.StatusInternalServerError, "summary error", fmt.Sprintf("track %s summary error", trackID), err)
@@ -1013,6 +1019,7 @@ func (h *Handler) buildTrackDataJSON(ctx context.Context, trackID string) ([]byt
 
 	markersCh, errCh := h.DB.StreamMarkersByTrackRange(ctx, trackID, summary.FirstID, summary.LastID, 0, h.DBType)
 	for marker := range markersCh {
+		marker.TrackID = publicID
 		payload, _ := trackjson.MakeMarkerPayload(marker)
 		markers = append(markers, payload)
 		if payload.Airborne != nil {
@@ -1040,9 +1047,9 @@ func (h *Handler) buildTrackDataJSON(ctx context.Context, trackID string) ([]byt
 		Disclaimers map[string]string         `json:"disclaimers"`
 	}{
 		Flight:      environment.SummarizeFlight(flights),
-		TrackID:     trackID,
+		TrackID:     publicID,
 		TrackIndex:  trackIndex,
-		APIURL:      trackjson.TrackAPIPath(trackID),
+		APIURL:      trackjson.TrackAPIPath(publicID),
 		FirstID:     summary.FirstID,
 		LastID:      summary.LastID,
 		MarkerCount: summary.MarkerCount,
