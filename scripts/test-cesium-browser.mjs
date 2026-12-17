@@ -414,20 +414,149 @@ try {
   await call('Page.addScriptToEvaluateOnNewDocument', {
     source: 'Object.defineProperty(Document.prototype, "hasFocus", {value: () => false});'
   });
-  await open('speed=ped,car&view=2d');
+  await open('view=2d');
+  // Cache metrics and attribution can move the legend during startup.
+  await until('markerSettledToken === markerLoadToken && Object.keys(circleMarkers).length > 0',
+    'Initial measurements did not settle before testing the legend');
+  const legendShape = await run(`(() => {
+    const legend = document.getElementById('legend');
+    const read = () => ({
+      dots: Array.from(legend.querySelectorAll('.legend-dot'), node => node.style.backgroundColor),
+      rows: legend.querySelectorAll('.legend-panel-row').length,
+      height: legend.getBoundingClientRect().height,
+    });
+    const alara = read();
+    setLegendScheme('safecast', {skipUrl:true, skipReload:true});
+    const safecast = read();
+    return {alara, safecast};
+  })()`);
+  assert.equal(legendShape.alara.dots.length, 4);
+  assert.deepEqual(legendShape.safecast.dots, ['rgb(255, 255, 0)', 'rgb(255, 20, 147)', 'rgb(0, 255, 255)', 'rgb(0, 0, 139)']);
+  assert.equal(legendShape.safecast.rows, 15, 'Expanded Safecast legend must keep every palette stop');
+  assert.equal(legendShape.safecast.height, legendShape.alara.height, 'Compact legends must have the same size');
+  // Hover the current location, not a stale coordinate captured before a
+  // cache status update. Check real hit testing and the complete panel.
+  let legendHover;
+  await until(async () => {
+    const position = await run(`(() => {
+      const legend = document.getElementById('legend');
+      const rect = legend.getBoundingClientRect();
+      const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+      const hit = document.elementFromPoint(x, y);
+      return {x, y, hit: legend.contains(hit), target: hit?.id || hit?.className};
+    })()`);
+    if (!position?.hit) { legendHover = position; return false; }
+    await call('Input.dispatchMouseEvent', {type:'mouseMoved', x:position.x, y:position.y});
+    legendHover = await run(`(() => {
+      const legend = document.getElementById('legend');
+      const panel = legend.querySelector('.legend-panel-body');
+      const style = getComputedStyle(panel);
+      const rect = legend.getBoundingClientRect(), expanded = panel.getBoundingClientRect();
+      const rows = panel.querySelectorAll('.legend-panel-row').length;
+      return {hover:legend.matches(':hover'), visibility:style.visibility, opacity:Number(style.opacity),
+        legend:rect.toJSON(), panel:expanded.toJSON(), rows,
+        ok:legend.matches(':hover') && style.visibility === 'visible' && Number(style.opacity) > 0.99 &&
+          expanded.right < rect.left && rows === 15};
+    })()`);
+    return legendHover?.ok;
+  }, 'Hover must reveal the full Safecast palette to the left of the compact legend')
+    .catch(error => { throw new Error(error.message + '; geometry=' + JSON.stringify(legendHover)); });
+  await call('Input.dispatchMouseEvent', {type:'mouseMoved', x:1, y:1});
+  await run("setLegendScheme('default', {skipUrl:true, skipReload:true})");
+  assert(await run(`(() => {
+    const filters = Array.from(document.querySelectorAll('.speed-filter-control input'));
+    const expected = window.safecastRealtimeEnabled ? ['sfLive', 'sfPed', 'sfCar', 'sfPlane', 'sfOrbit'] : ['sfPed', 'sfCar', 'sfPlane', 'sfOrbit'];
+    return filters.map(input => input.id).join(',') === expected.join(',') &&
+      filters.every(input => input.checked === (input.id === 'sfPed' || input.id === 'sfCar')) &&
+      (!window.safecastRealtimeEnabled || document.querySelector('#sfLive').closest('label').getClientRects().length > 0);
+  })()`), 'Fresh filter order and defaults must match the toolbar');
   assert(await run(`(() => {
     const button = document.querySelector('#shortLinkDisplay');
     return button instanceof HTMLButtonElement && button.getClientRects().length > 0 && !button.dataset.href;
   })()`), 'Short-link button should be visible before any preview');
   assert(await run(`(() => {
-    const shortLink = document.querySelector('#shortLinkDisplay');
-    const layerControl = document.querySelector('.leaflet-control-layers-toggle');
-    const filters = document.querySelector('.speed-filter-control');
-    const shortBounds = shortLink.getBoundingClientRect();
-    const layerBounds = layerControl.getBoundingClientRect();
-    const center = document.elementFromPoint(shortBounds.left + shortBounds.width / 2, shortBounds.top + shortBounds.height / 2);
-    return shortBounds.bottom <= layerBounds.top && layerBounds.bottom <= filters.getBoundingClientRect().top && shortLink.contains(center);
-  })()`), 'The layer control and transport filters should sit below the clickable short-link button');
+    const selectors = ['.leaflet-control-zoom', '.speed-filter-control'];
+    const rightSelectors = ['.upload-btn', '#locateButton', '.map-base-layer-control', '#mapViewModeButton', '#qrButton', '#shortLinkDisplay'];
+    const bounds = list => list.map(selector => document.querySelector(selector).getBoundingClientRect());
+    const left = bounds(selectors), right = bounds(rightSelectors);
+    const ordered = column => column.every((rect, i) => i === 0 || column[i - 1].bottom <= rect.top + 1);
+    const short = right[right.length - 1], button = document.querySelector('#shortLinkDisplay');
+    const center = document.elementFromPoint(short.left + short.width / 2, short.top + short.height / 2);
+    return ordered(left) && ordered(right) && left.every(r => r.right < innerWidth / 2) &&
+      right.every(r => r.left > innerWidth / 2 && Math.abs(r.right - short.right) <= 1) &&
+      left[1].top - left[0].bottom <= 16 && button.contains(center) &&
+      rightSelectors.every(selector => {
+        const node = document.querySelector(selector);
+        const rect = node.getBoundingClientRect();
+        return node.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+      });
+  })()`), 'Desktop controls should form two ordered, clickable columns');
+  assert(await run(`(() => {
+    const layer = document.querySelector('.map-base-layer-control');
+    const toggle = layer.querySelector('.leaflet-control-layers-toggle');
+    const locate = document.querySelector('#locateButton');
+    const reference = locate.getBoundingClientRect();
+    const bounds = layer.getBoundingClientRect();
+    const icon = locate.querySelector('img').getBoundingClientRect();
+    return Math.abs(bounds.width - reference.width) <= 1 &&
+      Math.abs(bounds.height - reference.height) <= 1 &&
+      getComputedStyle(layer).padding === '0px' &&
+      getComputedStyle(layer).borderRadius === getComputedStyle(locate).borderRadius &&
+      getComputedStyle(toggle).backgroundSize === icon.width + 'px ' + icon.height + 'px';
+  })()`), 'Base map switch must match the circle and icon size of other desktop controls');
+  // Simulate a ready preview without contacting the short-link service.
+  const collapsedLink = await run(`(() => {
+    const link = document.querySelector('#shortLinkDisplay');
+    const initial = link.getBoundingClientRect();
+    applyShortLink({short: 'https://example.test/12345', target: location.href + '#test-preview'});
+    return {left: initial.left, right: initial.right, x: initial.left + initial.width / 2, y: initial.top + initial.height / 2};
+  })()`);
+  assert(collapsedLink, 'Could not initialise short-link preview');
+  await call('Input.dispatchMouseEvent', {type:'mouseMoved', x:collapsedLink.x, y:collapsedLink.y});
+  const shortLinkGeometry = `(() => {
+    const button = document.querySelector('#shortLinkDisplay');
+    const link = button.getBoundingClientRect();
+    const qr = document.querySelector('#qrButton').getBoundingClientRect();
+    const initial = ${JSON.stringify(collapsedLink)};
+    return {ok: Math.abs(initial.right - qr.right) <= 1 &&
+      Math.abs(link.right - qr.right) <= 1 &&
+      link.left < initial.left - 20 && link.top >= qr.bottom - 1,
+      link: link.toJSON(), qr: qr.toJSON(), hover: button.matches(':hover'),
+      width: getComputedStyle(button).width, preview: button.dataset.href};
+  })()`;
+  let linkGeometry;
+  await until(async () => {
+    linkGeometry = await run(shortLinkGeometry);
+    return linkGeometry?.ok;
+  }, 'The short link should expand to the left without moving its right edge')
+    .catch(error => { throw new Error(error.message + '; geometry=' + JSON.stringify(linkGeometry)); });
+  await until(`(() => {
+    const tip = document.querySelector('.control-tooltip--visible');
+    const link = document.querySelector('#shortLinkDisplay').getBoundingClientRect();
+    return tip && tip.getBoundingClientRect().right <= link.left;
+  })()`, 'The short-link tooltip should appear to the left');
+  await call('Input.dispatchMouseEvent', {type:'mouseMoved', x:1, y:1});
+  await run(`document.querySelector('#shortLinkDisplay').blur(); resetShortLinkPreview();`);
+  for (const selector of ['.upload-btn', '#locateButton', '.leaflet-control-layers-toggle', '#mapViewModeButton', '#qrButton']) {
+    await run(`document.querySelector(${JSON.stringify(selector)}).dispatchEvent(new MouseEvent('mouseenter'))`);
+    await until(`(() => {
+      const target = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+      const tip = document.querySelector('.control-tooltip--visible');
+      return tip && tip.getBoundingClientRect().right <= target.left;
+    })()`, 'Desktop tooltip should appear to the left of ' + selector);
+    await run(`document.querySelector(${JSON.stringify(selector)}).dispatchEvent(new MouseEvent('mouseleave'))`);
+  }
+  assert(await run(`(() => {
+    const orbit = document.getElementById('sfOrbit');
+    orbit.click();
+    const switched = orbit.checked && currentLegendScheme === 'safecast' &&
+      document.getElementById('legend').dataset.legendScheme === 'safecast' &&
+      new URLSearchParams(location.search).get('legend') === 'safecast';
+    orbit.click();
+    const retained = !orbit.checked && currentLegendScheme === 'safecast';
+    setLegendScheme('default', {skipReload:true});
+    return switched && retained;
+  })()`), 'Entering orbit must immediately select Safecast without forcing a reset on exit');
   await until('Object.keys(circleMarkers).length > 0','No ground measurements');
   assert.equal(await run('typeof Cesium'), 'undefined', '2D loaded Cesium');
   assert.equal(await run('performance.getEntriesByType("resource").some(r=>r.name.endsWith("/Cesium.js"))'),false,
@@ -1112,6 +1241,44 @@ try {
     Math.abs(Cesium.Cartographic.fromCartesian(point.position).height - 420000) < 1)`,
     'The orbital track did not reach Cesium at its stored height');
   console.log('Cesium full page: all filter combinations, 3D terrain, airborne and orbital-height primitives passed');
+
+  // Exercise the real mobile dock with the same server fixture, both with
+  // and without realtime controls. No live network request is needed.
+  for (const realtimeEnabled of [false, true]) {
+    const mobileSetup = await call('Page.addScriptToEvaluateOnNewDocument', {source:
+      `document.addEventListener('DOMContentLoaded', () => {
+        window.safecastRealtimeEnabled = ${realtimeEnabled};
+        window.safecastRealtimeDefault = false;
+      }, {once:true});`
+    });
+    await call('Emulation.setDeviceMetricsOverride', {width:320,height:680,deviceScaleFactor:1,mobile:false});
+    await open('view=2d&speed=ped,car');
+    await call('Page.removeScriptToEvaluateOnNewDocument', {identifier:mobileSetup.identifier});
+    for (const width of [320,390]) {
+      await call('Emulation.setDeviceMetricsOverride', {width,height:680,deviceScaleFactor:1,mobile:false});
+      await run(`document.querySelector('#mobileControlDock [data-mobile-panel="layers"]').click()`);
+      await until(`(() => {
+        const panel = document.querySelector('.mobile-dock-panel');
+        const selectors = ${JSON.stringify([...(realtimeEnabled ? ['#sfLive'] : []),'#sfPed','#sfCar','#sfPlane','#sfOrbit','.leaflet-control-layers-toggle'])};
+        const items = selectors.map(selector => {
+          const element = panel.querySelector(selector);
+          return element?.closest('.speed-filter-row') || element;
+        });
+        if (items.some(item => !item)) return false;
+        const bounds = panel.getBoundingClientRect();
+        const rects = items.map(item => item.getBoundingClientRect());
+        return rects.every((rect, i) => {
+          const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+          return rect.width > 0 && rect.height > 0 &&
+            rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1 &&
+            rect.top >= bounds.top - 1 && rect.bottom <= bounds.bottom + 1 &&
+            (i === 0 || rect.left >= rects[i-1].right - 1) && items[i].contains(hit);
+        });
+      })()`, 'Mobile filters must fit in one clickable row: width=' + width + ', live=' + realtimeEnabled);
+      await run(`document.querySelector('#mobileControlDock [data-mobile-panel="layers"]').click()`);
+    }
+  }
+  await call('Emulation.clearDeviceMetricsOverride');
   }
 } finally {
   if(socket)socket.close();

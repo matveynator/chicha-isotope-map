@@ -915,6 +915,16 @@ function legendRowsForScheme(scheme) {
   return normalizeLegendScheme(scheme) === legendSchemeSafecast ? safecastLegendRows() : defaultLegendRows();
 }
 
+// The compact signal samples the existing palette; the expanded legend
+// and marker interpolation still use every original Safecast stop.
+function compactLegendRowsForScheme(scheme) {
+  if (normalizeLegendScheme(scheme) !== legendSchemeSafecast) {
+    return defaultLegendRows();
+  }
+  const representativeStops = [6554, 131, 23, 3];
+  return representativeStops.map(uRh => schemeSafecastHex.find(stop => stop.uRh === uRh));
+}
+
 function renderLegendSchemeControls() {
   const scheme = normalizeLegendScheme(currentLegendScheme);
   const label = legendSchemeLabel(scheme);
@@ -930,7 +940,7 @@ function renderLegendSchemeControls() {
 
   const dotsNode = document.querySelector('#legend .legend-gradient-bar');
   if (dotsNode) {
-    dotsNode.innerHTML = legendRowsForScheme(scheme).map(function(row) {
+    dotsNode.innerHTML = compactLegendRowsForScheme(scheme).map(function(row) {
       return '<span class="legend-dot" style="background:' + escapeHtml(row.color) + ';"></span>';
     }).join('');
   }
@@ -3932,15 +3942,14 @@ function hidePlaybackCalendar() {
 /**
  * Load previously saved speed-filter state from sessionStorage.
  * If nothing is stored yet, return defaults that reflect backend capabilities.
- *   Realtime on:  Safecast heart on, ✈️ off, 🚗 on, 🚶 on  (as requested).
- *   Realtime off: ✈️ off, 🚗 on, 🚶 on  (heart absent).
+ * Fresh sessions show walking and driving only, unless the operator
+ * explicitly opts in to live readings or a shared URL selects them.
  */
 function loadSpeedFilterState() {
   // We derive defaults from the realtime flag so the UI matches backend capabilities.
   const base = { orbit: false, plane: false, car: true, ped: true };
-  // Only enable live markers by default when the server explicitly allows it.
-  if (window.safecastRealtimeEnabled && window.safecastRealtimeDefault) {
-    base.live = true;
+  if (window.safecastRealtimeEnabled) {
+    base.live = Boolean(window.safecastRealtimeDefault);
   }
   try {
     const raw = sessionStorage.getItem('speedFilterState');
@@ -4124,7 +4133,8 @@ function attachControlTooltip(target, options) {
     let left = rect.left + (rect.width / 2) - (tipRect.width / 2);
     let top = rect.top - tipRect.height - margin;
 
-    switch (opts.placement) {
+    const placement = typeof opts.placement === 'function' ? opts.placement() : opts.placement;
+    switch (placement) {
       case 'bottom':
         top = rect.bottom + margin;
         left = rect.left + (rect.width / 2) - (tipRect.width / 2);
@@ -4620,7 +4630,6 @@ function collectDesktopAdminModelFromPanel() {
 }
 
 function applyDesktopAdminRuntimeFlags(adminModel) {
-  window.safecastRealtimeDefault = window.safecastRealtimeEnabled;
   window.safecastRealtimeEnabled = !!adminModel.realtimeUpdatesEnabled;
 }
 
@@ -4814,16 +4823,31 @@ document.addEventListener('DOMContentLoaded', function () {
     maxWidth: 320,
   });
 
+  // Desktop actions are on the right; mobile keeps its existing left stack.
+  const shareTooltipPlacement = () => window.matchMedia('(min-width: 768px)').matches ? 'left' : 'right';
   var locateBtn = document.getElementById('locateButton');
   attachControlTooltip(locateBtn, {
-    placement: 'right',
+    placement: shareTooltipPlacement,
     content: function () { return translate('locate_button_tooltip'); },
+    offset: 8,
+  });
+
+  const viewModeButton = document.getElementById('mapViewModeButton');
+  attachControlTooltip(viewModeButton, {
+    placement: shareTooltipPlacement,
+    content: () => viewModeButton?.getAttribute('aria-label'),
+    offset: 8,
+  });
+  const desktopAdminButton = document.getElementById('desktopAdminToggle');
+  attachControlTooltip(desktopAdminButton, {
+    placement: 'left',
+    content: () => translate('desktop_admin_panel_title'),
     offset: 8,
   });
 
   var qrBtn = document.getElementById('qrButton');
   attachControlTooltip(qrBtn, {
-    placement: 'right',
+    placement: shareTooltipPlacement,
     content: function () { return translate('qr_button_tooltip'); },
     offset: 8,
   });
@@ -4831,7 +4855,7 @@ document.addEventListener('DOMContentLoaded', function () {
   var shortLink = document.getElementById('shortLinkDisplay');
   if (shortLink) {
     var shortLinkHandle = attachControlTooltip(shortLink, {
-      placement: 'right',
+      placement: shareTooltipPlacement,
       content: function () { return translate('short_link_tooltip'); },
       maxWidth: 260,
       offset: 8,
@@ -4849,6 +4873,8 @@ document.addEventListener('DOMContentLoaded', function () {
       }
     });
     renderLegendSchemeControls();
+    // Establish the bottom stack before asynchronous cache metrics arrive.
+    updateBottomRightControlStackLayout();
   }
   var legendSchemeToggle = document.getElementById('legendSchemeToggle');
   if (legendSchemeToggle) {
@@ -4957,11 +4983,19 @@ document.addEventListener('DOMContentLoaded', function () {
     baseLayers["Mapbox Satellite"] = mapboxSatellite;
   }
 
-  L.control.layers(baseLayers, null, {
-    position: 'topleft',
+  const baseLayerControl = L.control.layers(baseLayers, null, {
+    position: 'topright',
     collapsed: true
   }).addTo(map);
+  baseLayerControl.getContainer().classList.add('map-base-layer-control');
   initializeBaseLayerToggleButton();
+  const baseLayerToggle = baseLayerControl.getContainer().querySelector('.leaflet-control-layers-toggle');
+  attachControlTooltip(baseLayerToggle, {
+    placement: () => window.matchMedia('(min-width: 768px)').matches ? 'left' : 'top',
+    content: () => getActiveBaseLayerName() === 'OpenStreetMap' ? 'Google Satellite' : 'OpenStreetMap',
+    offset: 8,
+    shouldShow: () => window.matchMedia('(min-width: 768px)').matches,
+  });
 
   // Add custom attribution links that open informative popups
   map.attributionControl.addAttribution(
@@ -5048,9 +5082,8 @@ document.addEventListener('DOMContentLoaded', function () {
   if (window.safecastRealtimeEnabled) setInterval(adjustMarkerRadius, 60 * 1000);
 
   /**
-   * Build a Leaflet control with three check-boxes that filter markers
-   * by recorded speed. Labels now show speed in km/h instead of m/s.
-   * Default state (when realtime exists): Safecast heart on, ✈️ off, 🚗 on, 🚶 on.
+   * Build independent filters for live readings and transport classes.
+   * Walking and driving are selected by default.
    */
   function createSpeedFilterControls() {
 
@@ -5065,25 +5098,29 @@ document.addEventListener('DOMContentLoaded', function () {
         const div = L.DomUtil.create('div', 'leaflet-control-layers speed-filter-control');
 
         function row(id, iconName, checked, title) {
+          const live = id === 'sfLive';
+          const icon = live
+            ? `<img src="${window.peloraAssetBase}images/safecast-heart-logo.png" alt=""/>`
+            : `<img data-new-icon="${iconName}" alt=""/>`;
           return `
-            <label class="speed-filter-row" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}">
+            <label class="speed-filter-row${live ? ' speed-filter-live' : ''}" title="${escapeHtml(title)}">
               <span class="speed-filter-check">
-                <input id="${id}" type="checkbox" ${checked ? 'checked' : ''}/>
+                <input id="${id}" type="checkbox" aria-label="${escapeHtml(title)}" ${checked ? 'checked' : ''}/>
               </span>
-              <span class="speed-filter-icon">
-                <img data-new-icon="${iconName}" alt="${escapeHtml(title)}"/>
+              <span class="speed-filter-icon" aria-hidden="true">
+                ${icon}
               </span>
             </label>`;
         }
 
-        // The redesigned transport panel is icon-only; realtime stays model-only because no new live icon exists.
+        // Live is an independent opt-in filter, above the transport choices.
         const pieces = [];
         const orbitalTitle = translate('speed_filter_button_orbit_title');
         const transportPlaneTitle = translate('speed_filter_button_plane_title');
         const transportCarTitle = translate('speed_filter_button_car_title');
         const transportPedTitle = translate('speed_filter_button_ped_title');
         if (window.safecastRealtimeEnabled) {
-          pieces.push('<input id="sfLive" type="checkbox" style="display:none" ' + (state.live ? 'checked' : '') + '/>');
+          pieces.push(row('sfLive', null, state.live, translate('speed_filter_tooltip_live')));
         }
         pieces.push(
           row('sfPed', 'pedestrian', state.ped, transportPedTitle),
@@ -5125,6 +5162,11 @@ document.addEventListener('DOMContentLoaded', function () {
             state.car   = div.querySelector('#sfCar').checked;
             state.ped   = div.querySelector('#sfPed').checked;
             saveSpeedFilterState(state);   // remember choice
+            // Orbit spans several orders of magnitude. Switch palette only
+            // when entering this mode; manual legend choices remain possible.
+            if (state.orbit && !prevState.orbit && currentLegendScheme !== legendSchemeSafecast) {
+              setLegendScheme(legendSchemeSafecast, { skipUrl: true, skipReload: true });
+            }
             if (shouldOnlyToggleLive(prevState, state)) {
               updateLiveLayerOnly(state);  // refresh only realtime markers
             } else {
@@ -10468,11 +10510,13 @@ function loadMapFromUrl() {
   if (themeParam) {
     saveForcedThemePreference(themeParam);
   }
-  setLegendScheme(normalizeLegendScheme(params.get('legend') || (window.peloraOrbitalTrack ? 'safecast' : '')), { skipUrl: true, skipReload: true });
   const speedParam = parseSpeedFilterParam(params.get('speed') || (params.get('airborne') === '1' ? 'plane' : ''));
   if (speedParam) {
     saveSpeedFilterState(speedParam);
   }
+  // An explicitly shared legend takes precedence over the orbital default.
+  const orbitEnabled = !isTrackView && loadSpeedFilterState().orbit;
+  setLegendScheme(normalizeLegendScheme(params.get('legend') || ((window.peloraOrbitalTrack || orbitEnabled) ? 'safecast' : '')), { skipUrl: true, skipReload: true });
   const dateRange = parseDateRangeParams(params);
   if (dateRange) {
     saveDateRangeState(dateRange);

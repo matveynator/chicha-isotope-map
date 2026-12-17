@@ -57,8 +57,7 @@ body, html {
           --map-left-button-size: var(--map-ui-icon-size);
           --map-layer-control-size: 56px;
           --map-desktop-left-stack-top: var(--map-left-stack-top);
-          /* Reserve a row for each of locate, 3D, QR and short-link controls. */
-          --map-desktop-layer-stack-top: calc(var(--map-desktop-left-stack-top) + 4 * (var(--map-left-button-size) + var(--map-left-stack-gap)));
+          --map-desktop-layer-stack-top: calc(var(--map-right-stack-top) + 2 * (var(--map-ui-icon-size) + var(--map-right-stack-gap)));
           --map-upload-button-height: var(--map-ui-icon-size);
           --map-ui-radius-pill: 999px;
           --map-ui-radius-card: 18px;
@@ -3026,7 +3025,6 @@ body, html {
             filter: drop-shadow(0 10px 28px rgba(31, 52, 68, 0.18)) drop-shadow(0 2px 8px rgba(31, 52, 68, 0.14));
           }
 
-          .leaflet-top.leaflet-left > .leaflet-control-layers:not(.speed-filter-control):not(.date-slider-box):not(.track-playback-control),
           .leaflet-top.leaflet-left > .speed-filter-control {
             position: absolute;
             left: 0;
@@ -3034,28 +3032,48 @@ body, html {
             box-sizing: border-box;
           }
 
-          .leaflet-top.leaflet-left > .leaflet-control-layers:not(.speed-filter-control):not(.date-slider-box):not(.track-playback-control) {
+          /* Match the specificity of the legacy Leaflet layer rules so the
+             desktop switch uses the same dimensions as the other buttons. */
+          .leaflet-top.leaflet-right > .leaflet-control-layers.map-base-layer-control {
+            position: absolute;
+            right: var(--map-right-stack-right);
             top: var(--map-desktop-layer-stack-top);
+            margin: 0;
+            box-sizing: border-box;
+            display: grid;
+            place-items: center;
             width: var(--map-ui-icon-size);
             height: var(--map-ui-icon-size);
+            min-width: var(--map-ui-icon-size);
+            min-height: var(--map-ui-icon-size);
+            max-width: var(--map-ui-icon-size);
+            max-height: var(--map-ui-icon-size);
             padding: 0;
+            border: 1px solid var(--map-ui-border);
             border-radius: 50%;
+            background: var(--map-ui-surface);
             box-shadow: var(--map-ui-shadow);
           }
 
-          .leaflet-top.leaflet-left > .leaflet-control-layers:not(.speed-filter-control):not(.date-slider-box):not(.track-playback-control) .leaflet-control-layers-toggle {
+          .leaflet-top.leaflet-right > .leaflet-control-layers.map-base-layer-control .leaflet-control-layers-toggle {
+            box-sizing: border-box;
             width: 100%;
             height: 100%;
+            min-width: 0;
+            min-height: 0;
+            margin: 0;
+            padding: 0;
             border-radius: 50%;
+            background-size: 24px 24px !important;
           }
 
-          :root[data-track-view='true'] .leaflet-top.leaflet-left > .leaflet-control-layers:not(.speed-filter-control):not(.date-slider-box):not(.track-playback-control) {
+          :root[data-track-view='true'] .leaflet-top.leaflet-right > .leaflet-control-layers.map-base-layer-control {
             border-radius: 50%;
           }
 
           .leaflet-top.leaflet-left > .speed-filter-control {
             position: absolute;
-            top: calc(var(--map-desktop-layer-stack-top) + var(--map-ui-icon-size) + var(--map-left-stack-gap));
+            top: var(--map-desktop-left-stack-top);
             width: var(--map-ui-icon-size);
             min-width: var(--map-ui-icon-size);
             max-width: var(--map-ui-icon-size);
@@ -3113,7 +3131,7 @@ body, html {
           .download-track-btn,
           :root[data-track-view='true'] .track-view-actions .back-to-all-btn,
           :root[data-track-view='true'] .track-view-actions .slider-play-btn,
-          .leaflet-top.leaflet-left > .leaflet-control-layers:not(.speed-filter-control):not(.date-slider-box):not(.track-playback-control),
+          .leaflet-top.leaflet-right > .leaflet-control-layers.map-base-layer-control,
           .leaflet-top.leaflet-left > .speed-filter-control .speed-filter-row {
             transform: translateY(0) scale(1);
             transition: background 140ms ease, border-color 140ms ease, box-shadow 140ms ease, transform 90ms ease, opacity 140ms ease;
@@ -3135,8 +3153,8 @@ body, html {
           :root[data-track-view='true'] .track-view-actions .back-to-all-btn:focus-visible,
           :root[data-track-view='true'] .track-view-actions .slider-play-btn:hover,
           :root[data-track-view='true'] .track-view-actions .slider-play-btn:focus-visible,
-          .leaflet-top.leaflet-left > .leaflet-control-layers:not(.speed-filter-control):not(.date-slider-box):not(.track-playback-control):hover,
-          .leaflet-top.leaflet-left > .leaflet-control-layers:not(.speed-filter-control):not(.date-slider-box):not(.track-playback-control):focus-within,
+          .leaflet-top.leaflet-right > .leaflet-control-layers.map-base-layer-control:hover,
+          .leaflet-top.leaflet-right > .leaflet-control-layers.map-base-layer-control:focus-within,
           .leaflet-top.leaflet-left > .speed-filter-control .speed-filter-row:hover,
           .leaflet-top.leaflet-left > .speed-filter-control .speed-filter-row:focus-within {
             border-color: var(--map-ui-accent-strong);
@@ -3152,7 +3170,7 @@ body, html {
           .download-track-btn:active,
           :root[data-track-view='true'] .track-view-actions .back-to-all-btn:active,
           :root[data-track-view='true'] .track-view-actions .slider-play-btn:active,
-          .leaflet-top.leaflet-left > .leaflet-control-layers:not(.speed-filter-control):not(.date-slider-box):not(.track-playback-control):active,
+          .leaflet-top.leaflet-right > .leaflet-control-layers.map-base-layer-control:active,
           .leaflet-top.leaflet-left > .speed-filter-control .speed-filter-row:active {
             transform: translateY(1px) scale(0.94);
             box-shadow: 0 0 0 2px var(--map-ui-accent-soft), 0 3px 10px rgba(0, 0, 0, 0.28);
@@ -3757,6 +3775,13 @@ body, html {
             gap: 4px;
           }
 
+          /* Live adds one filter only when realtime is available. Keep the
+             entire set on one row, with the base map switch at the end. */
+          html[data-mobile-panel='layers'] .mobile-dock-panel:has(#sfLive) {
+            grid-template-columns: repeat(6, minmax(0, 1fr));
+            gap: 2px;
+          }
+
           html[data-mobile-panel='settings'] #mobileControlDock {
             gap: 12px;
           }
@@ -4001,7 +4026,7 @@ body, html {
 
           .mobile-dock-panel .leaflet-control-layers:not(.speed-filter-control):not(.date-slider-box):not(.track-playback-control) {
             display: grid;
-            grid-column: 5;
+            grid-column: -2 / -1;
             justify-items: center;
             width: 100%;
             height: 48px;
@@ -4042,8 +4067,10 @@ body, html {
             display: flex;
             width: 34px;
             height: 34px;
-            min-width: 34px;
+            min-width: 0;
+            max-width: 100%;
             min-height: 34px;
+            box-sizing: border-box;
             background-size: 21px 21px !important;
             border: 1px solid var(--map-ui-border) !important;
             border-radius: 50% !important;
@@ -4061,6 +4088,9 @@ body, html {
 
           .mobile-dock-panel .speed-filter-row {
             width: 34px;
+            max-width: 100%;
+            min-width: 0;
+            box-sizing: border-box;
             height: 34px;
             min-height: 34px;
             padding: 0;
@@ -4698,4 +4728,73 @@ body, html {
 .profiler-mobile-link { display:none; }
 @media (max-width:767px) {
   #mobileControlDock .profiler-mobile-link { display:inline-flex; }
+}
+
+/* Right column: upload, locate, base layer, then view and sharing. */
+@media (min-width: 768px) {
+  .locate-btn-container:not(.map-share-controls) {
+    top: calc(var(--map-right-stack-top) + var(--map-upload-button-height) + var(--map-right-stack-gap));
+    right: var(--map-right-stack-right);
+    left: auto;
+    width: var(--map-ui-icon-size);
+    align-items: flex-end;
+  }
+  #locateButton {
+    align-self: flex-end;
+  }
+  .map-share-controls {
+    top: calc(var(--map-desktop-layer-stack-top) + var(--map-ui-icon-size) + var(--map-right-stack-gap));
+    right: var(--map-right-stack-right);
+    left: auto;
+    align-items: flex-end;
+  }
+  .map-share-controls > *,
+  .map-share-controls #shortLinkDisplay {
+    align-self: flex-end;
+  }
+
+  /* Keep the link icon aligned with the QR button while its label expands
+     into the map. The ID selector also overrides the original left stack. */
+  .map-share-controls #shortLinkDisplay {
+    margin: 0;
+    align-self: flex-end;
+    flex: none;
+    transform-origin: right center;
+    transition: width 180ms ease, max-width 180ms ease, color 180ms ease, opacity 180ms ease, background 180ms ease, border-color 140ms ease, box-shadow 140ms ease, transform 90ms ease;
+  }
+  .map-share-controls #shortLinkDisplay[data-href]:hover,
+  .map-share-controls #shortLinkDisplay[data-href]:focus {
+    width: min(var(--short-link-url-width, 260px), calc(100vw - var(--map-right-stack-right) - 12px));
+    max-width: min(var(--short-link-url-width, 260px), calc(100vw - var(--map-right-stack-right) - 12px));
+  }
+  .map-share-controls #shortLinkDisplay.copied {
+    width: min(var(--short-link-copied-width, 150px), calc(100vw - var(--map-right-stack-right) - 12px));
+    max-width: min(var(--short-link-copied-width, 150px), calc(100vw - var(--map-right-stack-right) - 12px));
+  }
+  .map-share-controls #shortLinkDisplay::before {
+    left: auto;
+    right: calc((var(--map-ui-icon-size) - 24px) / 2);
+  }
+  .map-share-controls #shortLinkDisplay .short-link-label {
+    left: 12px;
+    right: var(--map-ui-icon-size);
+  }
+}
+
+/* Preserve the original compact mobile control positions. */
+@media (max-width: 767px) {
+  .locate-btn-container:not(.map-share-controls) {
+    width: var(--map-ui-icon-size);
+  }
+  .map-share-controls {
+    top: calc(var(--map-mobile-left-stack-top) + var(--map-ui-icon-size) + var(--map-left-stack-gap));
+  }
+}
+
+/* The existing Safecast heart is a full-colour logo, not a monochrome icon. */
+.speed-filter-row.speed-filter-live .speed-filter-icon {
+  filter: none !important;
+}
+.speed-filter-row.speed-filter-live:not(.is-selected) .speed-filter-icon img {
+  opacity: 0.6;
 }
