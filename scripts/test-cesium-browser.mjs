@@ -415,6 +415,9 @@ try {
     source: 'Object.defineProperty(Document.prototype, "hasFocus", {value: () => false});'
   });
   await open('view=2d');
+  // Cache metrics and attribution can move the legend during startup.
+  await until('markerSettledToken === markerLoadToken && Object.keys(circleMarkers).length > 0',
+    'Initial measurements did not settle before testing the legend');
   const legendShape = await run(`(() => {
     const legend = document.getElementById('legend');
     const read = () => ({
@@ -431,19 +434,33 @@ try {
   assert.deepEqual(legendShape.safecast.dots, ['rgb(255, 255, 0)', 'rgb(255, 20, 147)', 'rgb(0, 255, 255)', 'rgb(0, 0, 139)']);
   assert.equal(legendShape.safecast.rows, 15, 'Expanded Safecast legend must keep every palette stop');
   assert.equal(legendShape.safecast.height, legendShape.alara.height, 'Compact legends must have the same size');
-  const legendPosition = await run(`(() => {
-    const rect = document.getElementById('legend').getBoundingClientRect();
-    return {x:rect.left + rect.width / 2, y:rect.top + rect.height / 2};
-  })()`);
-  await call('Input.dispatchMouseEvent', {type:'mouseMoved', ...legendPosition});
-  await until(`(() => {
-    const legend = document.getElementById('legend');
-    const panel = legend.querySelector('.legend-panel-body');
-    return getComputedStyle(panel).visibility === 'visible' &&
-      Number(getComputedStyle(panel).opacity) > 0.99 &&
-      panel.getBoundingClientRect().right < legend.getBoundingClientRect().left &&
-      panel.querySelectorAll('.legend-panel-row').length === 15;
-  })()`, 'Hover must reveal the full Safecast palette to the left of the compact legend');
+  // Hover the current location, not a stale coordinate captured before a
+  // cache status update. Check real hit testing and the complete panel.
+  let legendHover;
+  await until(async () => {
+    const position = await run(`(() => {
+      const legend = document.getElementById('legend');
+      const rect = legend.getBoundingClientRect();
+      const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+      const hit = document.elementFromPoint(x, y);
+      return {x, y, hit: legend.contains(hit), target: hit?.id || hit?.className};
+    })()`);
+    if (!position?.hit) { legendHover = position; return false; }
+    await call('Input.dispatchMouseEvent', {type:'mouseMoved', x:position.x, y:position.y});
+    legendHover = await run(`(() => {
+      const legend = document.getElementById('legend');
+      const panel = legend.querySelector('.legend-panel-body');
+      const style = getComputedStyle(panel);
+      const rect = legend.getBoundingClientRect(), expanded = panel.getBoundingClientRect();
+      const rows = panel.querySelectorAll('.legend-panel-row').length;
+      return {hover:legend.matches(':hover'), visibility:style.visibility, opacity:Number(style.opacity),
+        legend:rect.toJSON(), panel:expanded.toJSON(), rows,
+        ok:legend.matches(':hover') && style.visibility === 'visible' && Number(style.opacity) > 0.99 &&
+          expanded.right < rect.left && rows === 15};
+    })()`);
+    return legendHover?.ok;
+  }, 'Hover must reveal the full Safecast palette to the left of the compact legend')
+    .catch(error => { throw new Error(error.message + '; geometry=' + JSON.stringify(legendHover)); });
   await call('Input.dispatchMouseEvent', {type:'mouseMoved', x:1, y:1});
   await run("setLegendScheme('default', {skipUrl:true, skipReload:true})");
   assert(await run(`(() => {
@@ -491,7 +508,7 @@ try {
   const collapsedLink = await run(`(() => {
     const link = document.querySelector('#shortLinkDisplay');
     const initial = link.getBoundingClientRect();
-    applyShortLink({short: 'https://example.test/12345', target: location.href});
+    applyShortLink({short: 'https://example.test/12345', target: location.href + '#test-preview'});
     return {left: initial.left, right: initial.right, x: initial.left + initial.width / 2, y: initial.top + initial.height / 2};
   })()`);
   assert(collapsedLink, 'Could not initialise short-link preview');

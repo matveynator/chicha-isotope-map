@@ -4873,6 +4873,8 @@ document.addEventListener('DOMContentLoaded', function () {
       }
     });
     renderLegendSchemeControls();
+    // Establish the bottom stack before asynchronous cache metrics arrive.
+    updateBottomRightControlStackLayout();
   }
   var legendSchemeToggle = document.getElementById('legendSchemeToggle');
   if (legendSchemeToggle) {
