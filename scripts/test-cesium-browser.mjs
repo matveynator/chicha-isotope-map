@@ -427,15 +427,21 @@ try {
     return button instanceof HTMLButtonElement && button.getClientRects().length > 0 && !button.dataset.href;
   })()`), 'Short-link button should be visible before any preview');
   assert(await run(`(() => {
-    const selectors = ['.leaflet-control-zoom', '#locateButton', '.leaflet-control-layers-toggle', '.speed-filter-control'];
-    const rightSelectors = ['.upload-btn', '#mapViewModeButton', '#qrButton', '#shortLinkDisplay'];
+    const selectors = ['.leaflet-control-zoom', '.speed-filter-control'];
+    const rightSelectors = ['.upload-btn', '#locateButton', '.leaflet-control-layers-toggle', '#mapViewModeButton', '#qrButton', '#shortLinkDisplay'];
     const bounds = list => list.map(selector => document.querySelector(selector).getBoundingClientRect());
     const left = bounds(selectors), right = bounds(rightSelectors);
     const ordered = column => column.every((rect, i) => i === 0 || column[i - 1].bottom <= rect.top + 1);
-    const short = right[3], button = document.querySelector('#shortLinkDisplay');
+    const short = right[right.length - 1], button = document.querySelector('#shortLinkDisplay');
     const center = document.elementFromPoint(short.left + short.width / 2, short.top + short.height / 2);
     return ordered(left) && ordered(right) && left.every(r => r.right < innerWidth / 2) &&
-      right.every(r => r.left > innerWidth / 2) && button.contains(center);
+      right.every(r => r.left > innerWidth / 2 && Math.abs(r.right - short.right) <= 1) &&
+      left[1].top - left[0].bottom <= 16 && button.contains(center) &&
+      rightSelectors.every(selector => {
+        const node = document.querySelector(selector);
+        const rect = node.getBoundingClientRect();
+        return node.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+      });
   })()`), 'Desktop controls should form two ordered, clickable columns');
   // Simulate a ready preview without contacting the short-link service.
   await run(`(() => {
@@ -460,7 +466,7 @@ try {
     return tip && tip.getBoundingClientRect().right <= link.left;
   })()`, 'The short-link tooltip should appear to the left');
   await run(`document.querySelector('#shortLinkDisplay').blur(); resetShortLinkPreview();`);
-  for (const selector of ['.upload-btn', '#mapViewModeButton', '#qrButton']) {
+  for (const selector of ['.upload-btn', '#locateButton', '.leaflet-control-layers-toggle', '#mapViewModeButton', '#qrButton']) {
     await run(`document.querySelector(${JSON.stringify(selector)}).dispatchEvent(new MouseEvent('mouseenter'))`);
     await until(`(() => {
       const target = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();

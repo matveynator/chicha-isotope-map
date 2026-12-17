@@ -4813,16 +4813,15 @@ document.addEventListener('DOMContentLoaded', function () {
     maxWidth: 320,
   });
 
+  // Desktop actions are on the right; mobile keeps its existing left stack.
+  const shareTooltipPlacement = () => window.matchMedia('(min-width: 768px)').matches ? 'left' : 'right';
   var locateBtn = document.getElementById('locateButton');
   attachControlTooltip(locateBtn, {
-    placement: 'right',
+    placement: shareTooltipPlacement,
     content: function () { return translate('locate_button_tooltip'); },
     offset: 8,
   });
 
-  // Sharing controls live on the right on desktop, and on the left on mobile.
-  // Resolve the side on every positioning pass so resizing also works.
-  const shareTooltipPlacement = () => window.matchMedia('(min-width: 768px)').matches ? 'left' : 'right';
   const viewModeButton = document.getElementById('mapViewModeButton');
   attachControlTooltip(viewModeButton, {
     placement: shareTooltipPlacement,
@@ -4972,11 +4971,19 @@ document.addEventListener('DOMContentLoaded', function () {
     baseLayers["Mapbox Satellite"] = mapboxSatellite;
   }
 
-  L.control.layers(baseLayers, null, {
-    position: 'topleft',
+  const baseLayerControl = L.control.layers(baseLayers, null, {
+    position: 'topright',
     collapsed: true
   }).addTo(map);
+  baseLayerControl.getContainer().classList.add('map-base-layer-control');
   initializeBaseLayerToggleButton();
+  const baseLayerToggle = baseLayerControl.getContainer().querySelector('.leaflet-control-layers-toggle');
+  attachControlTooltip(baseLayerToggle, {
+    placement: () => window.matchMedia('(min-width: 768px)').matches ? 'left' : 'top',
+    content: () => getActiveBaseLayerName() === 'OpenStreetMap' ? 'Google Satellite' : 'OpenStreetMap',
+    offset: 8,
+    shouldShow: () => window.matchMedia('(min-width: 768px)').matches,
+  });
 
   // Add custom attribution links that open informative popups
   map.attributionControl.addAttribution(

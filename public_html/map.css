@@ -57,8 +57,7 @@ body, html {
           --map-left-button-size: var(--map-ui-icon-size);
           --map-layer-control-size: 56px;
           --map-desktop-left-stack-top: var(--map-left-stack-top);
-          /* Only the locate button precedes the base-layer selector. */
-          --map-desktop-layer-stack-top: calc(var(--map-desktop-left-stack-top) + var(--map-left-button-size) + var(--map-left-stack-gap));
+          --map-desktop-layer-stack-top: calc(var(--map-right-stack-top) + 2 * (var(--map-ui-icon-size) + var(--map-right-stack-gap)));
           --map-upload-button-height: var(--map-ui-icon-size);
           --map-ui-radius-pill: 999px;
           --map-ui-radius-card: 18px;
@@ -3026,7 +3025,6 @@ body, html {
             filter: drop-shadow(0 10px 28px rgba(31, 52, 68, 0.18)) drop-shadow(0 2px 8px rgba(31, 52, 68, 0.14));
           }
 
-          .leaflet-top.leaflet-left > .leaflet-control-layers:not(.speed-filter-control):not(.date-slider-box):not(.track-playback-control),
           .leaflet-top.leaflet-left > .speed-filter-control {
             position: absolute;
             left: 0;
@@ -3034,8 +3032,12 @@ body, html {
             box-sizing: border-box;
           }
 
-          .leaflet-top.leaflet-left > .leaflet-control-layers:not(.speed-filter-control):not(.date-slider-box):not(.track-playback-control) {
+          .leaflet-top.leaflet-right > .map-base-layer-control {
+            position: absolute;
+            right: var(--map-right-stack-right);
             top: var(--map-desktop-layer-stack-top);
+            margin: 0;
+            box-sizing: border-box;
             width: var(--map-ui-icon-size);
             height: var(--map-ui-icon-size);
             padding: 0;
@@ -3043,19 +3045,19 @@ body, html {
             box-shadow: var(--map-ui-shadow);
           }
 
-          .leaflet-top.leaflet-left > .leaflet-control-layers:not(.speed-filter-control):not(.date-slider-box):not(.track-playback-control) .leaflet-control-layers-toggle {
+          .leaflet-top.leaflet-right > .map-base-layer-control .leaflet-control-layers-toggle {
             width: 100%;
             height: 100%;
             border-radius: 50%;
           }
 
-          :root[data-track-view='true'] .leaflet-top.leaflet-left > .leaflet-control-layers:not(.speed-filter-control):not(.date-slider-box):not(.track-playback-control) {
+          :root[data-track-view='true'] .leaflet-top.leaflet-right > .map-base-layer-control {
             border-radius: 50%;
           }
 
           .leaflet-top.leaflet-left > .speed-filter-control {
             position: absolute;
-            top: calc(var(--map-desktop-layer-stack-top) + var(--map-ui-icon-size) + var(--map-left-stack-gap));
+            top: var(--map-desktop-left-stack-top);
             width: var(--map-ui-icon-size);
             min-width: var(--map-ui-icon-size);
             max-width: var(--map-ui-icon-size);
@@ -3113,7 +3115,7 @@ body, html {
           .download-track-btn,
           :root[data-track-view='true'] .track-view-actions .back-to-all-btn,
           :root[data-track-view='true'] .track-view-actions .slider-play-btn,
-          .leaflet-top.leaflet-left > .leaflet-control-layers:not(.speed-filter-control):not(.date-slider-box):not(.track-playback-control),
+          .leaflet-top.leaflet-right > .map-base-layer-control,
           .leaflet-top.leaflet-left > .speed-filter-control .speed-filter-row {
             transform: translateY(0) scale(1);
             transition: background 140ms ease, border-color 140ms ease, box-shadow 140ms ease, transform 90ms ease, opacity 140ms ease;
@@ -3135,8 +3137,8 @@ body, html {
           :root[data-track-view='true'] .track-view-actions .back-to-all-btn:focus-visible,
           :root[data-track-view='true'] .track-view-actions .slider-play-btn:hover,
           :root[data-track-view='true'] .track-view-actions .slider-play-btn:focus-visible,
-          .leaflet-top.leaflet-left > .leaflet-control-layers:not(.speed-filter-control):not(.date-slider-box):not(.track-playback-control):hover,
-          .leaflet-top.leaflet-left > .leaflet-control-layers:not(.speed-filter-control):not(.date-slider-box):not(.track-playback-control):focus-within,
+          .leaflet-top.leaflet-right > .map-base-layer-control:hover,
+          .leaflet-top.leaflet-right > .map-base-layer-control:focus-within,
           .leaflet-top.leaflet-left > .speed-filter-control .speed-filter-row:hover,
           .leaflet-top.leaflet-left > .speed-filter-control .speed-filter-row:focus-within {
             border-color: var(--map-ui-accent-strong);
@@ -3152,7 +3154,7 @@ body, html {
           .download-track-btn:active,
           :root[data-track-view='true'] .track-view-actions .back-to-all-btn:active,
           :root[data-track-view='true'] .track-view-actions .slider-play-btn:active,
-          .leaflet-top.leaflet-left > .leaflet-control-layers:not(.speed-filter-control):not(.date-slider-box):not(.track-playback-control):active,
+          .leaflet-top.leaflet-right > .map-base-layer-control:active,
           .leaflet-top.leaflet-left > .speed-filter-control .speed-filter-row:active {
             transform: translateY(1px) scale(0.94);
             box-shadow: 0 0 0 2px var(--map-ui-accent-soft), 0 3px 10px rgba(0, 0, 0, 0.28);
@@ -4700,13 +4702,20 @@ body, html {
   #mobileControlDock .profiler-mobile-link { display:inline-flex; }
 }
 
-/* Keep the desktop sharing column independent of the measurement controls. */
+/* Right column: upload, locate, base layer, then view and sharing. */
 @media (min-width: 768px) {
   .locate-btn-container:not(.map-share-controls) {
+    top: calc(var(--map-right-stack-top) + var(--map-upload-button-height) + var(--map-right-stack-gap));
+    right: var(--map-right-stack-right);
+    left: auto;
     width: var(--map-ui-icon-size);
+    align-items: flex-end;
+  }
+  #locateButton {
+    align-self: flex-end;
   }
   .map-share-controls {
-    top: calc(var(--map-right-stack-top) + var(--map-upload-button-height) + var(--map-right-stack-gap));
+    top: calc(var(--map-desktop-layer-stack-top) + var(--map-ui-icon-size) + var(--map-right-stack-gap));
     right: var(--map-right-stack-right);
     left: auto;
     align-items: flex-end;
