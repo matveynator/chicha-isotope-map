@@ -169,6 +169,7 @@
   "speed_filter_button_live_title": "实时",
   "speed_filter_button_live_subtitle": "辐射",
   "speed_filter_button_plane_title": "飞机",
+  "speed_filter_button_orbit_title": "太空",
   "speed_filter_button_car_title": "汽车",
   "speed_filter_button_ped_title": "步行",
   "speed_filter_button_plane_range": "> 250 km/h",

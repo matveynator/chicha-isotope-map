@@ -168,6 +168,7 @@
   "speed_filter_button_live_title": "Live",
   "speed_filter_button_live_subtitle": "straling",
   "speed_filter_button_plane_title": "vliegtuig",
+  "speed_filter_button_orbit_title": "Ruimte",
   "speed_filter_button_car_title": "auto",
   "speed_filter_button_ped_title": "lopen",
   "speed_filter_button_plane_range": "> 250 km/u",

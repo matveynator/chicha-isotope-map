@@ -36,6 +36,7 @@ const (
 	AircraftUnfiltered AircraftSelection = iota
 	AircraftInclude
 	AircraftExclude
+	AircraftOrbit
 )
 
 // A west boundary beyond the east boundary spans the antimeridian.
@@ -61,6 +62,16 @@ func wideMarkerViewport(minLat, minLon, maxLat, maxLon float64) bool {
 func appendMarkerSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []SpeedRange, dbType string, aircraft []AircraftSelection, wide bool) {
 	if len(aircraft) == 0 || aircraft[0] == AircraftUnfiltered {
 		appendSpeedRangeClause(sb, args, ranges, dbType)
+		return
+	}
+	if aircraft[0] == AircraftOrbit {
+		sb.WriteString(" AND (transport='orbit'")
+		if len(ranges) > 0 {
+			sb.WriteString(" OR (1=1")
+			appendMarkerSpeedFilter(sb, args, ranges, dbType, []AircraftSelection{AircraftExclude}, wide)
+			sb.WriteString(")")
+		}
+		sb.WriteString(")")
 		return
 	}
 	qualified := "SELECT record_key FROM environment_records WHERE kind IN ('plane-agl','plane-confirmed') AND payload='true'"
@@ -127,6 +138,10 @@ func appendMarkerSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []
 func appendPlaybackTrackSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []SpeedRange, dbType string, aircraft []AircraftSelection, status AircraftStatus) {
 	if len(aircraft) == 0 || aircraft[0] == AircraftUnfiltered {
 		appendSpeedRangeClause(sb, args, ranges, dbType)
+		return
+	}
+	if aircraft[0] == AircraftOrbit {
+		appendMarkerSpeedFilter(sb, args, ranges, dbType, aircraft, false)
 		return
 	}
 	if status == AircraftConfirmed {

@@ -168,6 +168,7 @@
   "speed_filter_button_live_title": "Élő",
   "speed_filter_button_live_subtitle": "sugárzás",
   "speed_filter_button_plane_title": "repülő",
+  "speed_filter_button_orbit_title": "Világűr",
   "speed_filter_button_car_title": "autó",
   "speed_filter_button_ped_title": "gyalog",
   "speed_filter_button_plane_range": "> 250 km/h",

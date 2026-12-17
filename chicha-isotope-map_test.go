@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matveynator/chicha-isotope-map/pkg/api"
 	"github.com/matveynator/chicha-isotope-map/pkg/database"
 	"github.com/matveynator/chicha-isotope-map/pkg/dem"
 	"github.com/matveynator/chicha-isotope-map/pkg/enrichment"
@@ -1712,5 +1713,179 @@ func TestMarkerCandidateBlocksReuseClippedAndOrderedRows(t *testing.T) {
 	stale, _ := useMarkerCandidateBlocks(t.Context(), cache, bounds, 0, 10, "ped", "changed", false, &database.RegionMarkerRead{})
 	if stale != nil {
 		t.Fatal("obsolete revision reused")
+	}
+}
+
+func TestSyncOrbitalTrack(t *testing.T) {
+	for _, driver := range []string{"sqlite", "chai"} {
+		t.Run(driver, func(t *testing.T) { testSyncOrbitalTrack(t, driver) })
+	}
+}
+
+func testSyncOrbitalTrack(t *testing.T, driver string) {
+	config := database.Config{DBType: driver, DBPath: filepath.Join(t.TempDir(), "orbit.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	const track = "ISS_DosTel1_Columbus_absorbed-proxy_20220402T000000Z_0119282fcf"
+	const detector = "ISS / DosTel1 / Columbus"
+	points := []database.Marker{
+		{Date: 1648252800, Lat: -19.234603, Lon: -170.763177, Altitude: 420697.326},
+		{Date: 1648252878, Lat: -15.3848, Lon: -167.662576, Altitude: 419633.382},
+		{Date: 1648253090, Lat: -4.696519, Lon: -159.761958, Altitude: 417488.2},
+		{Date: 1648253100, Lat: -4.187524, Lon: -159.400603, Altitude: 417417.983},
+	}
+	for index := range points {
+		points[index].TrackID = track
+		points[index].AltitudeValid = true
+		points[index].Speed = 96.8 / 3.6
+		points[index].DoseRate = 2.5
+		points[index].Detector = detector + " ABSORBED PROXY Q=1"
+		points[index].DeviceName = points[index].Detector
+	}
+	ctx := t.Context()
+	if err := store.EnsureTrackPresence(ctx, track, store.Driver); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InsertMarkersBulk(ctx, nil, append(slices.Clone(points), precomputeMarkersForAllZoomLevels(points)...), store.Driver, 1000, nil, database.WorkloadArchive); err != nil {
+		t.Fatal(err)
+	}
+	before, err := loadRawMarkersForZoomRebuild(ctx, store, store.Driver, track)
+	if err != nil || len(before) != len(points) {
+		t.Fatalf("legacy track %d points: %v", len(before), err)
+	}
+	handler := api.NewHandler(store, store.Driver, nil, nil, t.Logf, "")
+	defer handler.Cache.Close()
+	mux := http.NewServeMux()
+	handler.Register(mux)
+	readTrack := func() string {
+		response := httptest.NewRecorder()
+		mux.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/track/"+track+".json", nil))
+		if response.Code != http.StatusOK {
+			t.Fatalf("track export %d: %s", response.Code, response.Body)
+		}
+		return response.Body.String()
+	}
+	if firstExport := readTrack(); !strings.Contains(firstExport, `"speedKMH": 96.8`) {
+		t.Fatalf("unexpected legacy export: %s", firstExport)
+	}
+	runner := newSyncRunner(store, nil, nil, nil)
+	if err := runner.Run(ctx.Done(), "orbits", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	after, err := loadRawMarkersForZoomRebuild(ctx, store, store.Driver, track)
+	if err != nil || len(after) != len(points) {
+		t.Fatalf("repaired track %d points: %v", len(after), err)
+	}
+	for index, marker := range after {
+		if marker.ID != before[index].ID || marker.Speed < 7600 || marker.Speed > 7700 ||
+			marker.Detector != detector || marker.DeviceName != detector ||
+			marker.Original.Provenance["dose_kind"] != "absorbed-proxy" {
+			t.Fatalf("incorrect repaired marker: %+v / %+v", marker, marker.Original)
+		}
+	}
+	bounds := database.Bounds{MinLat: -90, MaxLat: 90, MinLon: -180, MaxLon: 180}
+	for zoom := 0; zoom <= 20; zoom++ {
+		ranges, selection := markerSpeedSelection("plane")
+		stream, failures := store.StreamMarkerCards(ctx, track, zoom, bounds, ranges, selection)
+		var count int
+		for marker := range stream {
+			count++
+			attachEllipsoidHeight(&marker, nil)
+			if marker.TrackType != "plane" || marker.EllipsoidHeight == nil || *marker.EllipsoidHeight < 400000 || marker.Speed < 7600 {
+				t.Fatalf("incorrect projection at zoom %d: %+v", zoom, marker)
+			}
+		}
+		if err := <-failures; err != nil || count == 0 {
+			t.Fatalf("plane zoom %d: %d points, %v", zoom, count, err)
+		}
+	}
+	if exported := readTrack(); !strings.Contains(exported, `"speedMethod": "coordinate-estimate"`) ||
+		strings.Contains(exported, "ABSORBED PROXY Q=1") {
+		t.Fatalf("unexpected repaired export: %s", exported)
+	}
+	ranges, selection := markerSpeedSelection("plane")
+	playback, playbackErrors := store.StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(ctx, 0, -90, -180, 90, 180, 0, 0, ranges, store.Driver, selection)
+	count := 0
+	for marker := range playback {
+		if marker.TrackType != "plane" || marker.Speed < 7600 {
+			t.Fatalf("unexpected playback: %+v", marker)
+		}
+		count++
+	}
+	if err := <-playbackErrors; count != len(points) || err != nil {
+		t.Fatalf("playback points %d, error %v", count, err)
+	}
+	revision, err := store.OrbitRevision(ctx, track)
+	if err != nil || revision == "" {
+		t.Fatalf("missing orbit revision: %q, %v", revision, err)
+	}
+	if err := runner.Run(ctx.Done(), "orbits:"+track, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if current, err := store.OrbitRevision(ctx, track); err != nil || current != revision {
+		t.Fatalf("repeated repair changed revision: %q, %v", current, err)
+	}
+	var sourcePoints []map[string]any
+	for _, marker := range points {
+		sourcePoints = append(sourcePoints, map[string]any{
+			"timeUnix": marker.Date * 1000, "lat": marker.Lat, "lon": marker.Lon,
+			"altitudeM": marker.Altitude, "doseRateMicroSvH": marker.DoseRate,
+			"detectorType": detector, "speedMS": 7658.174729350798, "speedKMH": 27569.429025662874,
+			"original": map[string]any{
+				"format": "nasa-radlab-csv", "source": "NASA OSDR RadLab", "altitude": marker.Altitude,
+				"provenance": map[string]string{
+					"source_url":   "https://visualization.osdr.nasa.gov/radlab/api/?spacecraft=ISS",
+					"speed_method": "Estimated inertial speed of a circular orbit at reported altitude; not measured velocity.",
+				},
+			},
+		})
+	}
+	data, err := json.Marshal(map[string]any{
+		"trackID": strings.Replace(track, "_absorbed-proxy", "", 1), "markers": sourcePoints,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, foundTrack, inserted, err := processTrackExportReader(ctx, bytes.NewReader(data), "incoming", store, store.Driver); err != nil || inserted || foundTrack != track {
+		t.Fatalf("reimport %q, inserted %v, error %v", foundTrack, inserted, err)
+	}
+	reimported, err := loadRawMarkersForZoomRebuild(ctx, store, store.Driver, track)
+	if err != nil || len(reimported) != len(before) {
+		t.Fatalf("reimported %d points: %v", len(reimported), err)
+	}
+	for index, marker := range reimported {
+		if marker.ID != before[index].ID || marker.Speed != 7658.174729350798 ||
+			marker.Original.OrbitalSpeedMethod != "source-circular-estimate" {
+			t.Fatalf("reimport lost attributed source speed: %+v / %+v", marker, marker.Original)
+		}
+	}
+}
+
+func TestGroundAndAircraftSpeedLimits(t *testing.T) {
+	for _, test := range []struct {
+		name                      string
+		degrees, minimum, maximum float64
+	}{
+		{"ground", .001, 10, 12},
+		{"aircraft", .024, 260, 275},
+		{"rejected jump", .5, 0, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			markers := calculateSpeedForMarkers([]database.Marker{
+				{Date: 1648252800, Lat: 0, Lon: 10},
+				{Date: 1648252810, Lat: 0, Lon: 10 + test.degrees},
+			})
+			for _, marker := range markers {
+				if marker.Speed < test.minimum || marker.Speed > test.maximum {
+					t.Fatalf("unexpected speed %f", marker.Speed)
+				}
+			}
+		})
 	}
 }

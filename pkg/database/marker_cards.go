@@ -292,7 +292,10 @@ func (db *Database) streamMarkerCards(ctx context.Context, track string, zoom in
 		if nextPageSize == 0 {
 			nextPageSize = 256
 		}
-		base := "SELECT id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,COALESCE(device_name, '') AS device_name FROM markers WHERE " + where
+		base := `SELECT id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,COALESCE(device_name, '') AS device_name,
+			CASE WHEN transport='orbit' THEN 1 ELSE 0 END AS orbital,
+			CASE WHEN transport='orbit' THEN altitude END AS orbit_height,
+			CASE WHEN transport='orbit' THEN COALESCE(detector,'') ELSE '' END AS orbit_detector FROM markers WHERE ` + where
 		cursor := formatSQL(" AND (date > %s OR (date = %s AND id > %s))",
 			placeholder(db.Driver, len(args)+1), placeholder(db.Driver, len(args)+2), placeholder(db.Driver, len(args)+3))
 		if db.Driver == "pgx" || db.Driver == "sqlite" {
@@ -501,7 +504,7 @@ func rankMarkerPage(pageQuery string, zoom int) string {
 			ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS previous
 		FROM ranked
 	), boundary AS (SELECT date,id,COUNT(*) OVER () AS source_count FROM page ORDER BY date DESC,id DESC LIMIT 1)
-	SELECT records.id,doseRate,records.date,lon,lat,countRate,zoom,speed,trackID,device_name,
+	SELECT records.id,doseRate,records.date,lon,lat,countRate,zoom,speed,trackID,device_name,orbital,orbit_height,orbit_detector,
 		boundary.date,boundary.id,boundary.source_count
 	FROM records CROSS JOIN boundary WHERE previous IS NULL OR strength < previous ORDER BY records.date,records.id`,
 		pageQuery, scale, scale, scale, scale)
@@ -522,14 +525,21 @@ func (db *Database) markerCardPage(ctx context.Context, query string, args []any
 	}
 	var last MarkerCardPosition
 	var sourceRows int
+	var orbital bool
+	var altitude sql.NullFloat64
 	destinations := []any{&marker.ID, &marker.DoseRate, &marker.Date, &marker.Lon, &marker.Lat,
-		&marker.CountRate, &marker.Zoom, &marker.Speed, &marker.TrackID, &marker.DeviceName}
+		&marker.CountRate, &marker.Zoom, &marker.Speed, &marker.TrackID, &marker.DeviceName, &orbital, &altitude, &marker.Detector}
 	if ranked {
 		destinations = append(destinations, &last.Date, &last.ID, &sourceRows)
 	}
 	for rows.Next() {
 		if err := rows.Scan(destinations...); err != nil {
 			return nil, 0, MarkerCardPosition{}, fmt.Errorf("scan marker card: %w", err)
+		}
+		marker.Transport, marker.TrackType = "", ""
+		marker.Altitude, marker.AltitudeValid = altitude.Float64, altitude.Valid
+		if orbital {
+			marker.Transport, marker.TrackType = OrbitTransport, "plane"
 		}
 		if timing != nil && len(page) == 0 {
 			timing.FirstRow = time.Since(started)

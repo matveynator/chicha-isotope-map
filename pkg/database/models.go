@@ -2,6 +2,8 @@ package database
 
 import "github.com/matveynator/chicha-isotope-map/pkg/environment"
 
+const OrbitTransport = "orbit"
+
 // Marker represents dosimeter data for a specific location or point.
 type Marker struct {
 	RealtimeSource bool                        `json:"-"`

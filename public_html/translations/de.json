@@ -168,6 +168,7 @@
   "speed_filter_button_live_title": "Live",
   "speed_filter_button_live_subtitle": "Strahlung",
   "speed_filter_button_plane_title": "Flugzeug",
+  "speed_filter_button_orbit_title": "Weltraum",
   "speed_filter_button_car_title": "Auto",
   "speed_filter_button_ped_title": "zu Fuß",
   "speed_filter_button_plane_range": "> 250 km/h",

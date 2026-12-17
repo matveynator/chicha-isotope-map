@@ -168,6 +168,7 @@
   "speed_filter_button_live_title": "онлайн",
   "speed_filter_button_live_subtitle": "радіація",
   "speed_filter_button_plane_title": "літак",
+  "speed_filter_button_orbit_title": "Космос",
   "speed_filter_button_car_title": "авто",
   "speed_filter_button_ped_title": "пішки",
   "speed_filter_button_plane_range": "> 250 км/год",

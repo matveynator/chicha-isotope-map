@@ -168,6 +168,7 @@
   "speed_filter_button_live_title": "Direct",
   "speed_filter_button_live_subtitle": "rayonnement",
   "speed_filter_button_plane_title": "avion",
+  "speed_filter_button_orbit_title": "Espace",
   "speed_filter_button_car_title": "voiture",
   "speed_filter_button_ped_title": "à pied",
   "speed_filter_button_plane_range": "> 250 km/h",

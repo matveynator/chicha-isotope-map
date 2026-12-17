@@ -170,9 +170,16 @@ func (db *Database) TrackLayersNeedRepair(ctx context.Context, track string) (bo
 // where transactions are available. ClickHouse retains a repair intent until
 // both layers have been written.
 func (db *Database) ReplaceTrackLayers(ctx context.Context, track string, previous, raw, layers []Marker) error {
+	return db.replaceTrackLayers(ctx, track, previous, raw, layers, nil)
+}
+
+func (db *Database) replaceTrackLayers(ctx context.Context, track string, previous, raw, layers, orbital []Marker) error {
 	query := formatSQL(`DELETE FROM markers WHERE trackID=%s AND zoom>0`, placeholder(db.Driver, 1))
 	if db.Driver == "clickhouse" {
 		if err := db.SaveEnvironmentRecords(ctx, "track-layer-repair", []EnvironmentRecord{{Key: track, Payload: true}}); err != nil {
+			return err
+		}
+		if err := db.updateClickHouseOrbit(ctx, track, orbital); err != nil {
 			return err
 		}
 		if err := db.InsertMarkersBulk(ctx, nil, raw, db.Driver, 1000, nil, WorkloadArchive); err != nil {
@@ -183,6 +190,11 @@ func (db *Database) ReplaceTrackLayers(ctx context.Context, track string, previo
 		}
 		if err := db.InsertMarkersBulk(ctx, nil, layers, db.Driver, 1000, nil, WorkloadArchive); err != nil {
 			return err
+		}
+		if len(orbital) > 0 {
+			if err := db.saveEnvironmentGroups(ctx, orbitProjection(track)...); err != nil {
+				return err
+			}
 		}
 		return db.SaveEnvironmentRecords(ctx, "track-layer-repair", []EnvironmentRecord{{Key: track, Payload: false}})
 	}
@@ -207,6 +219,18 @@ func (db *Database) ReplaceTrackLayers(ctx context.Context, track string, previo
 		}
 		if count != int64(len(previous)) || last != expectedLast {
 			return fmt.Errorf("track %s changed during layer preparation", track)
+		}
+		if len(orbital) > 0 {
+			if err := db.updateOrbitRows(run, tx, track, orbital); err != nil {
+				return err
+			}
+			projection, args, err := db.environmentGroupsQuery(orbitProjection(track))
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(run, projection, args...); err != nil {
+				return err
+			}
 		}
 		if err := db.InsertMarkersBulk(run, tx, raw, db.Driver, 1000, nil, WorkloadArchive); err != nil {
 			return err

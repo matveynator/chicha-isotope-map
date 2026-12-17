@@ -329,13 +329,32 @@ func (db *Database) ResolveTrackMarkerZoom(ctx context.Context, trackID string, 
 	return requestedZoom, nil
 }
 
-// MarkerTrackBounds uses the indexed layer so initial fit does not depend on network delivery.
-func (db *Database) MarkerTrackBounds(ctx context.Context, trackID string, zoom int) (Bounds, bool, error) {
-	query := formatSQL(`SELECT MIN(lat),MIN(lon),MAX(lat),MAX(lon) FROM markers WHERE trackID=%s AND zoom=%s GROUP BY zoom`, placeholder(db.Driver, 1), placeholder(db.Driver, 2))
-	var bounds Bounds
-	err := db.DB.QueryRowContext(ctx, query, trackID, zoom).Scan(&bounds.MinLat, &bounds.MinLon, &bounds.MaxLat, &bounds.MaxLon)
+type TrackViewBounds struct {
+	Bounds
+	West, East   float64
+	MaxAltitudeM *float64 `json:",omitempty"`
+}
+
+// MarkerTrackBounds fits tracks across the antimeridian and includes their highest raw measurement.
+func (db *Database) MarkerTrackBounds(ctx context.Context, trackID string, zoom int) (TrackViewBounds, bool, error) {
+	query := formatSQL(`SELECT MIN(lat),MIN(lon),MAX(lat),MAX(lon),MAX(altitude),
+		MIN(CASE WHEN lon<0 THEN lon+360 ELSE lon END),
+		MAX(CASE WHEN lon<0 THEN lon+360 ELSE lon END)
+		FROM markers WHERE trackID=%s AND zoom=%s GROUP BY zoom`, placeholder(db.Driver, 1), placeholder(db.Driver, 2))
+	var bounds TrackViewBounds
+	var altitude sql.NullFloat64
+	var shiftedWest, shiftedEast float64
+	err := db.DB.QueryRowContext(ctx, query, trackID, zoom).Scan(
+		&bounds.MinLat, &bounds.MinLon, &bounds.MaxLat, &bounds.MaxLon, &altitude, &shiftedWest, &shiftedEast)
 	if err == sql.ErrNoRows {
-		return Bounds{}, false, nil
+		return TrackViewBounds{}, false, nil
+	}
+	bounds.West, bounds.East = bounds.MinLon, bounds.MaxLon
+	if shiftedEast-shiftedWest < bounds.East-bounds.West {
+		bounds.West, bounds.East = shiftedWest, shiftedEast
+	}
+	if altitude.Valid && !math.IsNaN(altitude.Float64) && !math.IsInf(altitude.Float64, 0) {
+		bounds.MaxAltitudeM = &altitude.Float64
 	}
 	return bounds, err == nil, err
 }

@@ -168,6 +168,7 @@
   "speed_filter_button_live_title": "En vivo",
   "speed_filter_button_live_subtitle": "radiación",
   "speed_filter_button_plane_title": "avión",
+  "speed_filter_button_orbit_title": "Espacio",
   "speed_filter_button_car_title": "coche",
   "speed_filter_button_ped_title": "a pie",
   "speed_filter_button_plane_range": "> 250 km/h",

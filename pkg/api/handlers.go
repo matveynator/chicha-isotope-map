@@ -697,7 +697,16 @@ func (h *Handler) handleTracksByMonth(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) serveTrackData(w http.ResponseWriter, r *http.Request, trackID string) {
 	ctx := r.Context()
 
-	data, err := h.cachedJSONWithTTL(ctx, "track:data:"+trackID, 30*time.Second, func(ctx context.Context) ([]byte, error) {
+	revision, revisionErr := h.DB.OrbitRevision(ctx, trackID)
+	cacheKey := "track:data:" + strconv.Quote(trackID)
+	if revision != "" {
+		cacheKey += ":" + revision
+	}
+	if revisionErr != nil {
+		h.handleCacheError(w, "orbital revision", revisionErr)
+		return
+	}
+	data, err := h.cachedJSONWithTTL(ctx, cacheKey, 30*time.Second, func(ctx context.Context) ([]byte, error) {
 		return h.buildTrackDataJSON(ctx, trackID)
 	})
 	if err != nil {

@@ -168,6 +168,7 @@
   "speed_filter_button_live_title": "Canlı",
   "speed_filter_button_live_subtitle": "radyasyon",
   "speed_filter_button_plane_title": "uçak",
+  "speed_filter_button_orbit_title": "Uzay",
   "speed_filter_button_car_title": "araba",
   "speed_filter_button_ped_title": "yaya",
   "speed_filter_button_plane_range": "> 250 km/sa",

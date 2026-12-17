@@ -190,6 +190,7 @@
   "speed_filter_button_live_title": "Naživo",
   "speed_filter_button_live_subtitle": "žiarenie",
   "speed_filter_button_plane_title": "Lietadlo",
+  "speed_filter_button_orbit_title": "Vesmír",
   "speed_filter_button_car_title": "Auto",
   "speed_filter_button_ped_title": "Pešo",
   "speed_filter_button_plane_range": "> 250 km/h",

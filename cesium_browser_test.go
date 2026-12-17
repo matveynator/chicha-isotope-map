@@ -143,6 +143,20 @@ func seedCesiumBrowserDatabase(t *testing.T, path string) {
 	if err := store.InsertMarkersBulk(t.Context(), nil, markers, store.Driver, 100, nil, database.WorkloadUserUpload); err != nil {
 		t.Fatal(err)
 	}
+	const orbitalTrack = "browser-orbit"
+	orbitMarker := database.Marker{TrackID: orbitalTrack, Lat: 12, Lon: -33, Date: 1700030030, Speed: 7658,
+		Altitude: 420000, AltitudeValid: true, Transport: database.OrbitTransport, DoseRate: 2.5}
+	orbitMarkers := []database.Marker{orbitMarker}
+	for zoom := 1; zoom <= 20; zoom++ {
+		orbitMarker.Zoom = zoom
+		orbitMarkers = append(orbitMarkers, orbitMarker)
+	}
+	if err := store.InsertMarkersBulk(t.Context(), nil, orbitMarkers, store.Driver, 100, nil, database.WorkloadUserUpload); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PublishOrbit(t.Context(), orbitalTrack); err != nil {
+		t.Fatal(err)
+	}
 	card := database.EnvironmentRecord{Key: database.MarkerCardKey(measurements[2]), Payload: environment.MarkerAltitude{SeaLevel: &altitude}}
 	if err := store.SaveEnvironmentRecords(t.Context(), database.MarkerCardTerrainKind, []database.EnvironmentRecord{card}); err != nil {
 		t.Fatal(err)

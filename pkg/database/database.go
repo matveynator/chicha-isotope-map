@@ -3172,6 +3172,9 @@ func (db *Database) playbackMarkerPage(ctx context.Context, query string, args [
 			&m.Temperature, &m.Humidity, &m.DeviceID, &m.Transport, &m.DeviceName, &m.Tube, &m.Country); err != nil {
 			return nil, fmt.Errorf("scan playback markers: %w", err)
 		}
+		if m.Transport == OrbitTransport {
+			m.AltitudeValid = m.Altitude != 0
+		}
 		page = append(page, m)
 	}
 	return page, rows.Err()

@@ -168,6 +168,7 @@
   "speed_filter_button_live_title": "Live",
   "speed_filter_button_live_subtitle": "strålning",
   "speed_filter_button_plane_title": "flyg",
+  "speed_filter_button_orbit_title": "Rymden",
   "speed_filter_button_car_title": "bil",
   "speed_filter_button_ped_title": "gång",
   "speed_filter_button_plane_range": "> 250 km/h",

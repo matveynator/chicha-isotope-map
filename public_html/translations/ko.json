@@ -168,6 +168,7 @@
   "speed_filter_button_live_title": "실시간",
   "speed_filter_button_live_subtitle": "방사선",
   "speed_filter_button_plane_title": "항공기",
+  "speed_filter_button_orbit_title": "우주",
   "speed_filter_button_car_title": "자동차",
   "speed_filter_button_ped_title": "도보",
   "speed_filter_button_plane_range": "> 250 km/h",

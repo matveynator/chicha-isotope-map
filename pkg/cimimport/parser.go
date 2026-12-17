@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"time"
 
 	"github.com/matveynator/chicha-isotope-map/pkg/database"
 	"github.com/matveynator/chicha-isotope-map/pkg/environment"
+	"github.com/matveynator/chicha-isotope-map/pkg/orbit"
 	"github.com/matveynator/chicha-isotope-map/pkg/trackjson"
 )
 
@@ -175,6 +175,8 @@ func convertMarker(raw markerPayload) database.Marker {
 	if original == nil {
 		original = &environment.Original{Format: "chicha-export", Altitude: raw.AltitudeM, Temperature: raw.TemperatureC, Humidity: raw.HumidityPercent, CountRate: raw.CountRateCPS}
 	}
+	stamp := orbit.NormalizeImportTime(original, raw.TimeUnix, raw.TimeUTC)
+	orbit.CaptureSource(original, raw.SpeedMS, raw.SpeedKMH)
 	var imported *environment.Details
 	if raw.Environment != nil || raw.Airborne != nil || raw.Snow != nil {
 		imported = &environment.Details{Archived: &raw.ArchivedDetails}
@@ -185,7 +187,7 @@ func convertMarker(raw markerPayload) database.Marker {
 		Environmental:    imported,
 		Original:         original,
 		DoseRate:         dose,
-		Date:             normaliseUnix(raw.TimeUnix, raw.TimeUTC),
+		Date:             stamp,
 		Lon:              raw.Lon,
 		Lat:              raw.Lat,
 		CountRate:        environment.Value(raw.CountRateCPS),
@@ -200,22 +202,6 @@ func convertMarker(raw markerPayload) database.Marker {
 		HumidityValid:    humidityValid,
 		Zoom:             0,
 	}
-}
-
-// normaliseUnix translates mixed timestamp representations into plain seconds.
-// The exporter already follows this convention; the helper ensures future tweaks
-// do not leak milliseconds into the storage layer.
-func normaliseUnix(value int64, iso string) int64 {
-	switch {
-	case value > 1_000_000_000_000:
-		return value / 1000
-	case value > 0:
-		return value
-	}
-	if ts, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(iso)); err == nil {
-		return ts.Unix()
-	}
-	return 0
 }
 
 // normaliseRadiation deduplicates radiation channel hints so insert queries stay small.

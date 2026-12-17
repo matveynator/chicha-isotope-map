@@ -190,6 +190,7 @@
   "speed_filter_button_live_title": "Шууд",
   "speed_filter_button_live_subtitle": "цацраг",
   "speed_filter_button_plane_title": "Онгоц",
+  "speed_filter_button_orbit_title": "Сансар",
   "speed_filter_button_car_title": "Машин",
   "speed_filter_button_ped_title": "Явган",
   "speed_filter_button_plane_range": "> 250 km/h",
