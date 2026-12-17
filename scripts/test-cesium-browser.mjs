@@ -414,20 +414,29 @@ try {
   await call('Page.addScriptToEvaluateOnNewDocument', {
     source: 'Object.defineProperty(Document.prototype, "hasFocus", {value: () => false});'
   });
-  await open('speed=ped,car&view=2d');
+  await open('view=2d');
+  assert(await run(`(() => {
+    const filters = Array.from(document.querySelectorAll('.speed-filter-control input'));
+    const expected = window.safecastRealtimeEnabled ? ['sfLive', 'sfPed', 'sfCar', 'sfPlane', 'sfOrbit'] : ['sfPed', 'sfCar', 'sfPlane', 'sfOrbit'];
+    return filters.map(input => input.id).join(',') === expected.join(',') &&
+      filters.every(input => input.checked === (input.id === 'sfPed' || input.id === 'sfCar')) &&
+      (!window.safecastRealtimeEnabled || document.querySelector('#sfLive').closest('label').getClientRects().length > 0);
+  })()`), 'Fresh filter order and defaults must match the toolbar');
   assert(await run(`(() => {
     const button = document.querySelector('#shortLinkDisplay');
     return button instanceof HTMLButtonElement && button.getClientRects().length > 0 && !button.dataset.href;
   })()`), 'Short-link button should be visible before any preview');
   assert(await run(`(() => {
-    const shortLink = document.querySelector('#shortLinkDisplay');
-    const layerControl = document.querySelector('.leaflet-control-layers-toggle');
-    const filters = document.querySelector('.speed-filter-control');
-    const shortBounds = shortLink.getBoundingClientRect();
-    const layerBounds = layerControl.getBoundingClientRect();
-    const center = document.elementFromPoint(shortBounds.left + shortBounds.width / 2, shortBounds.top + shortBounds.height / 2);
-    return shortBounds.bottom <= layerBounds.top && layerBounds.bottom <= filters.getBoundingClientRect().top && shortLink.contains(center);
-  })()`), 'The layer control and transport filters should sit below the clickable short-link button');
+    const selectors = ['.leaflet-control-zoom', '#locateButton', '.leaflet-control-layers-toggle', '.speed-filter-control'];
+    const rightSelectors = ['.upload-btn', '#mapViewModeButton', '#qrButton', '#shortLinkDisplay'];
+    const bounds = list => list.map(selector => document.querySelector(selector).getBoundingClientRect());
+    const left = bounds(selectors), right = bounds(rightSelectors);
+    const ordered = column => column.every((rect, i) => i === 0 || column[i - 1].bottom <= rect.top + 1);
+    const short = right[3], button = document.querySelector('#shortLinkDisplay');
+    const center = document.elementFromPoint(short.left + short.width / 2, short.top + short.height / 2);
+    return ordered(left) && ordered(right) && left.every(r => r.right < innerWidth / 2) &&
+      right.every(r => r.left > innerWidth / 2) && button.contains(center);
+  })()`), 'Desktop controls should form two ordered, clickable columns');
   await until('Object.keys(circleMarkers).length > 0','No ground measurements');
   assert.equal(await run('typeof Cesium'), 'undefined', '2D loaded Cesium');
   assert.equal(await run('performance.getEntriesByType("resource").some(r=>r.name.endsWith("/Cesium.js"))'),false,

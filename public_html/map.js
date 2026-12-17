@@ -3932,15 +3932,14 @@ function hidePlaybackCalendar() {
 /**
  * Load previously saved speed-filter state from sessionStorage.
  * If nothing is stored yet, return defaults that reflect backend capabilities.
- *   Realtime on:  Safecast heart on, ✈️ off, 🚗 on, 🚶 on  (as requested).
- *   Realtime off: ✈️ off, 🚗 on, 🚶 on  (heart absent).
+ * Fresh sessions show walking and driving only, unless the operator
+ * explicitly opts in to live readings or a shared URL selects them.
  */
 function loadSpeedFilterState() {
   // We derive defaults from the realtime flag so the UI matches backend capabilities.
   const base = { orbit: false, plane: false, car: true, ped: true };
-  // Only enable live markers by default when the server explicitly allows it.
-  if (window.safecastRealtimeEnabled && window.safecastRealtimeDefault) {
-    base.live = true;
+  if (window.safecastRealtimeEnabled) {
+    base.live = Boolean(window.safecastRealtimeDefault);
   }
   try {
     const raw = sessionStorage.getItem('speedFilterState');
@@ -4620,7 +4619,6 @@ function collectDesktopAdminModelFromPanel() {
 }
 
 function applyDesktopAdminRuntimeFlags(adminModel) {
-  window.safecastRealtimeDefault = window.safecastRealtimeEnabled;
   window.safecastRealtimeEnabled = !!adminModel.realtimeUpdatesEnabled;
 }
 
@@ -5048,9 +5046,8 @@ document.addEventListener('DOMContentLoaded', function () {
   if (window.safecastRealtimeEnabled) setInterval(adjustMarkerRadius, 60 * 1000);
 
   /**
-   * Build a Leaflet control with three check-boxes that filter markers
-   * by recorded speed. Labels now show speed in km/h instead of m/s.
-   * Default state (when realtime exists): Safecast heart on, ✈️ off, 🚗 on, 🚶 on.
+   * Build independent filters for live readings and transport classes.
+   * Walking and driving are selected by default.
    */
   function createSpeedFilterControls() {
 
@@ -5065,25 +5062,29 @@ document.addEventListener('DOMContentLoaded', function () {
         const div = L.DomUtil.create('div', 'leaflet-control-layers speed-filter-control');
 
         function row(id, iconName, checked, title) {
+          const live = id === 'sfLive';
+          const icon = live
+            ? `<img src="${window.peloraAssetBase}images/safecast-heart-logo.png" alt=""/>`
+            : `<img data-new-icon="${iconName}" alt=""/>`;
           return `
-            <label class="speed-filter-row" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}">
+            <label class="speed-filter-row${live ? ' speed-filter-live' : ''}" title="${escapeHtml(title)}">
               <span class="speed-filter-check">
-                <input id="${id}" type="checkbox" ${checked ? 'checked' : ''}/>
+                <input id="${id}" type="checkbox" aria-label="${escapeHtml(title)}" ${checked ? 'checked' : ''}/>
               </span>
-              <span class="speed-filter-icon">
-                <img data-new-icon="${iconName}" alt="${escapeHtml(title)}"/>
+              <span class="speed-filter-icon" aria-hidden="true">
+                ${icon}
               </span>
             </label>`;
         }
 
-        // The redesigned transport panel is icon-only; realtime stays model-only because no new live icon exists.
+        // Live is an independent opt-in filter, above the transport choices.
         const pieces = [];
         const orbitalTitle = translate('speed_filter_button_orbit_title');
         const transportPlaneTitle = translate('speed_filter_button_plane_title');
         const transportCarTitle = translate('speed_filter_button_car_title');
         const transportPedTitle = translate('speed_filter_button_ped_title');
         if (window.safecastRealtimeEnabled) {
-          pieces.push('<input id="sfLive" type="checkbox" style="display:none" ' + (state.live ? 'checked' : '') + '/>');
+          pieces.push(row('sfLive', null, state.live, translate('speed_filter_tooltip_live')));
         }
         pieces.push(
           row('sfPed', 'pedestrian', state.ped, transportPedTitle),

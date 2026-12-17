@@ -7478,7 +7478,6 @@ func desktopAdminSettingsHandler(w http.ResponseWriter, r *http.Request) {
 			*mapboxToken = ""
 		}
 		*safecastRealtimeEnabled = payload.EnableRealtimeUpdates
-		*safecastRealtimeDefault = payload.EnableRealtimeUpdates
 		if payload.DBPath != "" {
 			*dbPath = payload.DBPath
 		}
@@ -11759,9 +11758,6 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 			if !isFlagExplicitlySet("safecast-realtime") {
 				*safecastRealtimeEnabled = savedSettings.EnableRealtimeUpdates
 			}
-			if !isFlagExplicitlySet("safecast-realtime-default") {
-				*safecastRealtimeDefault = savedSettings.EnableRealtimeUpdates
-			}
 		}
 	}
 	if *desktopMode {
@@ -11773,9 +11769,6 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 		}
 		if !*safecastRealtimeEnabled && !desktopSettingsFileExists() && !isFlagExplicitlySet("safecast-realtime") {
 			*safecastRealtimeEnabled = true
-		}
-		if !*safecastRealtimeDefault && !desktopSettingsFileExists() && !isFlagExplicitlySet("safecast-realtime-default") {
-			*safecastRealtimeDefault = true
 		}
 	}
 

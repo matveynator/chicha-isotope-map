@@ -302,10 +302,12 @@
       <button id="locateButton" class="locate-btn" aria-label="{{translate .Lang "locate_button_tooltip"}}">
         <img class="map-ui-icon" data-new-icon="locate_me" alt="Locate">
       </button>
+    </div>
+
+    <!-- View and sharing actions occupy the right-hand stack on desktop. -->
+    <div class="locate-btn-container map-share-controls leaflet-control">
       <button id="mapViewModeButton" class="locate-btn map-view-mode-btn" type="button" data-target-mode="3D" aria-label="3D">3D</button>
-      <br>
-      {{if not .DesktopWebView}}
-        <!-- Small QR button under geolocate -->
+        <!-- QR and short-link actions -->
         <button id="qrButton" class="qr-btn" aria-label="{{translate .Lang "qr_button_tooltip"}}">
           <img class="map-ui-icon" data-new-icon="qr_code" alt="" aria-hidden="true">
         </button>
@@ -314,7 +316,6 @@
           type="button"
           aria-live="polite"
           aria-label="{{translate .Lang "short_link_tooltip"}}"></button>
-      {{end}}
     </div>
 
     <!-- Track view actions stay grouped so return, playback, and download read as one workflow. -->
