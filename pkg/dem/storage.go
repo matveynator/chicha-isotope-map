@@ -15,7 +15,7 @@ import (
 
 const srtm90Side = 1201
 const srtm90Bytes = srtm90Side * srtm90Side * 2
-const diskReserve = 8 << 30
+const diskReserve uint64 = 8 << 30
 const derivedDEMCacheBudget int64 = 32 << 30
 const derivedHeightmapBudget int64 = 2 << 30
 
@@ -94,8 +94,9 @@ func writeCacheFile(path, contents string, spaceAvailable func(string, uint64) b
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return err
 	}
-	if !spaceAvailable(directory, diskReserve+uint64(len(contents))) {
-		return fmt.Errorf("DEM cache requires %d free bytes in %s", diskReserve+len(contents), directory)
+	requiredBytes := diskReserve + uint64(len(contents))
+	if !spaceAvailable(directory, requiredBytes) {
+		return fmt.Errorf("DEM cache requires %d free bytes in %s", requiredBytes, directory)
 	}
 	file, err := os.CreateTemp(directory, ".dem-*")
 	if err != nil {
