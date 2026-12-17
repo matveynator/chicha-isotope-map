@@ -418,6 +418,7 @@ try {
   // Cache metrics and attribution can move the legend during startup.
   await until('markerSettledToken === markerLoadToken && Object.keys(circleMarkers).length > 0',
     'Initial measurements did not settle before testing the legend');
+  const requestsBeforePalette = markerHTTPRequests;
   const legendShape = await run(`(() => {
     const legend = document.getElementById('legend');
     const read = () => ({
@@ -426,10 +427,20 @@ try {
       height: legend.getBoundingClientRect().height,
     });
     const alara = read();
-    setLegendScheme('safecast', {skipUrl:true, skipReload:true});
+    const entries = Object.entries(circleMarkers).filter(([, marker]) => !marker.isRealtime);
+    const before = entries.map(([, marker]) => marker.options.fillColor);
+    const loadToken = markerLoadToken;
+    const renderer = doseMarkerCanvasRenderer;
+    document.getElementById('legendSchemeToggle').click();
     const safecast = read();
-    return {alara, safecast};
+    const unchanged = loadToken === markerLoadToken && renderer === doseMarkerCanvasRenderer &&
+      entries.every(([key, marker]) => circleMarkers[key] === marker &&
+        marker.options.fillColor === getGradientColor(marker.doseRate));
+    return {alara, safecast, unchanged, changed:entries.some(([,marker], index) => marker.options.fillColor !== before[index])};
   })()`);
+  assert(legendShape.unchanged && legendShape.changed, 'Palette toggle must recolor the same 2D markers without requesting a new load');
+  await until('!doseMarkerCanvasRenderer._redrawRequest', 'Canvas did not finish its palette redraw');
+  assert.equal(markerHTTPRequests, requestsBeforePalette, 'Changing the palette requested measurements');
   assert.equal(legendShape.alara.dots.length, 4);
   assert.deepEqual(legendShape.safecast.dots, ['rgb(255, 255, 0)', 'rgb(255, 20, 147)', 'rgb(0, 255, 255)', 'rgb(0, 0, 139)']);
   assert.equal(legendShape.safecast.rows, 15, 'Expanded Safecast legend must keep every palette stop');
@@ -593,6 +604,27 @@ try {
   })()`), 'A queued Leaflet redraw ran against a detached canvas');
   assert(await run(`Object.values(circleMarkers).every(marker => marker.date === marker.sourceMarker?.date && marker.doseRate === marker.sourceMarker?.doseRate)`),
     'Switching renderers lost marker dates or radiation values');
+  // The public legend button must update existing Cesium primitives as well.
+  await until(`markerSettledToken === markerLoadToken &&
+    window.testGroundBillboards && Array.from(testGroundBillboards.values()).some(p => Object.values(circleMarkers).includes(p.id)) &&
+    window.testCesiumPoints && Array.from(testCesiumPoints.values()).some(p => Object.values(circleMarkers).includes(p.id))`,
+    'Expected loaded ground and elevated primitives before changing the palette');
+  assert(await run(`(() => {
+    const visibleMarkers = new Set(Object.values(circleMarkers));
+    const primitives = [...testGroundBillboards.values(), ...testCesiumPoints.values()].filter(p => visibleMarkers.has(p.id));
+    const colors = primitives.map(p => Cesium.Color.clone(p.color));
+    const token = markerLoadToken;
+    const session = spatialMapSession;
+    document.getElementById('legendSchemeToggle').click();
+    const changed = primitives.some((p,i) => !Cesium.Color.equals(p.color, colors[i]));
+    const allMatch = primitives.every(p => Cesium.Color.equals(p.color,
+      Cesium.Color.fromCssColorString(getGradientColor(p.id.sourceMarker.doseRate)).withAlpha(p.color.alpha)));
+    const same = token === markerLoadToken && session === spatialMapSession &&
+      primitives.every(p => Object.values(circleMarkers).includes(p.id));
+    document.getElementById('legendSchemeToggle').click();
+    return changed && allMatch && same && token === markerLoadToken &&
+      primitives.every((p,i) => Cesium.Color.equals(p.color, colors[i]));
+  })()`), '3D legend toggle must recolor existing primitives and restore their original colors without a measurement reload');
   await run('window.firstScene=spatialMapSession');
   const combinations = [3,7,5,4,6,2,0,1];
   for (const mask of combinations) {

@@ -972,6 +972,13 @@ function repaintRenderedMarkersForLegendScheme() {
     return;
   }
 
+  // Cesium owns both visible and retained hidden primitives. Recolor its
+  // existing batches without rebuilding them or touching measurement IO.
+  if (spatialMapSession) {
+    spatialMapSession.view.recolorMarkers();
+    return;
+  }
+
   const zoomLevel = map.getZoom();
   const nowSec = Date.now() / 1000;
   Object.keys(circleMarkers).forEach(function(markerKey) {
@@ -983,10 +990,7 @@ function repaintRenderedMarkersForLegendScheme() {
     if (marker.isRealtime && typeof marker.setIcon === 'function') {
       const realtimeSource = marker.sourceMarker || marker;
       const icon = buildRealtimeIcon(realtimeSource, zoomLevel, nowSec);
-      if (!icon) {
-        removeMarkerByKey(markerKey);
-        return;
-      }
+      if (!icon) return; // Normal freshness handling owns marker removal.
       marker.setIcon(L.divIcon({
         className: '',
         html: icon.html,
@@ -1006,20 +1010,15 @@ function setLegendScheme(scheme, options) {
   const nextScheme = normalizeLegendScheme(scheme);
   if (currentLegendScheme === nextScheme) {
     renderLegendSchemeControls();
-    if (options && options.skipReload) {
-      repaintRenderedMarkersForLegendScheme();
-    }
     return;
   }
   currentLegendScheme = nextScheme;
   renderLegendSchemeControls();
+  // The palette is presentation state, not a measurement filter.
+  // Pending measurements will use the new palette when they are rendered.
+  repaintRenderedMarkersForLegendScheme();
   if (!options || !options.skipUrl) {
     updateUrl();
-  }
-  if (options && options.skipReload) {
-    repaintRenderedMarkersForLegendScheme();
-  } else {
-    updateMarkers(true);
   }
 }
 
@@ -4886,7 +4885,7 @@ document.addEventListener('DOMContentLoaded', function () {
   document.querySelectorAll('[data-alara-legend-link]').forEach(function(linkNode) {
     linkNode.addEventListener('click', function(ev) {
       ev.preventDefault();
-      setLegendScheme(legendSchemeDefault, { skipReload: true });
+      setLegendScheme(legendSchemeDefault);
     });
   });
 
@@ -5165,7 +5164,7 @@ document.addEventListener('DOMContentLoaded', function () {
             // Orbit spans several orders of magnitude. Switch palette only
             // when entering this mode; manual legend choices remain possible.
             if (state.orbit && !prevState.orbit && currentLegendScheme !== legendSchemeSafecast) {
-              setLegendScheme(legendSchemeSafecast, { skipUrl: true, skipReload: true });
+              setLegendScheme(legendSchemeSafecast, { skipUrl: true });
             }
             if (shouldOnlyToggleLive(prevState, state)) {
               updateLiveLayerOnly(state);  // refresh only realtime markers
@@ -10516,7 +10515,7 @@ function loadMapFromUrl() {
   }
   // An explicitly shared legend takes precedence over the orbital default.
   const orbitEnabled = !isTrackView && loadSpeedFilterState().orbit;
-  setLegendScheme(normalizeLegendScheme(params.get('legend') || ((window.peloraOrbitalTrack || orbitEnabled) ? 'safecast' : '')), { skipUrl: true, skipReload: true });
+  setLegendScheme(normalizeLegendScheme(params.get('legend') || ((window.peloraOrbitalTrack || orbitEnabled) ? 'safecast' : '')), { skipUrl: true });
   const dateRange = parseDateRangeParams(params);
   if (dateRange) {
     saveDateRangeState(dateRange);

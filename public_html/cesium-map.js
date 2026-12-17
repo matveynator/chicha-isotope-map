@@ -673,12 +673,23 @@ function createPeloraCesiumScene(container, options) {
     scene.requestRender();
   }
 
+  function recolorMarker(marker, current) {
+    const color = CesiumAPI.Color.fromCssColorString(options.color(marker.sourceMarker.doseRate)) || CesiumAPI.Color.WHITE;
+    current.primitive.color = current.altitudeUnknown ? color.withAlpha(0.5) : color;
+  }
+
+  function recolorMarkers() {
+    // Includes hidden retained primitives; queued primitives read the palette
+    // when drawn. Request a single frame after all color attributes change.
+    for (const [marker, current] of primitiveByMarker) recolorMarker(marker, current);
+    scene.requestRender();
+  }
+
   function restyle(marker) {
     const current = primitiveByMarker.get(marker);
     if (!current) return;
     const {primitive} = current;
-    const color = CesiumAPI.Color.fromCssColorString(options.color(marker.sourceMarker.doseRate)) || CesiumAPI.Color.WHITE;
-    primitive.color = current.altitudeUnknown ? color.withAlpha(0.5) : color;
+    recolorMarker(marker, current);
     if (current.batch.absolute) primitive.pixelSize = absoluteMarkerDiameter(marker);
     else primitive.width = primitive.height = markerDiameter(marker);
     scene.requestRender();
@@ -762,7 +773,7 @@ function createPeloraCesiumScene(container, options) {
       if (!popup.hidden) popup.hidden = true;
       scene.requestRender();
     },
-    add: schedule, remove, restyle, setImagery, setView, fitElevatedTrack, cameraView, cameraState, restoreCamera,
+    add: schedule, remove, restyle, recolorMarkers, setImagery, setView, fitElevatedTrack, cameraView, cameraState, restoreCamera,
     zoomBy,
     destroy: function() {
       disposed = true;
