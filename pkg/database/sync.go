@@ -191,7 +191,7 @@ func (db *Database) replaceTrackLayers(ctx context.Context, track, publicID stri
 		if err := db.InsertMarkersBulk(ctx, nil, layers, db.Driver, 1000, nil, WorkloadArchive); err != nil {
 			return err
 		}
-		if len(orbital) > 0 {
+		if orbital != nil {
 			if err := db.saveEnvironmentGroups(ctx, orbitProjection(track, publicID)...); err != nil {
 				return err
 			}
@@ -220,7 +220,7 @@ func (db *Database) replaceTrackLayers(ctx context.Context, track, publicID stri
 		if count != int64(len(previous)) || last != expectedLast {
 			return fmt.Errorf("track %s changed during layer preparation", track)
 		}
-		if len(orbital) > 0 {
+		if orbital != nil {
 			if err := db.updateOrbitRows(run, tx, track, orbital); err != nil {
 				return err
 			}

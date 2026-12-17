@@ -71,6 +71,7 @@ import (
 	"github.com/matveynator/chicha-isotope-map/pkg/profiler"
 	"github.com/matveynator/chicha-isotope-map/pkg/qrlogoext"
 	"github.com/matveynator/chicha-isotope-map/pkg/radeximport"
+	"github.com/matveynator/chicha-isotope-map/pkg/radlabimport"
 	safecastrealtime "github.com/matveynator/chicha-isotope-map/pkg/safecast-realtime"
 	"github.com/matveynator/chicha-isotope-map/pkg/safecastimport"
 	"github.com/matveynator/chicha-isotope-map/pkg/setupwizard"
@@ -143,7 +144,7 @@ var safecastRealtimeEnabled = flag.Bool("safecast-realtime", false, "Enable poll
 
 // Keep the default UI toggle explicit so operators can expose realtime data without auto-enabling it.
 var safecastRealtimeDefault = flag.Bool("safecast-realtime-default", false, "Show Safecast realtime markers by default when realtime polling is enabled")
-var importSourcesFlag = flag.String("import", "", "Enable importers: safecast, atomfast, safecast,atomfast, or all")
+var importSourcesFlag = flag.String("import", "", "Enable importers: safecast, atomfast, iss, a comma-separated list, or all")
 var jsonArchivePathFlag = flag.String("json-archive-path", "", "Filesystem destination for the generated JSON archive tgz bundle")
 var jsonArchiveFrequencyFlag = flag.String("json-archive-frequency", "weekly", "How often to rebuild the JSON archive: daily, weekly, monthly, or yearly")
 var importTGZURLFlag = flag.String("import-tgz-url", "", "Download and import a remote .tgz of exported JSON files, log progress, and exit once finished. Example: https://pelora.org/api/json/weekly.tgz")
@@ -506,6 +507,7 @@ func cliUsageSectionTitle(sectionKey string) string {
 // importSelection captures which background importers should run based on the
 // CLI flag so startup wiring stays explicit and testable.
 type importSelection struct {
+	ISS      bool
 	AtomFast bool
 	Safecast bool
 }
@@ -521,11 +523,14 @@ func parseImportSelection(raw string) importSelection {
 	if clean == "all" {
 		selection.AtomFast = true
 		selection.Safecast = true
+		selection.ISS = true
 		return selection
 	}
 	for _, part := range strings.Split(clean, ",") {
 		item := strings.TrimSpace(part)
 		switch item {
+		case "iss":
+			selection.ISS = true
 		case "atomfast":
 			selection.AtomFast = true
 		case "safecast":
@@ -779,6 +784,7 @@ func startImportStatusTracker() {
 			"TGZ":      "idle",
 			"Safecast": "idle",
 			"AtomFast": "idle",
+			"ISS":      "idle",
 		}
 		for {
 			select {
@@ -790,7 +796,7 @@ func startImportStatusTracker() {
 				}
 				statusBySource[source] = text
 			case replyCh := <-importStatusReadCh:
-				replyCh <- fmt.Sprintf("TGZ: %s · Safecast: %s · AtomFast: %s", statusBySource["TGZ"], statusBySource["Safecast"], statusBySource["AtomFast"])
+				replyCh <- fmt.Sprintf("TGZ: %s · Safecast: %s · AtomFast: %s · ISS: %s", statusBySource["TGZ"], statusBySource["Safecast"], statusBySource["AtomFast"], statusBySource["ISS"])
 			}
 		}
 	}()
@@ -809,13 +815,13 @@ func readImportStatusLine() string {
 	select {
 	case importStatusReadCh <- replyCh:
 	case <-time.After(100 * time.Millisecond):
-		return "TGZ: unknown · Safecast: unknown · AtomFast: unknown"
+		return "TGZ: unknown · Safecast: unknown · AtomFast: unknown · ISS: unknown"
 	}
 	select {
 	case summary := <-replyCh:
 		return summary
 	case <-time.After(100 * time.Millisecond):
-		return "TGZ: unknown · Safecast: unknown · AtomFast: unknown"
+		return "TGZ: unknown · Safecast: unknown · AtomFast: unknown · ISS: unknown"
 	}
 }
 
@@ -4208,12 +4214,16 @@ func repairOrbitLayers(ctx context.Context, store *database.Database, track stri
 		applyOriginalMetadata(&updated[index])
 	}
 	orbit.Calculate(updated)
-	existing := make([]database.Marker, 0, len(originals))
+	previousByID := make(map[int64]int, len(originals))
+	for index, marker := range originals {
+		previousByID[marker.ID] = index
+	}
+	existing := make([]database.Marker, 0)
 	added := make([]database.Marker, 0, len(missing))
 	for _, marker := range updated {
 		if marker.ID == 0 {
 			added = append(added, marker)
-		} else {
+		} else if index, found := previousByID[marker.ID]; !found || !sameOrbitalMeasurement(originals[index], marker) {
 			existing = append(existing, marker)
 		}
 	}
@@ -4239,7 +4249,7 @@ func repairOrbitLayers(ctx context.Context, store *database.Database, track stri
 			publicID = candidate
 		}
 	}
-	if len(added) == 0 && publicID == reference.PublicID && sameOrbitalMeasurements(originals, existing) {
+	if len(added) == 0 && publicID == reference.PublicID && len(existing) == 0 {
 		current, err := store.OrbitCalculationCurrent(ctx, track)
 		if err != nil {
 			return err
@@ -4256,14 +4266,12 @@ func repairOrbitLayers(ctx context.Context, store *database.Database, track stri
 	return store.ReplaceOrbitLayers(ctx, track, publicID, originals, existing, added, layers)
 }
 
-func sameOrbitalMeasurements(previous, current []database.Marker) bool {
-	return slices.EqualFunc(previous, current, func(before, after database.Marker) bool {
-		beforeArchive := environment.Value(before.Environmental).Archived
-		afterArchive := environment.Value(after.Environmental).Archived
-		before.Environmental, after.Environmental = nil, nil
-		before.DoseRateValid, after.DoseRateValid = false, false
-		return reflect.DeepEqual(before, after) && reflect.DeepEqual(beforeArchive, afterArchive)
-	})
+func sameOrbitalMeasurement(before, after database.Marker) bool {
+	beforeArchive := environment.Value(before.Environmental).Archived
+	afterArchive := environment.Value(after.Environmental).Archived
+	before.Environmental, after.Environmental = nil, nil
+	before.DoseRateValid, after.DoseRateValid = false, false
+	return reflect.DeepEqual(before, after) && reflect.DeepEqual(beforeArchive, afterArchive)
 }
 
 // processTrackExportReader centralises the decoding and duplicate detection shared by
@@ -5290,6 +5298,309 @@ func processAndStoreMarkersWithContextOptions(
 		}
 	}
 	return bbox, trackID, nil
+}
+
+// =====================
+// NASA RadLab archive
+// =====================
+
+const (
+	radLabProgressKind = "radlab-progress"
+	radLabDigestKind   = "radlab-window-digest"
+	radLabTrackKind    = "radlab-month-track"
+)
+
+type radLabProgress struct {
+	Backfill time.Time
+	Revisit  time.Time
+}
+
+func startRadLabImport(stop <-chan struct{}, store *database.Database, client *http.Client) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// The importer session owns its checkpoint. The adapter interrupts
+		// outstanding HTTP and SQL requests when the session closes.
+		boundary, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go cancelOnSessionClose(stop, done, cancel)
+		for boundary.Err() == nil {
+			setImportStatus("ISS", "refresh")
+			if err := runRadLabImport(boundary, store, client); err != nil {
+				if boundary.Err() != nil {
+					return
+				}
+				log.Printf("ISS import: %v", err)
+				setImportStatus("ISS", "retry")
+			}
+			select {
+			case <-stop:
+				return
+			case <-time.After(archivePollInterval):
+			}
+		}
+	}()
+	return done
+}
+
+func radLabMonth(stamp time.Time) time.Time {
+	return time.Date(stamp.Year(), stamp.Month(), 1, 0, 0, 0, 0, time.UTC)
+}
+
+func runRadLabImport(boundary context.Context, store *database.Database, client *http.Client) error {
+	// Start at the launch month of the first ISS module, allowing older
+	// observations to appear in RadLab releases without a code change.
+	firstMonth := time.Date(1998, time.November, 1, 0, 0, 0, 0, time.UTC)
+	records, err := store.EnvironmentRecords(boundary, radLabProgressKind, []string{""}, database.WorkloadArchive)
+	if err != nil {
+		return err
+	}
+	var progress radLabProgress
+	if saved := records[""]; len(saved) != 0 {
+		if err := json.Unmarshal(saved, &progress); err != nil {
+			return err
+		}
+	}
+
+	var nextRefresh time.Time
+	revisited := false
+	for {
+		now := time.Now().UTC()
+		month := radLabMonth(now)
+		if !now.Before(nextRefresh) {
+			tomorrow := now.Truncate(24*time.Hour).AddDate(0, 0, 1)
+			recent := tomorrow.AddDate(0, 0, -7)
+			for from := recent; from.Before(tomorrow); {
+				until := radLabMonth(from).AddDate(0, 1, 0)
+				if until.After(tomorrow) {
+					until = tomorrow
+				}
+				key := "recent-" + radLabMonth(from).Format("2006-01")
+				if err := syncRadLabWindow(boundary, store, client, key, from, until); err != nil {
+					return err
+				}
+				from = until
+			}
+			nextRefresh = now.Add(archivePollInterval)
+		}
+
+		// During the first import, give older months a turn between refreshes.
+		// Afterwards revisit one historical month per poll for late releases.
+		if progress.Backfill.IsZero() {
+			progress.Backfill = month
+		}
+		target := progress.Backfill
+		backfill := !target.Before(firstMonth)
+		if !backfill {
+			if revisited {
+				setImportStatus("ISS", "idle")
+				return nil
+			}
+			target = progress.Revisit
+			if target.Before(firstMonth) {
+				target = month
+			}
+			revisited = true
+		}
+
+		until := target.AddDate(0, 1, 0)
+		tomorrow := now.Truncate(24*time.Hour).AddDate(0, 0, 1)
+		if until.After(tomorrow) {
+			until = tomorrow
+		}
+		if err := syncRadLabWindow(boundary, store, client, target.Format("2006-01"), target, until); err != nil {
+			return err
+		}
+		if backfill {
+			progress.Backfill = target.AddDate(0, -1, 0)
+		} else {
+			progress.Revisit = target.AddDate(0, -1, 0)
+		}
+		if err := store.SaveEnvironmentRecords(boundary, radLabProgressKind, []database.EnvironmentRecord{{Key: "", Payload: progress}}); err != nil {
+			return err
+		}
+	}
+}
+
+func syncRadLabWindow(boundary context.Context, store *database.Database, client *http.Client, key string, from, until time.Time) error {
+	digest := sha256.New()
+	_, _ = fmt.Fprint(digest, from.Unix(), ":", until.Unix())
+	samples := make(map[radlabimport.Dataset][]radlabimport.Sample)
+	unmapped := 0
+	for start := from; start.Before(until); {
+		end := start.AddDate(0, 0, 7)
+		if end.After(until) {
+			end = until
+		}
+		batch, err := radlabimport.Fetch(boundary, client, start, end)
+		if err != nil {
+			return fmt.Errorf("%s to %s: %w", start.Format(time.DateOnly), end.Format(time.DateOnly), err)
+		}
+		_, _ = digest.Write(batch.Digest[:])
+		unmapped += batch.Unmapped
+		for dataset, observations := range batch.Datasets {
+			samples[dataset] = append(samples[dataset], observations...)
+		}
+		start = end
+	}
+	revision := fmt.Sprintf("%x", digest.Sum(nil))
+	saved, err := store.EnvironmentRecords(boundary, radLabDigestKind, []string{key}, database.WorkloadArchive)
+	if err != nil {
+		return err
+	}
+	if string(saved[key]) == strconv.Quote(revision) {
+		return nil
+	}
+	if len(samples) > 0 {
+		if err := storeRadLabWindow(boundary, store, radLabMonth(from), from, until, samples); err != nil {
+			return err
+		}
+	}
+	if len(samples) > 0 || unmapped > 0 {
+		log.Printf("ISS import %s through %s (exclusive): %d datasets with map points, %d observations without usable coordinates or dose",
+			from.Format(time.DateOnly), until.Format(time.DateOnly), len(samples), unmapped)
+	}
+	return store.SaveEnvironmentRecords(boundary, radLabDigestKind, []database.EnvironmentRecord{{Key: key, Payload: revision}})
+}
+
+func storeRadLabWindow(boundary context.Context, store *database.Database, month, from, until time.Time, samples map[radlabimport.Dataset][]radlabimport.Sample) error {
+	// A RadLab dataset has one position and set of measurement fields per instant.
+	// Keep the first occurrence of identical rows and surface conflicting rows.
+	pending := make(map[radlabimport.Dataset]map[int64]radlabimport.Sample, len(samples))
+	monthlyTracks := make(map[string]bool, len(samples))
+	for dataset, observations := range samples {
+		byInstant := make(map[int64]radlabimport.Sample, len(observations))
+		for _, sample := range observations {
+			if previous, found := byInstant[sample.Millis]; found && previous != sample {
+				return fmt.Errorf("conflicting RadLab observations for %s at %s", dataset.Instrument, time.UnixMilli(sample.Millis).UTC())
+			}
+			byInstant[sample.Millis] = sample
+		}
+		pending[dataset] = byInstant
+		monthlyTracks[dataset.TrackID(month)] = true
+	}
+
+	legacy, err := store.RadLabLegacyTracks(boundary, from.Unix(), until.Unix())
+	if err != nil {
+		return err
+	}
+	for _, track := range legacy {
+		if monthlyTracks[track] {
+			continue
+		}
+		previous, err := loadRawMarkersForZoomRebuild(boundary, store, store.Driver, track)
+		if err != nil {
+			return err
+		}
+		if err := loadOrbitalSourceMetadata(boundary, store, previous); err != nil {
+			return err
+		}
+		dataset := radLabStoredDataset(track, previous)
+		if len(pending[dataset]) == 0 {
+			continue
+		}
+		if err := mergeRadLabTrack(boundary, store, track, month, dataset, previous, pending[dataset], false); err != nil {
+			return err
+		}
+	}
+	for dataset, observations := range pending {
+		if len(observations) == 0 {
+			continue
+		}
+		track := dataset.TrackID(month)
+		previous, err := loadRawMarkersForZoomRebuild(boundary, store, store.Driver, track)
+		if err != nil {
+			return err
+		}
+		if len(previous) > 0 && radLabStoredDataset(track, previous) != dataset {
+			return fmt.Errorf("RadLab monthly ID %s is already in use", track)
+		}
+		if err := mergeRadLabTrack(boundary, store, track, month, dataset, previous, observations, true); err != nil {
+			return err
+		}
+		if err := store.SaveEnvironmentRecords(boundary, radLabTrackKind, []database.EnvironmentRecord{{Key: track, Payload: dataset}}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func radLabStoredDataset(track string, markers []database.Marker) radlabimport.Dataset {
+	for _, marker := range markers {
+		if orbit.IsRadLabISS(marker.Original) {
+			fields := marker.Original.Provenance
+			return radlabimport.Dataset{Instrument: fields["instrument_id"], Module: radlabimport.NormalizeModule(fields["module"])}
+		}
+	}
+	if orbit.Confirmed(track, markers) {
+		switch orbit.DetectorPrefix(markers) {
+		case "iss / dostel1 / columbus":
+			return radlabimport.Dataset{Instrument: "DosTel1", Module: "Columbus"}
+		case "iss / dostel2 / columbus":
+			return radlabimport.Dataset{Instrument: "DosTel2", Module: "Columbus"}
+		case "iss / lidal / columbus":
+			return radlabimport.Dataset{Instrument: "Lidal", Module: "Columbus"}
+		}
+	}
+	return radlabimport.Dataset{}
+}
+
+func mergeRadLabTrack(boundary context.Context, store *database.Database, track string, month time.Time, dataset radlabimport.Dataset,
+	previous []database.Marker, observations map[int64]radlabimport.Sample, monthly bool) error {
+	var replacement []database.Marker
+	makeMarker := dataset.MonthMarkers(month, track)
+	for index, marker := range previous {
+		stamp := marker.Date * 1000
+		if marker.Original != nil && marker.Original.TimestampMillis != nil {
+			stamp = *marker.Original.TimestampMillis
+		}
+		sample, found := observations[stamp]
+		if !found {
+			continue
+		}
+		incoming := makeMarker(sample)
+		incoming.ID = marker.ID
+		if marker.Original != nil {
+			if description := marker.Original.Provenance["instrument_description"]; description != "" {
+				incoming.Original.Provenance["instrument_description"] = description
+			}
+			if marker.Original.OrbitalSourceMethod == "source-measured" {
+				incoming.Original.OrbitalSourceMethod = marker.Original.OrbitalSourceMethod
+				incoming.Original.OrbitalSourceSpeed = marker.Original.OrbitalSourceSpeed
+			}
+		}
+		if marker.Original == nil || marker.Lat != incoming.Lat || marker.Lon != incoming.Lon || marker.DoseRate != incoming.DoseRate ||
+			!reflect.DeepEqual(marker.Original.Provenance, incoming.Original.Provenance) {
+			if replacement == nil {
+				replacement = slices.Clone(previous)
+			}
+			replacement[index] = incoming
+		}
+		delete(observations, stamp)
+	}
+
+	var added []database.Marker
+	if monthly {
+		added = make([]database.Marker, 0, len(observations))
+		for _, sample := range observations {
+			added = append(added, makeMarker(sample))
+		}
+	}
+	if replacement == nil && len(added) == 0 {
+		repair, err := store.TrackLayersNeedRepair(boundary, track)
+		if err != nil || !repair {
+			return err
+		}
+	}
+	if len(previous) == 0 {
+		if err := store.EnsureTrackPresence(boundary, track, store.Driver); err != nil {
+			return err
+		}
+	}
+	if replacement == nil {
+		replacement = previous
+	}
+	return repairOrbitLayers(boundary, store, track, previous, replacement, added)
 }
 
 // =====================
@@ -11436,6 +11747,10 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 	}
 	if importers.Safecast {
 		importWorkers = append(importWorkers, startArchiveFeed(importStop, safecastFeed(db, safecastClient)))
+	}
+	if importers.ISS {
+		radlabHTTP, radlabHTTPDone := importhttp.NewClient(importStop, 2*time.Second)
+		importWorkers = append(importWorkers, radlabHTTPDone, startRadLabImport(importStop, db, radlabHTTP))
 	}
 	defer func() {
 		close(importStop)
