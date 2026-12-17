@@ -6216,6 +6216,8 @@ func uploadLocalFiles(ctx context.Context, filePaths []string, emitProgress func
 			bbox, trackID, err = processAtomArchiveFile(openedFile, trackID, db, *dbType)
 		case ".rctrk":
 			bbox, trackID, err = processRCTRKFile(openedFile, trackID, db, *dbType)
+		case ".zrctrk":
+			bbox, trackID, err = processZRCTRKFile(openedFile, trackID, db, *dbType)
 		case ".xml":
 			var linked bool
 			linkedDetails := map[string]any{}
@@ -6763,6 +6765,8 @@ func uploadHandler(w http.ResponseWriter, r *http.Request) {
 			bbox, trackID, err = processAtomArchiveFile(f, trackID, db, *dbType)
 		case ".rctrk":
 			bbox, trackID, err = processRCTRKFile(f, trackID, db, *dbType)
+		case ".zrctrk":
+			bbox, trackID, err = processZRCTRKFile(f, trackID, db, *dbType)
 		case ".xml":
 			var linked bool
 			linkedDetails := map[string]any{}
