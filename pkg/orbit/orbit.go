@@ -30,8 +30,12 @@ func IsRadLabISS(original *environment.Original) bool {
 		source.Path == "/radlab/api/" && source.Query().Get("spacecraft") == "ISS"
 }
 
+func IsLegacyTrack(track string) bool {
+	return strings.HasPrefix(track, "ISS_") && legacyISS.MatchString(track)
+}
+
 func Confirmed(track string, markers []database.Marker) bool {
-	legacy := legacyISS.MatchString(track)
+	legacy := IsLegacyTrack(track)
 	var plausible int
 	for _, marker := range markers {
 		if marker.Transport == database.OrbitTransport {

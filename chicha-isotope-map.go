@@ -1901,7 +1901,10 @@ func calculateSpeedForMarkers(markers []database.Marker) []database.Marker {
 		orbit.Calculate(markers)
 		return markers
 	}
+	return calculateTerrestrialSpeed(markers)
+}
 
+func calculateTerrestrialSpeed(markers []database.Marker) []database.Marker {
 	// 1) Chronological order to keep Δt positive and stable.
 	sort.Slice(markers, func(i, j int) bool { return markers[i].Date < markers[j].Date })
 
@@ -4947,8 +4950,12 @@ func processAndStoreMarkersWithContextOptions(
 		markers[i].TrackID = trackID
 	}
 
+	orbitalCandidate := orbit.IsLegacyTrack(trackID)
 	for index := range markers {
-		applyOriginalMetadata(&markers[index])
+		marker := &markers[index]
+		applyOriginalMetadata(marker)
+		orbitalCandidate = orbitalCandidate || marker.Transport == database.OrbitTransport ||
+			(marker.Original != nil && marker.Original.Format == "nasa-radlab-csv")
 	}
 
 	// ── step 3: light filters ───────────────────────────────────────
@@ -4967,7 +4974,11 @@ func processAndStoreMarkersWithContextOptions(
 	}
 
 	// ── step 4: speed calculation (pure Go) ─────────────────────────
-	markers = calculateSpeedForMarkers(markers)
+	if orbitalCandidate {
+		markers = calculateSpeedForMarkers(markers)
+	} else {
+		markers = calculateTerrestrialSpeed(markers)
+	}
 	orbital := markers[0].Transport == database.OrbitTransport
 	if !orbital && len(archiveSpeeds) != 0 && len(archiveSpeeds[0]) != 0 {
 		for index, marker := range markers {
@@ -7496,15 +7507,19 @@ func mapHandler(w http.ResponseWriter, r *http.Request) {
 
 	var orbitalRevision string
 	if db != nil {
-		track := ""
-		if path, ok := strings.CutPrefix(r.URL.Path, "/trackid/"); ok {
-			track, _, _ = strings.Cut(path, "/")
+		path, trackView := strings.CutPrefix(r.URL.Path, "/trackid/")
+		// Revision-aware map streams already validate cached viewport coverage.
+		if trackView || db.Driver == "clickhouse" {
+			track, _, _ := strings.Cut(path, "/")
+			if !trackView {
+				track = ""
+			}
+			revision, err := db.OrbitRevision(r.Context(), track)
+			if err != nil {
+				log.Printf("map orbital revision: %v", err)
+			}
+			orbitalRevision = revision
 		}
-		revision, err := db.OrbitRevision(r.Context(), track)
-		if err != nil {
-			log.Printf("map orbital revision: %v", err)
-		}
-		orbitalRevision = revision
 	}
 	data := struct {
 		OrbitalRevision     string

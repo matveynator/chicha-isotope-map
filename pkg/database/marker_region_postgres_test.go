@@ -135,7 +135,7 @@ func TestPostgresMarkerRegionExplain(t *testing.T) {
 	for _, cursor := range []int{0, 5000, 9700} {
 		for _, size := range []int{32, 256, 512, 1024, 2048, 4096} {
 			page := fmt.Sprintf("SELECT * FROM markers WHERE zoom=4 AND lat BETWEEN -2 AND 2 AND lon BETWEEN -2 AND 2 AND (date,id) > (%d,0) ORDER BY date,id LIMIT %d", cursor, size)
-			for variant, query := range []string{page, rankMarkerPage(page, 4)} {
+			for variant, query := range []string{page, rankMarkerPage(page, 4, false)} {
 				var plan []byte
 				if err := tx.QueryRowContext(t.Context(), "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+query).Scan(&plan); err != nil {
 					t.Fatal(err)

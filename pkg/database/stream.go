@@ -65,7 +65,12 @@ func appendMarkerSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []
 		return
 	}
 	if aircraft[0] == AircraftOrbit {
-		sb.WriteString(" AND (transport='orbit'")
+		if wide {
+			// A world viewport can start from the published orbital track IDs.
+			sb.WriteString(" AND (trackID IN (SELECT record_key FROM environment_records WHERE kind='orbit-revision-v1' AND record_key<>'')")
+		} else {
+			sb.WriteString(" AND (transport='orbit'")
+		}
 		if len(ranges) > 0 {
 			sb.WriteString(" OR (1=1")
 			appendMarkerSpeedFilter(sb, args, ranges, dbType, []AircraftSelection{AircraftExclude}, wide)
