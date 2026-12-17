@@ -428,7 +428,7 @@ try {
   })()`), 'Short-link button should be visible before any preview');
   assert(await run(`(() => {
     const selectors = ['.leaflet-control-zoom', '.speed-filter-control'];
-    const rightSelectors = ['.upload-btn', '#locateButton', '.leaflet-control-layers-toggle', '#mapViewModeButton', '#qrButton', '#shortLinkDisplay'];
+    const rightSelectors = ['.upload-btn', '#locateButton', '.map-base-layer-control', '#mapViewModeButton', '#qrButton', '#shortLinkDisplay'];
     const bounds = list => list.map(selector => document.querySelector(selector).getBoundingClientRect());
     const left = bounds(selectors), right = bounds(rightSelectors);
     const ordered = column => column.every((rect, i) => i === 0 || column[i - 1].bottom <= rect.top + 1);
@@ -443,6 +443,19 @@ try {
         return node.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
       });
   })()`), 'Desktop controls should form two ordered, clickable columns');
+  assert(await run(`(() => {
+    const layer = document.querySelector('.map-base-layer-control');
+    const toggle = layer.querySelector('.leaflet-control-layers-toggle');
+    const locate = document.querySelector('#locateButton');
+    const reference = locate.getBoundingClientRect();
+    const bounds = layer.getBoundingClientRect();
+    const icon = locate.querySelector('img').getBoundingClientRect();
+    return Math.abs(bounds.width - reference.width) <= 1 &&
+      Math.abs(bounds.height - reference.height) <= 1 &&
+      getComputedStyle(layer).padding === '0px' &&
+      getComputedStyle(layer).borderRadius === getComputedStyle(locate).borderRadius &&
+      getComputedStyle(toggle).backgroundSize === icon.width + 'px ' + icon.height + 'px';
+  })()`), 'Base map switch must match the circle and icon size of other desktop controls');
   // Simulate a ready preview without contacting the short-link service.
   await run(`(() => {
     const link = document.querySelector('#shortLinkDisplay');

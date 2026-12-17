@@ -3032,26 +3032,42 @@ body, html {
             box-sizing: border-box;
           }
 
-          .leaflet-top.leaflet-right > .map-base-layer-control {
+          /* Match the specificity of the legacy Leaflet layer rules so the
+             desktop switch uses the same dimensions as the other buttons. */
+          .leaflet-top.leaflet-right > .leaflet-control-layers.map-base-layer-control {
             position: absolute;
             right: var(--map-right-stack-right);
             top: var(--map-desktop-layer-stack-top);
             margin: 0;
             box-sizing: border-box;
+            display: grid;
+            place-items: center;
             width: var(--map-ui-icon-size);
             height: var(--map-ui-icon-size);
+            min-width: var(--map-ui-icon-size);
+            min-height: var(--map-ui-icon-size);
+            max-width: var(--map-ui-icon-size);
+            max-height: var(--map-ui-icon-size);
             padding: 0;
+            border: 1px solid var(--map-ui-border);
             border-radius: 50%;
+            background: var(--map-ui-surface);
             box-shadow: var(--map-ui-shadow);
           }
 
-          .leaflet-top.leaflet-right > .map-base-layer-control .leaflet-control-layers-toggle {
+          .leaflet-top.leaflet-right > .leaflet-control-layers.map-base-layer-control .leaflet-control-layers-toggle {
+            box-sizing: border-box;
             width: 100%;
             height: 100%;
+            min-width: 0;
+            min-height: 0;
+            margin: 0;
+            padding: 0;
             border-radius: 50%;
+            background-size: 24px 24px !important;
           }
 
-          :root[data-track-view='true'] .leaflet-top.leaflet-right > .map-base-layer-control {
+          :root[data-track-view='true'] .leaflet-top.leaflet-right > .leaflet-control-layers.map-base-layer-control {
             border-radius: 50%;
           }
 
@@ -3115,7 +3131,7 @@ body, html {
           .download-track-btn,
           :root[data-track-view='true'] .track-view-actions .back-to-all-btn,
           :root[data-track-view='true'] .track-view-actions .slider-play-btn,
-          .leaflet-top.leaflet-right > .map-base-layer-control,
+          .leaflet-top.leaflet-right > .leaflet-control-layers.map-base-layer-control,
           .leaflet-top.leaflet-left > .speed-filter-control .speed-filter-row {
             transform: translateY(0) scale(1);
             transition: background 140ms ease, border-color 140ms ease, box-shadow 140ms ease, transform 90ms ease, opacity 140ms ease;
@@ -3137,8 +3153,8 @@ body, html {
           :root[data-track-view='true'] .track-view-actions .back-to-all-btn:focus-visible,
           :root[data-track-view='true'] .track-view-actions .slider-play-btn:hover,
           :root[data-track-view='true'] .track-view-actions .slider-play-btn:focus-visible,
-          .leaflet-top.leaflet-right > .map-base-layer-control:hover,
-          .leaflet-top.leaflet-right > .map-base-layer-control:focus-within,
+          .leaflet-top.leaflet-right > .leaflet-control-layers.map-base-layer-control:hover,
+          .leaflet-top.leaflet-right > .leaflet-control-layers.map-base-layer-control:focus-within,
           .leaflet-top.leaflet-left > .speed-filter-control .speed-filter-row:hover,
           .leaflet-top.leaflet-left > .speed-filter-control .speed-filter-row:focus-within {
             border-color: var(--map-ui-accent-strong);
@@ -3154,7 +3170,7 @@ body, html {
           .download-track-btn:active,
           :root[data-track-view='true'] .track-view-actions .back-to-all-btn:active,
           :root[data-track-view='true'] .track-view-actions .slider-play-btn:active,
-          .leaflet-top.leaflet-right > .map-base-layer-control:active,
+          .leaflet-top.leaflet-right > .leaflet-control-layers.map-base-layer-control:active,
           .leaflet-top.leaflet-left > .speed-filter-control .speed-filter-row:active {
             transform: translateY(1px) scale(0.94);
             box-shadow: 0 0 0 2px var(--map-ui-accent-soft), 0 3px 10px rgba(0, 0, 0, 0.28);
