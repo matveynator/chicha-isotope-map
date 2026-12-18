@@ -8,6 +8,11 @@ import (
 	"github.com/matveynator/chicha-isotope-map/pkg/environment"
 )
 
+const UnknownDeviceName = "Unknown"
+
+// The old HTML importer could store a CSS fragment as a device name.
+const LegacyInvalidDeviceName = "before {"
+
 // AtomCloud sends parallel columns. Optional measurements may be absent or null.
 type trackPoints struct {
 	Timestamp            []*int64   `json:"t"`
@@ -49,7 +54,7 @@ func (points trackPoints) markers(deviceName string) ([]database.Marker, error) 
 		}
 	}
 	if deviceName == "" {
-		deviceName = "AtomFast"
+		deviceName = UnknownDeviceName
 	}
 	markers := make([]database.Marker, 0, count)
 	for index, timestamp := range points.Timestamp {
@@ -72,6 +77,9 @@ func (points trackPoints) markers(deviceName string) ([]database.Marker, error) 
 		if telemetry := points.instrumentTelemetry(index); telemetry != nil {
 			marker.Detector = telemetry.DeviceModel
 			marker.Original.AtomCloud = telemetry
+			if deviceName == UnknownDeviceName && marker.Detector != "" {
+				marker.DeviceName = marker.Detector
+			}
 		}
 		if accuracy := optionalReading(points.Accuracy, index); accuracy != nil && *accuracy > 0 {
 			marker.Original.HorizontalError = accuracy

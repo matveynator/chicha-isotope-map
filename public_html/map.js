@@ -6093,7 +6093,9 @@ function isCzechRadLabel(detectorName) {
 
 function markerDetectorName(marker) {
   // Safecast is also an import source and can accompany a more specific CzechRad label.
-  return isCzechRadLabel(marker.detector) ? marker.detector : marker.deviceName || marker.detector || '';
+  if (isCzechRadLabel(marker.detector)) return marker.detector;
+  if (marker.deviceName === 'Unknown' && marker.detector) return marker.detector;
+  return marker.deviceName || marker.detector || '';
 }
 
 function renderDetectorName(detectorName, trackID, clickable) {
@@ -6123,13 +6125,14 @@ function radlabInstrumentURL(detectorName) {
 }
 
 function renderMarkerDetector(detectorName, trackID, clickable, labelKey, instrumentURL = '') {
-  const storeURL = instrumentURL ? '' : detectorStoreURL(detectorName, trackID);
-  const name = escapeHtml(detectorName || (storeURL ? 'AtomFast' : ''));
+  const unknownModel = detectorName === 'Unknown';
+  const storeURL = instrumentURL || unknownModel ? '' : detectorStoreURL(detectorName, trackID);
+  const name = escapeHtml(unknownModel ? translate('marker_detector_unknown') : detectorName || (storeURL ? 'AtomFast' : ''));
   if (!name) return '';
   const locale = currentAppLocale();
   const direction = /^(ar|fa|he|ps|ur)(?:-|$)/.test(locale) ? 'rtl' : 'ltr';
   const label = escapeHtml(translate(labelKey));
-  const detectorURL = instrumentURL || storeURL;
+  const detectorURL = unknownModel ? '' : instrumentURL || storeURL;
   const linkAttributes = clickable && detectorURL
     ? `href="${escapeHtml(detectorURL)}" target="_blank" rel="noopener noreferrer"`
     : '';

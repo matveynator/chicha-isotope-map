@@ -436,6 +436,17 @@ try {
   });
   await open('view=2d');
   assert(await run(`(() => {
+    const popup = document.createElement('div');
+    const markers = [{deviceName: 'Unknown'}, {deviceName: 'Unknown', detector: 'AtomSwift'}];
+    popup.innerHTML = markers.map(marker =>
+      renderMarkerDetector(markerDetectorName(marker), 'atomfast-78', true, 'live_marker_detector')
+    ).join('');
+    const [unknown, known] = popup.querySelectorAll('.marker-detector-row');
+    return unknown.querySelector('.marker-detector-name').textContent === translate('marker_detector_unknown') &&
+      !unknown.querySelector('a') && known.querySelector('.marker-detector-name').textContent === 'AtomSwift' &&
+      known.querySelector('.marker-detector-store') !== null;
+  })()`), 'Only a known AtomCloud detector should be linked to a model');
+  assert(await run(`(() => {
     const filters = Array.from(document.querySelectorAll('.speed-filter-control input'));
     const expected = window.safecastRealtimeEnabled ? ['sfLive', 'sfPed', 'sfCar', 'sfPlane', 'sfOrbit'] : ['sfPed', 'sfCar', 'sfPlane', 'sfOrbit'];
     return filters.map(input => input.id).join(',') === expected.join(',') &&

@@ -149,7 +149,19 @@ func (c *Client) FetchDeviceLabel(ctx context.Context, trackID string) (string, 
 	if details.ID <= 0 || "/tracks/"+strconv.FormatInt(details.ID, 10) != path {
 		return "", fmt.Errorf("AtomCloud returned the wrong track for %s", trackID)
 	}
-	return strings.Join(details.Devices, ", "), nil
+	var devices []string
+	for _, name := range details.Devices {
+		name = strings.TrimSpace(name)
+		switch strings.ToLower(name) {
+		case "", "unknown", LegacyInvalidDeviceName:
+			continue
+		}
+		devices = append(devices, name)
+	}
+	if len(devices) == 0 {
+		return UnknownDeviceName, nil
+	}
+	return strings.Join(devices, ", "), nil
 }
 
 func trackPath(trackID string) (string, error) {

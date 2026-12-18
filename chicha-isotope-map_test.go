@@ -1072,14 +1072,16 @@ func TestAtomFastRepairsPreviouslyImportedShortTrack(t *testing.T) {
 		t.Fatal(err)
 	}
 	boundary := t.Context()
-	oldPoint := database.Marker{TrackID: "existing-archive-track", Date: 1700000000, Lat: 45, Lon: 10, DoseRate: .4, Speed: 19}
+	oldPoint := database.Marker{TrackID: "existing-archive-track", Date: 1700000000, Lat: 45, Lon: 10, DoseRate: .4, Speed: 19, DeviceName: "before {"}
 	if err := store.InsertMarkersBulk(boundary, nil, []database.Marker{oldPoint}, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.EnsureImportHistory(boundary, "atomfast", "1", oldPoint.TrackID, "imported", "", store.Driver); err != nil {
 		t.Fatal(err)
 	}
-	newPoint := oldPoint
+	sourcePoint := oldPoint
+	sourcePoint.DeviceName = "Unknown"
+	newPoint := sourcePoint
 	newPoint.Date++
 	catalog := []archiveTrack{{ID: "1", Updated: time.Now(), ExpectedPoints: 3}}
 	downloads := 0
@@ -1087,7 +1089,7 @@ func TestAtomFastRepairsPreviouslyImportedShortTrack(t *testing.T) {
 		fetch: func(context.Context, int) ([]archiveTrack, error) { return catalog, nil },
 		load: func(context.Context, archiveTrack) ([]database.Marker, error) {
 			downloads++
-			return []database.Marker{oldPoint, newPoint}, nil // One catalog entry was invalid.
+			return []database.Marker{sourcePoint, newPoint}, nil // One catalog entry was invalid.
 		},
 		attach: func(context.Context, archiveTrack, string) error { return nil },
 	}
@@ -1100,6 +1102,31 @@ func TestAtomFastRepairsPreviouslyImportedShortTrack(t *testing.T) {
 	count, err := store.EnvironmentTrackMarkerCount(boundary, oldPoint.TrackID)
 	if err != nil || count != 2 || downloads != 1 {
 		t.Fatalf("raw points = %d, downloads = %d, error = %v", count, downloads, err)
+	}
+	if err := reconcileExistingTrack(boundary, store, oldPoint.TrackID, "atomfast:1", []database.Marker{sourcePoint, newPoint}, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	var invalidLabels, zoomLabels int
+	err = store.DB.QueryRowContext(boundary, `SELECT
+		SUM(CASE WHEN COALESCE(device_name, '') <> 'Unknown' THEN 1 ELSE 0 END),
+		SUM(CASE WHEN zoom > 0 THEN 1 ELSE 0 END)
+		FROM markers WHERE trackID = ?`, oldPoint.TrackID).Scan(&invalidLabels, &zoomLabels)
+	if err != nil || invalidLabels != 0 || zoomLabels == 0 {
+		t.Fatalf("invalid labels = %d, zoom labels = %d, error = %v", invalidLabels, zoomLabels, err)
+	}
+	handler := api.NewHandler(store, store.Driver, nil, nil, t.Logf, "")
+	defer handler.Cache.Close()
+	mux := http.NewServeMux()
+	handler.Register(mux)
+	response := httptest.NewRecorder()
+	mux.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/track/"+oldPoint.TrackID+".json", nil))
+	var exported struct {
+		DeviceName  string `json:"deviceName"`
+		MarkerCount int    `json:"markerCount"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &exported); err != nil || response.Code != http.StatusOK ||
+		exported.DeviceName != "Unknown" || exported.MarkerCount != 2 {
+		t.Fatalf("incorrect track export: status %d, track %+v, error %v", response.Code, exported, err)
 	}
 }
 
