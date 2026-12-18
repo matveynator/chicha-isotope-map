@@ -2,6 +2,7 @@ package enrichment
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -388,12 +389,12 @@ func TestTerrainCardReusesStoredHeightsOnRepeat(t *testing.T) {
 		}
 	}()
 	cfg := Config{DEM: requests, DEMModel: dem.SRTM90}
-	if _, clearance, err := saveLocalTerrain(stop, store, cfg, markers, 0, false, false); err != nil || clearance != 1 {
-		t.Fatalf("first terrain calculation: %d, %v", clearance, err)
+	if _, err := saveLocalTerrain(stop, store, cfg, markers, 0, false, false, nil); err != nil {
+		t.Fatalf("first terrain calculation: %v", err)
 	}
 	close(stop)
-	if _, clearance, err := saveLocalTerrain(stop, store, cfg, markers, 0, false, false); err != nil || clearance != 1 {
-		t.Fatalf("stored terrain was not reused: %d, %v", clearance, err)
+	if _, err := saveLocalTerrain(stop, store, cfg, markers, 0, false, false, nil); err != nil {
+		t.Fatalf("stored terrain was not reused: %v", err)
 	}
 	if err := store.LoadMarkerCards(boundary, markers); err != nil {
 		t.Fatal(err)
@@ -510,6 +511,14 @@ func TestTerrainRefreshReanalyzesStoredWeatherAfterTileArrives(t *testing.T) {
 		select {
 		case request := <-demRequests:
 			results := make([]dem.Elevation, len(request.Points))
+			results[0] = dem.Elevation{Metres: 370, Valid: true}
+			request.Reply <- dem.Result{Elevations: results, Err: dem.ErrDownloading}
+		case <-stop:
+			return
+		}
+		select {
+		case request := <-demRequests:
+			results := make([]dem.Elevation, len(request.Points))
 			for index := range results {
 				results[index] = dem.Elevation{Metres: 370, Valid: true}
 			}
@@ -531,11 +540,15 @@ func TestTerrainRefreshReanalyzesStoredWeatherAfterTileArrives(t *testing.T) {
 		t.Fatalf("classified before the tile arrived: %d, %v", len(airborne), err)
 	}
 
-	result := refreshLocalTrack(stop, store, cfg, track, 0, true)
-	if result.Err != nil || result.After == 0 {
+	result := refreshLocalTrack(stop, store, cfg, track, 0, true, nil)
+	if !errors.Is(result.Err, dem.ErrDownloading) || result.After != 0 {
+		t.Fatalf("incomplete tile lookup advanced the page: %+v", result)
+	}
+	result = refreshLocalTrack(stop, store, cfg, track, 0, true, nil)
+	if result.Err != nil || result.After == 0 || result.Terrain.Ground.Added.Count != len(markers) {
 		t.Fatalf("saved the terrain page: %+v", result)
 	}
-	result = refreshLocalTrack(stop, store, cfg, track, result.After, true)
+	result = refreshLocalTrack(stop, store, cfg, track, result.After, true, nil)
 	if result.Err != nil || !result.Complete {
 		t.Fatalf("finished the terrain job: %+v", result)
 	}

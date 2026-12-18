@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -77,8 +78,12 @@ func TestContinueRestoresSourcesFromCurrentSession(t *testing.T) {
 			return ArchiveProgress{Finished: true, SessionID: "previous"}, nil
 		},
 	}
-	if err := runner.Run(boundary.Done(), "continue", io.Discard); err != nil {
+	var syncLog strings.Builder
+	if err := runner.Run(boundary.Done(), "continue", &syncLog); err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(syncLog.String(), "статистика только по точкам после возобновления") {
+		t.Fatalf("log does not identify a resumed legacy checkpoint:\n%s", syncLog.String())
 	}
 	got := make(map[string]int64)
 	for len(pages) > 0 {

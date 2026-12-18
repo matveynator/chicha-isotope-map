@@ -3733,15 +3733,16 @@ func processTrackExportArchiveReader(
 
 // Original measurement recovery
 
-func recoverOriginalMeasurements(done <-chan struct{}, db *database.Database, trackID, source string, originals []database.Marker) (int, error) {
+func recoverOriginalMeasurements(done <-chan struct{}, db *database.Database, trackID, source string, originals []database.Marker, out io.Writer) (int, error) {
 	if trackID == "" {
 		return 0, fmt.Errorf("metadata recovery requires an existing track ID")
 	}
 	candidates := make(map[int64][]database.Marker)
+	report := out != nil || strings.HasPrefix(source, "safecast:") || strings.HasPrefix(source, "atomfast:")
 	var withAltitude int
 	for _, original := range originals {
 		if original.Original != nil {
-			if environment.UsableAltitude(*original.Original) {
+			if report && environment.UsableAltitude(*original.Original) {
 				withAltitude++
 			}
 			if original.Original.Speed == nil && database.AboveAircraftSpeed(original.Speed) {
@@ -3790,7 +3791,8 @@ func recoverOriginalMeasurements(done <-chan struct{}, db *database.Database, tr
 			}
 		}
 	}
-	var recovered, updatedAltitudes int
+	var recovered, updatedDatums int
+	var heights environment.HeightChanges
 	for start := 0; start < len(matches); start += 100 {
 		select {
 		case <-done:
@@ -3815,6 +3817,7 @@ func recoverOriginalMeasurements(done <-chan struct{}, db *database.Database, tr
 					return recovered, err
 				}
 			}
+			previous := original
 			before := environment.AltitudeForMarker(environment.Details{Original: &original}, nil)
 			if fillOriginal(&original, *sourceFor[marker.ID], source) {
 				updates = append(updates, database.EnvironmentRecord{Key: keys[index], Payload: original})
@@ -3828,6 +3831,19 @@ func recoverOriginalMeasurements(done <-chan struct{}, db *database.Database, tr
 					changedMarkers = append(changedMarkers, marker)
 				}
 			}
+			if report {
+				var oldHeight, newHeight *float64
+				if environment.UsableAltitude(previous) {
+					oldHeight = previous.Altitude
+				}
+				if environment.UsableAltitude(original) {
+					newHeight = original.Altitude
+				}
+				heights.Observe(oldHeight, newHeight)
+				if oldHeight != nil && newHeight != nil && previous.Datum != original.Datum {
+					updatedDatums++
+				}
+			}
 		}
 		if len(updates) != 0 {
 			if err := db.SaveRecoveredOriginals(context.Background(), trackID, updates, cards, changedMarkers); err != nil {
@@ -3835,11 +3851,20 @@ func recoverOriginalMeasurements(done <-chan struct{}, db *database.Database, tr
 			}
 		}
 		recovered += len(updates)
-		updatedAltitudes += len(cards)
 	}
-	if strings.HasPrefix(source, "safecast:") || strings.HasPrefix(source, "atomfast:") {
-		logT(trackID, "Sync", "%s: высоты в оригинале %d/%d, совпало точек %d, обновлено высот %d",
-			source, withAltitude, len(originals), len(matches), updatedAltitudes)
+	if report {
+		summary := fmt.Sprintf("%s: в оригинале высота у %d/%d точек, сопоставлено %d", source, withAltitude, len(originals), len(matches))
+		if len(matches) != 0 {
+			summary += ". Исходные высоты: " + tracksync.FormatHeightChanges(heights)
+		}
+		if updatedDatums != 0 {
+			summary += fmt.Sprintf(". Уточнена система отсчёта у %d точек", updatedDatums)
+		}
+		if out == nil {
+			logT(trackID, "Sync", "%s.", summary)
+		} else if _, err := fmt.Fprintf(out, "Трек %s — %s.\n", trackID, summary); err != nil {
+			return recovered, err
+		}
 	}
 	return recovered, nil
 }
@@ -4054,7 +4079,7 @@ func recoverMetadataFile(done <-chan struct{}, db *database.Database, trackID, p
 				return err
 			}
 			markers, _ := export.ToDatabaseMarkers(export.TrackID)
-			if _, err := recoverOriginalMeasurements(done, db, export.TrackID, name+"/"+filepath.Base(header.Name), markers); err != nil {
+			if _, err := recoverOriginalMeasurements(done, db, export.TrackID, name+"/"+filepath.Base(header.Name), markers, nil); err != nil {
 				return err
 			}
 		}
@@ -4070,15 +4095,15 @@ func recoverMetadataFile(done <-chan struct{}, db *database.Database, trackID, p
 	if err != nil {
 		return err
 	}
-	_, err = recoverOriginalMeasurements(done, db, trackID, name, markers)
+	_, err = recoverOriginalMeasurements(done, db, trackID, name, markers, nil)
 	return err
 }
 
 func recoverUpstream(db *database.Database, trackID string, safecastClient *safecastimport.Client, atomFastClient *atomfastimport.Client) error {
-	return syncUpstream(nil, db, trackID, safecastClient, atomFastClient)
+	return syncUpstream(nil, db, trackID, safecastClient, atomFastClient, nil)
 }
 
-func syncUpstream(stop <-chan struct{}, db *database.Database, trackID string, safecastClient *safecastimport.Client, atomFastClient *atomfastimport.Client) error {
+func syncUpstream(stop <-chan struct{}, db *database.Database, trackID string, safecastClient *safecastimport.Client, atomFastClient *atomfastimport.Client, out io.Writer) error {
 	boundary, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go cancelOnSessionClose(stop, boundary.Done(), cancel)
@@ -4097,10 +4122,15 @@ func syncUpstream(stop <-chan struct{}, db *database.Database, trackID string, s
 		if source.Source != "safecast" && source.Source != "atomfast" {
 			continue
 		}
-		if err := syncSource(boundary, db, trackID, source.Source, source.SourceID, safecastClient, atomFastClient); err != nil {
+		if err := syncSource(boundary, db, trackID, source.Source, source.SourceID, safecastClient, atomFastClient, out); err != nil {
 			var status *importhttp.StatusError
 			if errors.As(err, &status) && (status.Code == http.StatusNotFound || status.Code == http.StatusGone) {
-				logT(trackID, "Sync", "%s:%s is no longer available (%v)", source.Source, source.SourceID, err)
+				message := fmt.Sprintf("%s:%s: оригинал недоступен (%v).", source.Source, source.SourceID, err)
+				if out == nil {
+					logT(trackID, "Sync", "%s", message)
+				} else if _, err := fmt.Fprintf(out, "Трек %s — %s\n", trackID, message); err != nil {
+					return err
+				}
 				continue
 			}
 			return err
@@ -4166,12 +4196,12 @@ func updateSpaceEvidence(evidence *database.SpaceTrackEvidence, original environ
 	}
 }
 
-func syncSource(ctx context.Context, db *database.Database, track, source, sourceID string, safecastClient *safecastimport.Client, atomFastClient *atomfastimport.Client) error {
+func syncSource(ctx context.Context, db *database.Database, track, source, sourceID string, safecastClient *safecastimport.Client, atomFastClient *atomfastimport.Client, out io.Writer) error {
 	markers, err := loadSyncSource(ctx, source, sourceID, safecastClient, atomFastClient)
 	if err != nil {
 		return err
 	}
-	return reconcileExistingTrack(ctx, db, track, source+":"+sourceID, markers, false)
+	return reconcileExistingTrack(ctx, db, track, source+":"+sourceID, markers, false, out)
 }
 
 func loadSyncSource(ctx context.Context, source, sourceID string, safecastClient *safecastimport.Client, atomFastClient *atomfastimport.Client) ([]database.Marker, error) {
@@ -4229,18 +4259,18 @@ func linkSyncSource(ctx context.Context, store *database.Database, track, source
 	if matched != track {
 		return fmt.Errorf("замеры %s:%s не подтверждают связь с %s", source, sourceID, track)
 	}
-	if err := reconcileExistingTrack(ctx, store, track, source+":"+sourceID, points, true); err != nil {
+	if err := reconcileExistingTrack(ctx, store, track, source+":"+sourceID, points, true, nil); err != nil {
 		return err
 	}
 	return store.EnsureImportHistory(ctx, source, sourceID, track, "imported", "confirmed original log", store.Driver)
 }
 
-func reconcileExistingTrack(ctx context.Context, db *database.Database, track, source string, incoming []database.Marker, queueRefresh bool) error {
+func reconcileExistingTrack(ctx context.Context, db *database.Database, track, source string, incoming []database.Marker, queueRefresh bool, out io.Writer) error {
 	if orbit.Confirmed(track, incoming) {
 		return reconcileOrbitalTrack(ctx, db, track, incoming)
 	}
 
-	if _, err := recoverOriginalMeasurements(ctx.Done(), db, track, source, incoming); err != nil {
+	if _, err := recoverOriginalMeasurements(ctx.Done(), db, track, source, incoming, out); err != nil {
 		return err
 	}
 	previous, err := db.ArchiveMeasurementSpeeds(ctx, track)
@@ -4319,6 +4349,20 @@ func reconcileExistingTrack(ctx context.Context, db *database.Database, track, s
 		}
 		if err := db.ReplaceTrackLayers(ctx, track, originals, missing, precomputeMarkersForAllZoomLevels(all)); err != nil {
 			return err
+		}
+		if out != nil && len(missing) != 0 {
+			var heights environment.HeightChanges
+			for _, measurement := range missing {
+				var altitude *float64
+				if environment.UsableAltitude(environment.Value(measurement.Original)) {
+					altitude = measurement.Original.Altitude
+				}
+				heights.Observe(nil, altitude)
+			}
+			if _, err := fmt.Fprintf(out, "Трек %s — добавлено замеров %d. Исходные высоты: %s.\n",
+				track, len(missing), tracksync.FormatHeightChanges(heights)); err != nil {
+				return err
+			}
 		}
 	}
 	if queueRefresh {
@@ -4625,7 +4669,7 @@ func processTrackExportReader(
 			if err := reconcileOrbitalTrack(ctx, db, existing, markers); err != nil {
 				return bounds, existing, false, err
 			}
-		} else if err := reconcileExistingTrack(ctx, db, existing, "chicha-export", markers, true); err != nil {
+		} else if err := reconcileExistingTrack(ctx, db, existing, "chicha-export", markers, true, nil); err != nil {
 			return bounds, existing, false, err
 		}
 		if orbital && parsedTrackID != "" {
@@ -5386,7 +5430,7 @@ func processAndStoreMarkersWithContextOptions(
 			return bbox, trackID, err
 		} else if existing != "" {
 			logT(trackID, "Store", "⚠ detected existing trackID %s — reusing", existing)
-			return bbox, existing, reconcileExistingTrack(ctx, db, existing, "uploaded-original", markers, true)
+			return bbox, existing, reconcileExistingTrack(ctx, db, existing, "uploaded-original", markers, true, nil)
 		} else {
 			logT(trackID, "Store", "unique track, proceed with new trackID (%s)", trackID)
 		}
@@ -6353,7 +6397,7 @@ func (feed archiveFeed) store(boundary context.Context, track archiveTrack) erro
 		return err
 	}
 	if hasRaw {
-		err = reconcileExistingTrack(boundary, feed.db, storedID, identity, markers, true)
+		err = reconcileExistingTrack(boundary, feed.db, storedID, identity, markers, true, nil)
 	} else {
 		_, finalID, err = processAndStoreMarkersWithContextOptions(boundary, markers, storedID, feed.db, feed.db.Driver, false, database.WorkloadArchive, previousSpeeds)
 	}
@@ -11811,8 +11855,8 @@ func startLocalDEM(stop <-chan struct{}, config *enrichment.Config, geoid func(e
 }
 
 func newSyncRunner(store *database.Database, refresh chan<- enrichment.RefreshRequest, safecastClient *safecastimport.Client, atomClient *atomfastimport.Client, radlab chan<- radLabRequest) tracksync.Runner {
-	runner := tracksync.Runner{DB: store, Refresh: refresh, DEM: *demModel, Recover: func(stop <-chan struct{}, track string) error {
-		return syncUpstream(stop, store, track, safecastClient, atomClient)
+	runner := tracksync.Runner{DB: store, Refresh: refresh, DEM: *demModel, Recover: func(stop <-chan struct{}, track string, out io.Writer) error {
+		return syncUpstream(stop, store, track, safecastClient, atomClient, out)
 	}, RepairOrbit: func(ctx context.Context, track string) (bool, error) {
 		return repairStoredOrbit(ctx, store, track)
 	}, Link: func(ctx context.Context, track, source, id string) error {
