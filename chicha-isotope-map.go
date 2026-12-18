@@ -5758,7 +5758,7 @@ func syncRadLabArchive(boundary context.Context, store *database.Database, clien
 				case <-timer.C:
 				}
 			}
-			err := syncRadLabWindow(boundary, store, client, month, progress.Next, end)
+			err := syncRadLabWindow(boundary, store, client, month, progress.Next, end, out)
 			if err == nil {
 				break
 			}
@@ -5798,6 +5798,35 @@ func radLabRetryDelay(err error) time.Duration {
 	return 0
 }
 
+// A serialization failure aborts the transaction. Retry from durable state
+// while keeping the downloaded observations in the owner's current session.
+func retryRadLabStorage(stop <-chan struct{}, month string, out io.Writer, save func() error) error {
+	const maxAttempts = 5
+	for attempt := 1; ; attempt++ {
+		select {
+		case <-stop:
+			return context.Canceled
+		default:
+		}
+		err := save()
+		var failure interface{ SQLState() string }
+		if attempt == maxAttempts || !errors.As(err, &failure) || failure.SQLState() != "40001" {
+			return err
+		}
+		if _, err := fmt.Fprintf(out, "NASA RadLab %s: конфликт записи PostgreSQL (40001). Попытка %d/%d.\n",
+			month, attempt+1, maxAttempts); err != nil {
+			return err
+		}
+		timer := time.NewTimer(250 * time.Millisecond << (attempt - 1))
+		select {
+		case <-stop:
+			timer.Stop()
+			return context.Canceled
+		case <-timer.C:
+		}
+	}
+}
+
 func minTime(first, second time.Time) time.Time {
 	if first.Before(second) {
 		return first
@@ -5818,7 +5847,7 @@ func pollRadLab(boundary context.Context, store *database.Database, client *http
 	var refreshedPrevious bool
 	if !now.Before(progress.RecentAt) {
 		for current := month; !current.Before(month.AddDate(0, 0, -7)); current = current.AddDate(0, -1, 0) {
-			if err := syncRadLabWindow(boundary, store, client, current.Format("2006-01"), current, minTime(now, current.AddDate(0, 1, 0))); err != nil {
+			if err := syncRadLabWindow(boundary, store, client, current.Format("2006-01"), current, minTime(now, current.AddDate(0, 1, 0)), log.Writer()); err != nil {
 				return 0, err
 			}
 			refreshedPrevious = !current.Equal(month)
@@ -5830,7 +5859,7 @@ func pollRadLab(boundary context.Context, store *database.Database, client *http
 	}
 	target := progress.Next
 	if !refreshedPrevious || !target.Equal(month.AddDate(0, -1, 0)) {
-		if err := syncRadLabWindow(boundary, store, client, target.Format("2006-01"), target, minTime(now, target.AddDate(0, 1, 0))); err != nil {
+		if err := syncRadLabWindow(boundary, store, client, target.Format("2006-01"), target, minTime(now, target.AddDate(0, 1, 0)), log.Writer()); err != nil {
 			return 0, err
 		}
 	}
@@ -5846,7 +5875,7 @@ func pollRadLab(boundary context.Context, store *database.Database, client *http
 	return 0, nil
 }
 
-func syncRadLabWindow(boundary context.Context, store *database.Database, client *http.Client, key string, from, until time.Time) error {
+func syncRadLabWindow(boundary context.Context, store *database.Database, client *http.Client, key string, from, until time.Time, out io.Writer) error {
 	digest := sha256.New()
 	_, _ = fmt.Fprint(digest, from.Unix())
 	observations := make(map[radlabimport.Series][]radlabimport.Sample)
@@ -5866,6 +5895,13 @@ func syncRadLabWindow(boundary context.Context, store *database.Database, client
 		start = end
 	}
 	revision := fmt.Sprintf("%x", digest.Sum(nil))
+	return retryRadLabStorage(boundary.Done(), key, out, func() error {
+		return saveRadLabWindow(boundary, store, key, revision, from, until, observations)
+	})
+}
+
+func saveRadLabWindow(boundary context.Context, store *database.Database, key, revision string, from, until time.Time,
+	observations map[radlabimport.Series][]radlabimport.Sample) error {
 	saved, err := store.EnvironmentRecords(boundary, radLabDigestKind, []string{key}, database.WorkloadArchive)
 	if err != nil {
 		return err
@@ -5893,10 +5929,13 @@ func syncRadLabWindow(boundary context.Context, store *database.Database, client
 			return err
 		}
 	}
+	if err := store.SaveEnvironmentRecords(boundary, radLabDigestKind, []database.EnvironmentRecord{{Key: key, Payload: revision}}); err != nil {
+		return err
+	}
 	if len(observations) > 0 {
 		log.Printf("RadLab %s: %d instrument series, %d ISS datasets with map points", key, len(observations), len(iss))
 	}
-	return store.SaveEnvironmentRecords(boundary, radLabDigestKind, []database.EnvironmentRecord{{Key: key, Payload: revision}})
+	return nil
 }
 
 func storeRadLabWindow(boundary context.Context, store *database.Database, month, from, until time.Time, samples map[radlabimport.Dataset][]radlabimport.Sample) error {
