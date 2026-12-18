@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="{{if .Russian}}ru{{else}}en{{end}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{if .Russian}}Космическая радиация{{else}}Space radiation{{end}} · NASA RadLab</title>
+  <link rel="stylesheet" href="{{.AssetBase}}space.css">
+  <script defer src="{{.AssetBase}}space.js"></script>
+</head>
+<body>
+  <main>
+    <nav><a href="/">{{if .Russian}}← Карта{{else}}← Map{{end}}</a><a href="https://visualization.osdr.nasa.gov/radlab/gui/overview/">NASA RadLab ↗</a></nav>
+    <h1>{{if .Russian}}Космическая радиация{{else}}Space radiation{{end}}</h1>
+    {{if .Catalog}}
+    <form id="space-filters" action="/space.csv">
+      <label>{{if .Russian}}Аппарат{{else}}Spacecraft{{end}}<select id="spacecraft"></select></label>
+      <label>{{if .Russian}}Прибор{{else}}Instrument{{end}}
+        <select id="series" name="series" required>
+          {{range .Catalog}}
+          <option value="{{.ID}}" data-spacecraft="{{.Spacecraft}}" data-first="{{day .First}}" data-last="{{day .Last}}" data-located="{{.Coordinates}}">
+            {{.Instrument}}{{if and .Module (ne .Module "NA")}} · {{.Module}}{{end}}{{if .Trajectory}} · {{.Trajectory}}{{end}}
+          </option>
+          {{end}}
+        </select>
+      </label>
+      <label>{{if .Russian}}С даты (UTC){{else}}Start date (UTC){{end}}<input id="space-from" name="from" type="date" required></label>
+      <label>{{if .Russian}}По дату (UTC){{else}}End date (UTC){{end}}<input id="space-to" name="to" type="date" required></label>
+      <label>{{if .Russian}}Величина{{else}}Measurement{{end}}
+        <select id="space-metric" name="metric">
+          <option value="absorbed" data-unit="µGy/h">{{if .Russian}}Мощность поглощённой дозы{{else}}Absorbed dose rate{{end}}</option>
+          <option value="equivalent" data-unit="µSv/h">{{if .Russian}}Мощность эквивалентной дозы{{else}}Dose equivalent rate{{end}}</option>
+          <option value="flux" data-unit="cm⁻² sr⁻¹ s⁻¹">{{if .Russian}}Поток частиц{{else}}Particle flux{{end}}</option>
+        </select>
+      </label>
+      <div class="space-actions">
+        <button id="space-plot" type="button">{{if .Russian}}Показать график{{else}}Plot measurements{{end}}</button>
+        <button type="submit">CSV ↓</button>
+      </div>
+    </form>
+    <p id="space-coverage"></p>
+    <p id="space-status" role="status"></p>
+    <canvas id="space-chart" role="img" aria-label="{{if .Russian}}График радиационных измерений{{else}}Radiation measurements chart{{end}}" hidden></canvas>
+    {{else}}
+    <p>{{if .Russian}}Архив заполнится после запуска <code>--sync</code>.{{else}}Run <code>--sync</code> to populate the archive.{{end}}</p>
+    {{end}}
+  </main>
+</body>
+</html>

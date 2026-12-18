@@ -34,6 +34,7 @@ type Marker struct {
 	Country          string             `json:"country,omitempty"`         // Coarse country hint derived from Safecast payload
 	LiveExtra        map[string]float64 `json:"liveExtra,omitempty"`       // Additional numeric metrics (temperature, humidity, ...)
 	EllipsoidHeight  *float64           `json:"ellipsoidHeight,omitempty"` // 3D stream projection in metres above WGS84.
+	SpaceTrack       bool               `json:"-"`                         // The space layer uses this track’s altitude or speed evidence.
 	AltitudeValid    bool               `json:"-"`                         // Tracks whether altitude was explicitly supplied so exporters can omit empty fields.
 	DoseRateValid    bool               `json:"-"`                         // Keeps an explicit zero dose rate when no count rate was recorded.
 	TemperatureValid bool               `json:"-"`                         // Marks that temperature was present in the source payload instead of default zero values.

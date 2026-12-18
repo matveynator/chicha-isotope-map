@@ -27,6 +27,14 @@ type Dataset struct {
 	Module     string
 }
 
+type Series struct {
+	Dataset
+	Spacecraft string
+	Body       string
+	Trajectory string
+	Family     string
+}
+
 func (dataset Dataset) TrackID(month time.Time) string {
 	identity := "radlab:ISS:" + month.Format("2006-01") + "\x00" + dataset.Instrument + "\x00" + dataset.Module
 	digest := sha256.Sum256([]byte(identity))
@@ -35,23 +43,28 @@ func (dataset Dataset) TrackID(month time.Time) string {
 
 type Sample struct {
 	Millis         int64
-	Lat, Lon       float64
-	Dose           float64
+	Timestamp      string
+	Lat, Lon       float64 `json:"-"`
+	Dose           float64 `json:"-"`
+	Mappable       bool    `json:"-"`
+	Latitude       string
+	Longitude      string
 	AltitudeKM     string
 	AbsorbedDose   string
 	EquivalentDose string
 	Flux           string
-	Family         string
+	MagneticField  string
+	MagneticShell  string
+	Family         string `json:"-"`
 }
 
 type Batch struct {
-	Datasets map[Dataset][]Sample
-	Digest   [sha256.Size]byte
-	Unmapped int
+	Series map[Series][]Sample
+	Digest [sha256.Size]byte
 }
 
 func Fetch(boundary context.Context, client *http.Client, from, until time.Time) (Batch, error) {
-	req, err := http.NewRequestWithContext(boundary, http.MethodGet, sourceURL(from, until), nil)
+	req, err := http.NewRequestWithContext(boundary, http.MethodGet, sourceURL(from, until, ""), nil)
 	if err != nil {
 		return Batch{}, err
 	}
@@ -73,14 +86,14 @@ func Fetch(boundary context.Context, client *http.Client, from, until time.Time)
 	return batch, nil
 }
 
-func sourceURL(from, until time.Time) string {
+func sourceURL(from, until time.Time, spacecraft string) string {
 	format := func(stamp time.Time) string {
 		return url.QueryEscape(stamp.UTC().Format("2006-01-02T15:04:05"))
 	}
 	fields := url.Values{
-		"spacecraft": {"ISS"}, "format": {"csv"},
+		"spacecraft": {spacecraft}, "format": {"csv"}, "celestial_body": {""}, "trajectory": {""},
 		"instrument_family": {""}, "module": {""}, "latitude": {""}, "longitude": {""},
-		"altitude": {""}, "absorbed_dose_rate": {""}, "dose_equivalent_rate": {""}, "flux": {""},
+		"altitude": {""}, "absorbed_dose_rate": {""}, "dose_equivalent_rate": {""}, "flux": {""}, "b": {""}, "l": {""},
 	}
 	return endpoint + "?" + fields.Encode() + "&timestamp%3E=" + format(from) + "&timestamp%3C" + format(until)
 }
@@ -94,15 +107,15 @@ func readCSV(body io.Reader, from, until time.Time) (Batch, error) {
 	}
 	columns := make(map[string]int, len(header))
 	for index, name := range header {
-		columns[strings.TrimPrefix(strings.TrimSpace(name), "\uFEFF")] = index
+		columns[strings.ToLower(strings.TrimPrefix(strings.TrimSpace(name), "\uFEFF"))] = index
 	}
-	for _, name := range []string{"timestamp", "spacecraft", "instrument_id", "instrument_family", "module", "latitude", "longitude", "altitude", "absorbed_dose_rate", "dose_equivalent_rate", "flux"} {
+	for _, name := range []string{"timestamp", "spacecraft", "instrument_id", "instrument_family", "module", "celestial_body", "trajectory", "latitude", "longitude", "altitude", "absorbed_dose_rate", "dose_equivalent_rate", "flux"} {
 		if _, found := columns[name]; !found {
 			return Batch{}, fmt.Errorf("RadLab CSV has no %s column", name)
 		}
 	}
 
-	batch := Batch{Datasets: make(map[Dataset][]Sample)}
+	batch := Batch{Series: make(map[Series][]Sample)}
 	fromMillis, untilMillis := from.UnixMilli(), until.UnixMilli()
 	for line := 2; ; line++ {
 		row, err := rows.Read()
@@ -112,10 +125,17 @@ func readCSV(body io.Reader, from, until time.Time) (Batch, error) {
 		if err != nil {
 			return Batch{}, fmt.Errorf("RadLab CSV row %d: %w", line, err)
 		}
-		field := func(name string) string { return strings.TrimSpace(row[columns[name]]) }
+		field := func(name string) string {
+			if index, found := columns[name]; found {
+				return strings.TrimSpace(row[index])
+			}
+			return ""
+		}
 		dataset := Dataset{Instrument: field("instrument_id"), Module: NormalizeModule(field("module"))}
-		if field("spacecraft") != "ISS" || dataset.Instrument == "" {
-			return Batch{}, fmt.Errorf("RadLab CSV row %d: invalid ISS dataset", line)
+		series := Series{Dataset: dataset, Spacecraft: field("spacecraft"), Body: field("celestial_body"),
+			Trajectory: field("trajectory"), Family: field("instrument_family")}
+		if series.Spacecraft == "" || dataset.Instrument == "" {
+			return Batch{}, fmt.Errorf("RadLab CSV row %d: missing spacecraft or instrument", line)
 		}
 		stamp, err := time.Parse(time.RFC3339Nano, field("timestamp"))
 		if err != nil {
@@ -124,20 +144,21 @@ func readCSV(body io.Reader, from, until time.Time) (Batch, error) {
 		if err != nil || stamp.UnixMilli() < fromMillis || stamp.UnixMilli() >= untilMillis {
 			return Batch{}, fmt.Errorf("RadLab CSV row %d: timestamp outside requested range: %q", line, field("timestamp"))
 		}
-		lat, hasLatitude := number(field("latitude"))
-		lon, hasLongitude := number(field("longitude"))
+		latitude, longitude := field("latitude"), field("longitude")
+		lat, hasLatitude := number(latitude)
+		lon, hasLongitude := number(longitude)
 		absorbed, equivalent := field("absorbed_dose_rate"), field("dose_equivalent_rate")
 		dose, hasDose := number(equivalent)
 		if !hasDose || dose < 0 {
 			dose, hasDose = number(absorbed)
 		}
-		if !hasLatitude || !hasLongitude || math.Abs(lat) > 90 || math.Abs(lon) > 180 || !hasDose || dose < 0 {
-			batch.Unmapped++
-			continue
-		}
-		batch.Datasets[dataset] = append(batch.Datasets[dataset], Sample{
-			Millis: stamp.UnixMilli(), Lat: lat, Lon: lon, Dose: dose, Family: field("instrument_family"),
+		batch.Series[series] = append(batch.Series[series], Sample{
+			Millis: stamp.UnixMilli(), Timestamp: stamp.UTC().Format(time.RFC3339Nano),
+			Lat: lat, Lon: lon, Dose: dose, Family: field("instrument_family"),
+			Mappable: hasLatitude && hasLongitude && math.Abs(lat) <= 90 && math.Abs(lon) <= 180 && hasDose && dose >= 0,
+			Latitude: latitude, Longitude: longitude,
 			AltitudeKM: field("altitude"), AbsorbedDose: absorbed, EquivalentDose: equivalent, Flux: field("flux"),
+			MagneticField: field("b"), MagneticShell: field("l"),
 		})
 	}
 }
@@ -157,7 +178,7 @@ func (dataset Dataset) MonthMarkers(month time.Time, track string) func(Sample) 
 		label += " / " + dataset.Module
 	}
 	instrumentURL := knowledgebase + url.PathEscape(dataset.Instrument)
-	monthURL := sourceURL(month, month.AddDate(0, 1, 0))
+	monthURL := sourceURL(month, month.AddDate(0, 1, 0), "ISS")
 	return func(sample Sample) database.Marker {
 		stamp := time.UnixMilli(sample.Millis).UTC()
 		provenance := map[string]string{

@@ -34,6 +34,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"math"
 	"mime/multipart"
 	"net"
@@ -1373,9 +1374,9 @@ func looksLikeBGeigieLine(line string) bool {
 }
 
 var speedCatalog = map[string]SpeedRange{
-	"ped":   {0, 7},     // < 7 м/с (~0-25 км/ч)
-	"car":   {7, 70},    // 7–70 м/с (~25-250 км/ч)
-	"plane": {70, 1000}, // > 70 м/с (>250 км/ч)
+	"ped":   {0, 7},                          // < 7 м/с (~0-25 км/ч)
+	"car":   {7, 70},                         // 7–70 м/с (~25-250 км/ч)
+	"plane": {70, database.MaxAircraftSpeed}, // > 70 м/с (>250 км/ч)
 }
 
 // withServerHeader оборачивает любой http.Handler, добавляя
@@ -1856,50 +1857,9 @@ func min(a, b int) int {
 	return b
 }
 
-// calculateSpeedForMarkers fills Marker.Speed (m/s) for **every** point.
-//
-// Algorithm
-// =========
-//  1. Sort markers chronologically (ascending Unix time).
-//  2. Pairwise speed: for each neighbour pair with Δt>0 compute v=d/Δt; this
-//     gives нам хотя бы несколько валидных скоростей.
-//  3. Gap-filling:  for любой непрерывной серии Speed==0
-//     ┌ both neighbours exist ─► take avg speed between them
-//     ├ only left neighbour    ─► copy its speed
-//     └ only right neighbour   ─► copy its speed
-//     All markers inside the gap receive the chosen value.
-//  4. Fallback: if, after step 3, some zeros still remain (whole track had
-//     no Δt>0 inside), we compute average speed between the *first* and the
-//     *last* marker and assign it to everyone.
-//
-// Complexity O(N), lock-free — the slice is owned by this goroutine.
-//
-// Limits: speeds outside 0…1000 m/s (≈0…3600 km/h) are considered glitches
-//
-//	and ignored while calculating new values.
-//
-// calculateSpeedForMarkers recomputes Marker.Speed (m/s) for the whole slice,
-// ignoring any pre-filled speeds in the input and auto-normalizing timestamp
-// units (milliseconds vs seconds). We keep the function single-pass friendly
-// and deterministic, no locks needed (slice is owned by the caller).
-//
-// Why this change:
-//   - Some tracks (e.g., 666.json) carry Unix time in milliseconds, which,
-//     if treated as seconds, yields near-zero speeds. We detect ms and divide by 1000.
-//   - We never trust/keep incoming Speed values: always recompute from distance/time.
-//   - We preserve previous aviation parsing behavior for tracks already in seconds.
-//
-// Complexity: O(N).
-// calculateSpeedForMarkers recomputes Speed (m/s) for all markers,
-// normalizing timestamp units (ms → s when needed). We ignore any
-// prefilled speeds and derive velocity from geodesic distance / Δt.
-//
-// Design notes (Go proverbs minded):
-//   - Simplicity: single pass with small helpers.
-//   - Determinism: slice is owned by caller; no locks, no shared state.
-//   - Robustness: auto-detect ms vs s by checking epoch magnitude.
-//
-// Complexity: O(N).
+// calculateSpeedForMarkers owns the slice. Confirmed orbits use their own
+// speed model. For other tracks, reported high speeds survive the sanity
+// limit applied to GPS-derived aircraft speeds.
 func calculateSpeedForMarkers(markers []database.Marker) []database.Marker {
 	if len(markers) == 0 {
 		return markers
@@ -1931,10 +1891,19 @@ func calculateTerrestrialSpeed(markers []database.Marker) []database.Marker {
 		return float64(curr-prev) / scale
 	}
 
-	const maxSpeed = 1000.0 // m/s, sanity cap for aircraft
+	const maxSpeed = database.MaxAircraftSpeed // Sanity cap for coordinate-derived aircraft speeds.
 
 	// 3) Recompute pairwise speeds from distance / Δt.
+	for index := range markers {
+		marker := &markers[index]
+		if speed := recordedSpaceSpeed(*marker, environment.Value(marker.Original)); speed > 0 {
+			marker.Speed = speed
+		}
+	}
 	for i := 1; i < len(markers); i++ {
+		if database.AboveAircraftSpeed(markers[i].Speed) {
+			continue
+		}
 		dt := dtSec(markers[i-1].Date, markers[i].Date)
 		if dt <= 0 {
 			continue // duplicate or invalid timestamp
@@ -1953,7 +1922,7 @@ func calculateTerrestrialSpeed(markers []database.Marker) []database.Marker {
 	}
 
 	// 4) Seed the very first point if needed.
-	if len(markers) > 1 && markers[0].Speed == 0 {
+	if len(markers) > 1 && markers[0].Speed == 0 && !database.AboveAircraftSpeed(markers[1].Speed) {
 		markers[0].Speed = markers[1].Speed
 	}
 
@@ -3564,6 +3533,9 @@ func parseAtomFast(data []byte, deviceID *string) ([]database.Marker, error) {
 	markers := make([]database.Marker, 0, len(records))
 	for _, r := range records {
 		original := &environment.Original{Format: "atomfast-json", DeviceID: r.DeviceID, Altitude: r.Altitude, Temperature: r.Temperature, Humidity: r.Humidity, Pressure: r.Pressure, HorizontalError: r.Accuracy, Counts: r.Counts, Integration: r.Integration, CountRate: r.CPS}
+		if r.T > 0 {
+			original.TimestampMillis = &r.T
+		}
 		if original.DeviceID == nil {
 			original.DeviceID = deviceID
 		}
@@ -3768,6 +3740,11 @@ func recoverOriginalMeasurements(done <-chan struct{}, db *database.Database, tr
 	candidates := make(map[int64][]database.Marker)
 	for _, original := range originals {
 		if original.Original != nil {
+			if original.Original.Speed == nil && database.AboveAircraftSpeed(original.Speed) {
+				telemetry := *original.Original
+				telemetry.Speed = &original.Speed
+				original.Original = &telemetry
+			}
 			candidates[original.Date] = append(candidates[original.Date], original)
 		}
 	}
@@ -3798,26 +3775,12 @@ func recoverOriginalMeasurements(done <-chan struct{}, db *database.Database, tr
 	sourceFor := make(map[int64]*environment.Original)
 	for stamp, points := range local {
 		for _, marker := range points {
-			var match database.Marker
-			for _, original := range candidates[stamp] {
-				if !nearEnvironmentMarker(marker, original) {
-					continue
-				}
-				if match.Original != nil {
-					match.Original = nil
-					break
-				}
-				match = original
+			match, unique := uniqueEnvironmentSample(marker, candidates[stamp])
+			if !unique {
+				continue
 			}
-			if match.Original != nil {
-				for _, other := range points {
-					if marker.ID != other.ID && nearEnvironmentMarker(other, match) {
-						match.Original = nil
-						break
-					}
-				}
-			}
-			if match.Original != nil {
+			reverse, unique := uniqueEnvironmentSample(match, points)
+			if unique && reverse.ID == marker.ID {
 				matches = append(matches, marker)
 				sourceFor[marker.ID] = match.Original
 			}
@@ -3839,7 +3802,8 @@ func recoverOriginalMeasurements(done <-chan struct{}, db *database.Database, tr
 		if err != nil {
 			return recovered, err
 		}
-		var updates []database.EnvironmentRecord
+		var updates, cards []database.EnvironmentRecord
+		var changedMarkers []database.Marker
 		for index, marker := range page {
 			original := environment.Value(marker.Original)
 			if payload := stored[keys[index]]; payload != nil {
@@ -3847,18 +3811,55 @@ func recoverOriginalMeasurements(done <-chan struct{}, db *database.Database, tr
 					return recovered, err
 				}
 			}
+			before := environment.AltitudeForMarker(environment.Details{Original: &original}, nil)
 			if fillOriginal(&original, *sourceFor[marker.ID], source) {
 				updates = append(updates, database.EnvironmentRecord{Key: keys[index], Payload: original})
+				after := environment.AltitudeForMarker(environment.Details{Original: &original}, nil)
+				// The weather worker owns temperature.
+				before.DeviceTemperature, after.DeviceTemperature = nil, nil
+				if !reflect.DeepEqual(before, after) && (before.SeaLevel != nil || after.SeaLevel != nil ||
+					before.Ellipsoid != nil || after.Ellipsoid != nil || before.AboveGround != nil ||
+					after.AboveGround != nil || before.Recorded != nil || after.Recorded != nil) {
+					cards = append(cards, database.EnvironmentRecord{Key: database.MarkerCardKey(marker), Payload: after})
+					changedMarkers = append(changedMarkers, marker)
+				}
 			}
 		}
 		if len(updates) != 0 {
-			if err := db.SaveAircraftInputs(context.Background(), "recovered-original", updates, map[string]struct{}{trackID: {}}); err != nil {
+			if err := db.SaveRecoveredOriginals(context.Background(), trackID, updates, cards, changedMarkers); err != nil {
 				return recovered, err
 			}
 		}
 		recovered += len(updates)
 	}
 	return recovered, nil
+}
+
+// Exact coordinates take precedence over a tolerance match. When both sides
+// retain millisecond timestamps, distinct acquisitions cannot share a match.
+func uniqueEnvironmentSample(marker database.Marker, candidates []database.Marker) (database.Marker, bool) {
+	var match database.Marker
+	var best, hits int
+	stamp := environment.Value(marker.Original).TimestampMillis
+	for _, candidate := range candidates {
+		candidateStamp := environment.Value(candidate.Original).TimestampMillis
+		if stamp != nil && candidateStamp != nil && *stamp != *candidateStamp {
+			continue
+		}
+		var rank int
+		switch {
+		case marker.Lat == candidate.Lat && marker.Lon == candidate.Lon:
+			rank = 2
+		case nearEnvironmentMarker(marker, candidate):
+			rank = 1
+		}
+		if rank > best {
+			match, best, hits = candidate, rank, 1
+		} else if rank != 0 && rank == best {
+			hits++
+		}
+	}
+	return match, hits == 1
 }
 
 func nearEnvironmentMarker(a, b database.Marker) bool {
@@ -3877,16 +3878,25 @@ func fillOriginal(target *environment.Original, source environment.Original, ori
 	for name, recorded := range target.Provenance {
 		provenance[name] = recorded
 	}
-	before := len(provenance)
 	orbitalSourceChanged := false
 	if target.DeviceID == nil && source.DeviceID != nil {
 		target.PublicDeviceID = source.PublicDeviceID
 	}
-	if target.Altitude == nil || target.Datum == "" && target.Altitude != nil && source.Altitude != nil && *target.Altitude == *source.Altitude {
+	// A zero coordinate in a clamped KML point carries no measured height.
+	if target.Format == "kml" && target.Datum == "" && target.Altitude != nil && *target.Altitude == 0 &&
+		environment.UsableAltitude(source) {
+		target.Altitude = nil
+	}
+	if source.Altitude != nil && (target.Altitude == nil || target.Datum == "" && *target.Altitude == *source.Altitude) {
 		if source.Datum != "" && target.Datum != source.Datum {
 			target.Datum = source.Datum
 			provenance["altitudeDatum"] = origin
 		}
+	}
+	if environment.UsableAltitude(source) && source.Format == "atomcloud-v2" && target.Altitude != nil &&
+		*target.Altitude == *source.Altitude && target.Datum == "" && provenance["altitude"] == "" &&
+		strings.HasPrefix(origin, "atomfast:") {
+		provenance["altitude"] = origin
 	}
 	if target.Fix == "" && source.Fix != "" {
 		target.Fix = source.Fix
@@ -3935,7 +3945,7 @@ func fillOriginal(target *environment.Original, source environment.Original, ori
 	if source.AtomCloud != nil {
 		recoverAtomCloudTelemetry(target, *source.AtomCloud, origin, provenance)
 	}
-	if len(provenance) == before && !orbitalSourceChanged {
+	if maps.Equal(provenance, target.Provenance) && !orbitalSourceChanged {
 		return false
 	}
 	target.Provenance = provenance
@@ -4087,7 +4097,64 @@ func syncUpstream(stop <-chan struct{}, db *database.Database, trackID string, s
 			return err
 		}
 	}
-	return nil
+	return projectSpaceTrack(boundary, db, trackID)
+}
+
+// Measure spaceflight membership outside viewport queries and before DEM work.
+func projectSpaceTrack(boundary context.Context, store *database.Database, track string) error {
+	var evidence database.SpaceTrackEvidence
+	var geoid markerGeoid
+	var after int64
+	for {
+		markers, err := store.EnvironmentMarkers(boundary, track, after, 100)
+		if err != nil {
+			return err
+		}
+		if len(markers) == 0 {
+			return store.SaveSpaceTrack(boundary, track, evidence)
+		}
+		details, err := store.LoadEnvironmentDetails(boundary, markers, database.WorkloadEnvironment)
+		if err != nil {
+			return err
+		}
+		for index, marker := range markers {
+			original := environment.Value(details[index].Original)
+			updateSpaceEvidence(&evidence, original, marker, &geoid)
+		}
+		after = markers[len(markers)-1].ID
+	}
+}
+
+func recordedSpaceSpeed(marker database.Marker, original environment.Original) float64 {
+	if speed := environment.Value(original.Speed); database.AboveAircraftSpeed(speed) {
+		return speed
+	}
+	if database.AboveAircraftSpeed(marker.Speed) {
+		return marker.Speed
+	}
+	return 0
+}
+
+func updateSpaceEvidence(evidence *database.SpaceTrackEvidence, original environment.Original, marker database.Marker, geoid *markerGeoid) {
+	location := environment.Location{Lat: marker.Lat, Lon: marker.Lon}
+	if marker.Transport == database.OrbitTransport || !location.Valid() {
+		return
+	}
+	evidence.Speed = max(evidence.Speed, recordedSpaceSpeed(marker, original))
+	height, qualifies := environment.SpaceAltitude(original, func() *float64 {
+		if *geoid == nil {
+			lookup, err := environment.EGM96()
+			if err != nil {
+				log.Printf("space altitude geoid: %v", err)
+				return nil
+			}
+			*geoid = lookup
+		}
+		return (*geoid)(location)
+	})
+	if qualifies {
+		evidence.Altitude = max(evidence.Altitude, height)
+	}
 }
 
 func syncSource(ctx context.Context, db *database.Database, track, source, sourceID string, safecastClient *safecastimport.Client, atomFastClient *atomfastimport.Client) error {
@@ -4246,6 +4313,9 @@ func reconcileExistingTrack(ctx context.Context, db *database.Database, track, s
 		}
 	}
 	if queueRefresh {
+		if err := projectSpaceTrack(ctx, db, track); err != nil {
+			return err
+		}
 		return db.QueueTrackRefresh(ctx, track)
 	}
 	return nil
@@ -5467,9 +5537,21 @@ func processAndStoreMarkersWithContextOptions(
 		if err := db.PublishOrbit(ctx, trackID); err != nil {
 			return bbox, trackID, err
 		}
-	} else if insertLane == database.WorkloadUserUpload {
-		if err := db.QueueTrackRefresh(context.Background(), trackID); err != nil {
-			logT(trackID, "DEM", "queue elevation: %v", err)
+	} else {
+		var evidence database.SpaceTrackEvidence
+		var geoid markerGeoid
+		for _, marker := range markers {
+			updateSpaceEvidence(&evidence, environment.Value(marker.Original), marker, &geoid)
+		}
+		if evidence.Qualifies() {
+			if err := db.SaveSpaceTrack(ctx, trackID, evidence); err != nil {
+				return bbox, trackID, err
+			}
+		}
+		if insertLane == database.WorkloadUserUpload {
+			if err := db.QueueTrackRefresh(context.Background(), trackID); err != nil {
+				logT(trackID, "DEM", "queue elevation: %v", err)
+			}
 		}
 	}
 	return bbox, trackID, nil
@@ -5480,128 +5562,224 @@ func processAndStoreMarkersWithContextOptions(
 // =====================
 
 const (
-	radLabProgressKind = "radlab-progress"
-	radLabDigestKind   = "radlab-window-digest"
+	radLabProgressKind = "radlab-progress-v2"
+	radLabDigestKind   = "radlab-window-digest-v2"
 	radLabTrackKind    = "radlab-month-track"
 )
 
 type radLabProgress struct {
-	Backfill time.Time
-	Revisit  time.Time
+	Next, Until, RecentAt, RetryAt time.Time
+	Finished                       bool
 }
 
-func startRadLabImport(stop <-chan struct{}, store *database.Database, client *http.Client) <-chan struct{} {
+type radLabRequest struct {
+	mode  string
+	stop  <-chan struct{}
+	out   io.Writer
+	reply chan<- error
+}
+
+func radLabFirstMonth() time.Time {
+	return time.Date(2006, time.January, 1, 0, 0, 0, 0, time.UTC)
+}
+
+func loadRadLabProgress(boundary context.Context, store *database.Database, key string) (radLabProgress, error) {
+	var progress radLabProgress
+	records, err := store.EnvironmentRecords(boundary, radLabProgressKind, []string{key}, database.WorkloadArchive)
+	if err == nil && records[key] != nil {
+		err = json.Unmarshal(records[key], &progress)
+	}
+	return progress, err
+}
+
+func saveRadLabProgress(boundary context.Context, store *database.Database, key string, progress radLabProgress) error {
+	return store.SaveEnvironmentRecords(boundary, radLabProgressKind, []database.EnvironmentRecord{{Key: key, Payload: progress}})
+}
+
+func startRadLabImport(stop <-chan struct{}, store *database.Database, client *http.Client, automatic bool) (chan<- radLabRequest, <-chan struct{}) {
+	requests := make(chan radLabRequest)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		// The importer session owns its checkpoint. The adapter interrupts
-		// outstanding HTTP and SQL requests when the session closes.
 		boundary, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		go cancelOnSessionClose(stop, done, cancel)
-		for boundary.Err() == nil {
-			setImportStatus("ISS", "refresh")
-			if err := runRadLabImport(boundary, store, client); err != nil {
-				if boundary.Err() != nil {
-					return
-				}
-				log.Printf("ISS import: %v", err)
-				setImportStatus("ISS", "retry")
-			}
+		go cancelOnSessionClose(stop, boundary.Done(), cancel)
+
+		var poll <-chan time.Time
+		if automatic {
+			poll = time.After(0)
+		}
+		for {
 			select {
 			case <-stop:
 				return
-			case <-time.After(archivePollInterval):
+			case request := <-requests:
+				runRadLabRequest(boundary, store, client, request)
+			case <-poll:
+				delay, err := pollRadLab(boundary, store, client, time.Now())
+				if err != nil {
+					if boundary.Err() != nil {
+						return
+					}
+					log.Printf("RadLab: %v", err)
+					setImportStatus("ISS", "retry")
+					delay = radLabRetryDelay(err)
+					if delay == 0 {
+						delay = archivePollInterval
+					}
+				}
+				poll = time.After(delay)
 			}
 		}
 	}()
-	return done
+	return requests, done
 }
 
-func radLabMonth(stamp time.Time) time.Time {
-	return time.Date(stamp.Year(), stamp.Month(), 1, 0, 0, 0, 0, time.UTC)
+func runRadLabRequest(parent context.Context, store *database.Database, client *http.Client, request radLabRequest) {
+	boundary, cancel := context.WithCancel(parent)
+	defer cancel()
+	go cancelOnSessionClose(request.stop, boundary.Done(), cancel)
+	err := boundary.Err()
+	if err == nil {
+		err = syncRadLabArchive(boundary, store, client, request.mode, request.out, time.Now())
+	}
+	request.reply <- err
 }
 
-func runRadLabImport(boundary context.Context, store *database.Database, client *http.Client) error {
-	// Start at the launch month of the first ISS module, allowing older
-	// observations to appear in RadLab releases without a code change.
-	firstMonth := time.Date(1998, time.November, 1, 0, 0, 0, 0, time.UTC)
-	records, err := store.EnvironmentRecords(boundary, radLabProgressKind, []string{""}, database.WorkloadArchive)
+func radLabSyncProgress(boundary context.Context, store *database.Database) (tracksync.ArchiveProgress, error) {
+	progress, err := loadRadLabProgress(boundary, store, "manual")
+	info := tracksync.ArchiveProgress{Finished: progress.Finished}
+	if err == nil && !progress.Next.IsZero() && !progress.Finished {
+		info.Resume = fmt.Sprintf("NASA RadLab: продолжение с %s.\n", progress.Next.Format("2006-01"))
+	}
+	return info, err
+}
+
+func syncRadLabArchive(boundary context.Context, store *database.Database, client *http.Client, mode string, out io.Writer, now time.Time) error {
+	const key = "manual"
+	progress, err := loadRadLabProgress(boundary, store, key)
 	if err != nil {
 		return err
 	}
-	var progress radLabProgress
-	if saved := records[""]; len(saved) != 0 {
-		if err := json.Unmarshal(saved, &progress); err != nil {
+	if mode == "restart" || progress.Next.IsZero() || progress.Finished {
+		progress = radLabProgress{Next: radLabFirstMonth()}
+	}
+	progress.Until = now.UTC().Truncate(time.Second)
+	if err := saveRadLabProgress(boundary, store, key, progress); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(out, "NASA RadLab: %s — %s UTC.\n", progress.Next.Format(time.DateOnly), progress.Until.Format(time.DateTime)); err != nil {
+		return err
+	}
+	for progress.Next.Before(progress.Until) {
+		next := progress.Next.AddDate(0, 1, 0)
+		end := minTime(next, progress.Until)
+		month := progress.Next.Format("2006-01")
+		if _, err := fmt.Fprintf(out, "NASA RadLab: %s.\n", month); err != nil {
 			return err
 		}
-	}
-
-	var nextRefresh time.Time
-	revisited := false
-	for {
-		now := time.Now().UTC()
-		month := radLabMonth(now)
-		if !now.Before(nextRefresh) {
-			tomorrow := now.Truncate(24*time.Hour).AddDate(0, 0, 1)
-			recent := tomorrow.AddDate(0, 0, -7)
-			for from := recent; from.Before(tomorrow); {
-				until := radLabMonth(from).AddDate(0, 1, 0)
-				if until.After(tomorrow) {
-					until = tomorrow
+		for {
+			if delay := time.Until(progress.RetryAt); delay > 0 {
+				timer := time.NewTimer(delay)
+				select {
+				case <-boundary.Done():
+					timer.Stop()
+					return boundary.Err()
+				case <-timer.C:
 				}
-				key := "recent-" + radLabMonth(from).Format("2006-01")
-				if err := syncRadLabWindow(boundary, store, client, key, from, until); err != nil {
+			}
+			err := syncRadLabWindow(boundary, store, client, month, progress.Next, end)
+			if err == nil {
+				break
+			}
+			if delay := radLabRetryDelay(err); delay > 0 && boundary.Err() == nil {
+				progress.RetryAt = time.Now().UTC().Add(delay)
+				if err := saveRadLabProgress(boundary, store, key, progress); err != nil {
 					return err
 				}
-				from = until
+				if _, err := fmt.Fprintf(out, "NASA RadLab: %v. Повтор после %s.\n", err, progress.RetryAt.Format(time.RFC3339)); err != nil {
+					return err
+				}
+				continue
 			}
-			nextRefresh = now.Add(archivePollInterval)
+			return fmt.Errorf("NASA RadLab %s: %w", month, err)
 		}
-
-		// During the first import, give older months a turn between refreshes.
-		// Afterwards revisit one historical month per poll for late releases.
-		if progress.Backfill.IsZero() {
-			progress.Backfill = month
-		}
-		target := progress.Backfill
-		backfill := !target.Before(firstMonth)
-		if !backfill {
-			if revisited {
-				setImportStatus("ISS", "idle")
-				return nil
-			}
-			target = progress.Revisit
-			if target.Before(firstMonth) {
-				target = month
-			}
-			revisited = true
-		}
-
-		until := target.AddDate(0, 1, 0)
-		tomorrow := now.Truncate(24*time.Hour).AddDate(0, 0, 1)
-		if until.After(tomorrow) {
-			until = tomorrow
-		}
-		if err := syncRadLabWindow(boundary, store, client, target.Format("2006-01"), target, until); err != nil {
-			return err
-		}
-		if backfill {
-			progress.Backfill = target.AddDate(0, -1, 0)
-		} else {
-			progress.Revisit = target.AddDate(0, -1, 0)
-		}
-		if err := store.SaveEnvironmentRecords(boundary, radLabProgressKind, []database.EnvironmentRecord{{Key: "", Payload: progress}}); err != nil {
+		progress.Next = next
+		progress.RetryAt = time.Time{}
+		progress.Finished = !next.Before(progress.Until)
+		if err := saveRadLabProgress(boundary, store, key, progress); err != nil {
 			return err
 		}
 	}
+	_, err = fmt.Fprintln(out, "NASA RadLab: сверка завершена.")
+	return err
+}
+
+func radLabRetryDelay(err error) time.Duration {
+	var status *importhttp.StatusError
+	var network net.Error
+	if errors.As(err, &status) && (status.Code == http.StatusTooManyRequests || status.Code >= 500) {
+		now := time.Now()
+		return max(time.Minute, status.RetryAt(now).Sub(now))
+	}
+	if errors.As(err, &network) {
+		return time.Minute
+	}
+	return 0
+}
+
+func minTime(first, second time.Time) time.Time {
+	if first.Before(second) {
+		return first
+	}
+	return second
+}
+
+// Poll one month at a time so an operator can take over at a durable boundary.
+func pollRadLab(boundary context.Context, store *database.Database, client *http.Client, now time.Time) (time.Duration, error) {
+	const key = "automatic"
+	progress, err := loadRadLabProgress(boundary, store, key)
+	if err != nil {
+		return 0, err
+	}
+	now = now.UTC().Truncate(time.Second)
+	month := radlabimport.Month(now)
+	setImportStatus("ISS", "refresh")
+	var refreshedPrevious bool
+	if !now.Before(progress.RecentAt) {
+		for current := month; !current.Before(month.AddDate(0, 0, -7)); current = current.AddDate(0, -1, 0) {
+			if err := syncRadLabWindow(boundary, store, client, current.Format("2006-01"), current, minTime(now, current.AddDate(0, 1, 0))); err != nil {
+				return 0, err
+			}
+			refreshedPrevious = !current.Equal(month)
+		}
+		progress.RecentAt = now.Add(archivePollInterval)
+	}
+	if progress.Next.Before(radLabFirstMonth()) {
+		progress.Next = month.AddDate(0, -1, 0)
+	}
+	target := progress.Next
+	if !refreshedPrevious || !target.Equal(month.AddDate(0, -1, 0)) {
+		if err := syncRadLabWindow(boundary, store, client, target.Format("2006-01"), target, minTime(now, target.AddDate(0, 1, 0))); err != nil {
+			return 0, err
+		}
+	}
+	progress.Next = target.AddDate(0, -1, 0)
+	progress.Finished = progress.Finished || progress.Next.Before(radLabFirstMonth())
+	if err := saveRadLabProgress(boundary, store, key, progress); err != nil {
+		return 0, err
+	}
+	setImportStatus("ISS", "idle")
+	if progress.Finished {
+		return archivePollInterval, nil
+	}
+	return 0, nil
 }
 
 func syncRadLabWindow(boundary context.Context, store *database.Database, client *http.Client, key string, from, until time.Time) error {
 	digest := sha256.New()
-	_, _ = fmt.Fprint(digest, from.Unix(), ":", until.Unix())
-	samples := make(map[radlabimport.Dataset][]radlabimport.Sample)
-	unmapped := 0
+	_, _ = fmt.Fprint(digest, from.Unix())
+	observations := make(map[radlabimport.Series][]radlabimport.Sample)
 	for start := from; start.Before(until); {
 		end := start.AddDate(0, 0, 7)
 		if end.After(until) {
@@ -5612,9 +5790,8 @@ func syncRadLabWindow(boundary context.Context, store *database.Database, client
 			return fmt.Errorf("%s to %s: %w", start.Format(time.DateOnly), end.Format(time.DateOnly), err)
 		}
 		_, _ = digest.Write(batch.Digest[:])
-		unmapped += batch.Unmapped
-		for dataset, observations := range batch.Datasets {
-			samples[dataset] = append(samples[dataset], observations...)
+		for series, samples := range batch.Series {
+			observations[series] = append(observations[series], samples...)
 		}
 		start = end
 	}
@@ -5626,14 +5803,28 @@ func syncRadLabWindow(boundary context.Context, store *database.Database, client
 	if string(saved[key]) == strconv.Quote(revision) {
 		return nil
 	}
-	if len(samples) > 0 {
-		if err := storeRadLabWindow(boundary, store, radLabMonth(from), from, until, samples); err != nil {
+	month := radlabimport.Month(from)
+	if err := radlabimport.SaveMonth(boundary, store, month, observations); err != nil {
+		return err
+	}
+	iss := make(map[radlabimport.Dataset][]radlabimport.Sample)
+	for series, samples := range observations {
+		if !strings.EqualFold(series.Spacecraft, "ISS") || !strings.EqualFold(series.Body, "Earth") {
+			continue
+		}
+		for _, sample := range samples {
+			if sample.Mappable {
+				iss[series.Dataset] = append(iss[series.Dataset], sample)
+			}
+		}
+	}
+	if len(iss) > 0 {
+		if err := storeRadLabWindow(boundary, store, month, from, until, iss); err != nil {
 			return err
 		}
 	}
-	if len(samples) > 0 || unmapped > 0 {
-		log.Printf("ISS import %s through %s (exclusive): %d datasets with map points, %d observations without usable coordinates or dose",
-			from.Format(time.DateOnly), until.Format(time.DateOnly), len(samples), unmapped)
+	if len(observations) > 0 {
+		log.Printf("RadLab %s: %d instrument series, %d ISS datasets with map points", key, len(observations), len(iss))
 	}
 	return store.SaveEnvironmentRecords(boundary, radLabDigestKind, []database.EnvironmentRecord{{Key: key, Payload: revision}})
 }
@@ -5646,8 +5837,10 @@ func storeRadLabWindow(boundary context.Context, store *database.Database, month
 	for dataset, observations := range samples {
 		byInstant := make(map[int64]radlabimport.Sample, len(observations))
 		for _, sample := range observations {
-			if previous, found := byInstant[sample.Millis]; found && previous != sample {
-				return fmt.Errorf("conflicting RadLab observations for %s at %s", dataset.Instrument, time.UnixMilli(sample.Millis).UTC())
+			if previous, found := byInstant[sample.Millis]; found {
+				if preferRadLabSample(previous, sample) {
+					continue
+				}
 			}
 			byInstant[sample.Millis] = sample
 		}
@@ -5698,6 +5891,23 @@ func storeRadLabWindow(boundary context.Context, store *database.Database, month
 		}
 	}
 	return nil
+}
+
+// The archive retains all observations. The existing ISS track projection
+// selects a single sample for each instant and prefers measured equivalent dose.
+func preferRadLabSample(first, second radlabimport.Sample) bool {
+	equivalent := func(sample radlabimport.Sample) bool {
+		dose := environment.Number(sample.EquivalentDose)
+		return dose != nil && *dose >= 0
+	}
+	if equivalent(first) != equivalent(second) {
+		return equivalent(first)
+	}
+	fields := func(sample radlabimport.Sample) string {
+		return strings.Join([]string{sample.Timestamp, sample.Family, sample.Latitude, sample.Longitude,
+			sample.AltitudeKM, sample.EquivalentDose, sample.AbsorbedDose, sample.Flux}, "\x00")
+	}
+	return fields(first) <= fields(second)
 }
 
 func radLabStoredDataset(track string, markers []database.Marker) radlabimport.Dataset {
@@ -8218,6 +8428,7 @@ func renderMapPage(w http.ResponseWriter, r *http.Request, track database.OrbitT
 	defaultSocialImage := activeLogoConfig.ImageURL
 
 	var orbitalRevision string
+	var spaceTrack database.SpaceTrackEvidence
 	if db != nil && (track.StorageID != "" || db.Driver == "clickhouse") {
 		// Revision-aware map streams already validate cached viewport coverage.
 		revision, err := db.OrbitRevision(r.Context(), track.StorageID)
@@ -8225,15 +8436,22 @@ func renderMapPage(w http.ResponseWriter, r *http.Request, track database.OrbitT
 			log.Printf("map orbital revision: %v", err)
 		}
 		orbitalRevision = revision
+		if track.StorageID != "" {
+			var err error
+			spaceTrack, err = db.SpaceTrack(r.Context(), track.StorageID)
+			if err != nil {
+				log.Printf("map space track: %v", err)
+			}
+		}
 	}
 	view := r.URL.Query().Get("view")
-	if initialBounds == nil && track.StorageID != "" && orbitalRevision != "" && !strings.EqualFold(view, "2d") {
+	if initialBounds == nil && track.StorageID != "" && (orbitalRevision != "" || spaceTrack.Qualifies()) && !strings.EqualFold(view, "2d") {
 		bounds, found, err := db.MarkerTrackBounds(r.Context(), track.StorageID, 0)
 		if err == nil && found {
 			initialBounds = &bounds
 		}
 	}
-	orbitalTrack := track.StorageID != "" && (orbitalRevision != "" ||
+	orbitalTrack := track.StorageID != "" && (orbitalRevision != "" || spaceTrack.Qualifies() ||
 		orbit.IsLegacyTrack(track.StorageID) && initialBounds != nil && initialBounds.MaxAltitudeM != nil && *initialBounds.MaxAltitudeM > 100_000)
 	data := struct {
 		OrbitalTrack        bool
@@ -8760,19 +8978,32 @@ type environmentMessage struct {
 type markerGeoid func(environment.Location) *float64
 
 func attachEllipsoidHeight(marker *database.Marker, geoid markerGeoid) {
-	if marker.Transport == database.OrbitTransport {
-		if marker.AltitudeValid && marker.Altitude > 100_000 && marker.Altitude <= 2_000_000 {
+	if marker.Transport == database.OrbitTransport && !marker.SpaceTrack {
+		if marker.AltitudeValid && !math.IsNaN(marker.Altitude) && !math.IsInf(marker.Altitude, 0) {
 			height := marker.Altitude
 			marker.EllipsoidHeight = &height
 		}
 		return
 	}
-	if geoid == nil || marker.PopupAltitude == nil || marker.PopupAltitude.SeaLevel == nil {
+	altitude := marker.PopupAltitude
+	if altitude == nil {
+		return
+	}
+	if altitude.Ellipsoid != nil {
+		marker.EllipsoidHeight = altitude.Ellipsoid
+		return
+	}
+	if altitude.RecordedDatumUnknown && altitude.Recorded != nil && *altitude.Recorded > 0 {
+		// Cesium uses this estimate only for the aircraft layer.
+		marker.EllipsoidHeight = altitude.Recorded
+		return
+	}
+	if geoid == nil || altitude.SeaLevel == nil {
 		return
 	}
 	offset := geoid(environment.Location{Lat: marker.Lat, Lon: marker.Lon})
 	if offset != nil {
-		height := *marker.PopupAltitude.SeaLevel + *offset
+		height := *altitude.SeaLevel + *offset
 		if !math.IsNaN(height) && !math.IsInf(height, 0) {
 			marker.EllipsoidHeight = &height
 		}
@@ -10425,6 +10656,12 @@ func flightHeightCell(marker database.Marker, scale float64) string {
 	if altitude.SeaLevel != nil {
 		return fmt.Sprintf(":msl:%.0f", math.Floor(*altitude.SeaLevel/metresPerPixel))
 	}
+	if altitude.Ellipsoid != nil {
+		return fmt.Sprintf(":ellipsoid:%.0f", math.Floor(*altitude.Ellipsoid/metresPerPixel))
+	}
+	if altitude.RecordedDatumUnknown && altitude.Recorded != nil && *altitude.Recorded > 0 {
+		return fmt.Sprintf(":recorded:%.0f", math.Floor(*altitude.Recorded/metresPerPixel))
+	}
 	if altitude.AboveGround != nil && !altitude.GroundEstimated {
 		return fmt.Sprintf(":agl:%.0f", math.Floor(*altitude.AboveGround/metresPerPixel))
 	}
@@ -10637,7 +10874,7 @@ func writeMarkerEvents(headers http.Header, r *http.Request, store *database.Dat
 
 	var firstSent time.Duration
 	sendMarker := func(marker database.Marker) error {
-		if trackID != "" && marker.TrackID == trackID && marker.Speed >= 0 {
+		if trackID != "" && marker.TrackID == trackID && marker.Speed >= 0 && marker.Transport != database.OrbitTransport {
 			marker.TrackType = trackStatus.Transport(marker.Speed)
 		}
 		if trackID != "" && (q.Get("spatial") == "1" || (q.Get("spatialHeight") == "1" && marker.TrackType == "plane")) {
@@ -11563,23 +11800,40 @@ func startLocalDEM(stop <-chan struct{}, config *enrichment.Config, geoid func(e
 	return terrain, serviceDone, downloadDone
 }
 
-func newSyncRunner(store *database.Database, refresh chan<- enrichment.RefreshRequest, safecastClient *safecastimport.Client, atomClient *atomfastimport.Client) tracksync.Runner {
-	return tracksync.Runner{DB: store, Refresh: refresh, DEM: *demModel, Recover: func(stop <-chan struct{}, track string) error {
+func newSyncRunner(store *database.Database, refresh chan<- enrichment.RefreshRequest, safecastClient *safecastimport.Client, atomClient *atomfastimport.Client, radlab chan<- radLabRequest) tracksync.Runner {
+	runner := tracksync.Runner{DB: store, Refresh: refresh, DEM: *demModel, Recover: func(stop <-chan struct{}, track string) error {
 		return syncUpstream(stop, store, track, safecastClient, atomClient)
 	}, RepairOrbit: func(ctx context.Context, track string) (bool, error) {
 		return repairStoredOrbit(ctx, store, track)
 	}, Link: func(ctx context.Context, track, source, id string) error {
 		return linkSyncSource(ctx, store, track, source, id, safecastClient, atomClient)
 	}}
+	if radlab != nil {
+		runner.ArchiveProgress = func(boundary context.Context) (tracksync.ArchiveProgress, error) {
+			return radLabSyncProgress(boundary, store)
+		}
+		runner.Archive = func(stop <-chan struct{}, mode string, out io.Writer) error {
+			reply := make(chan error, 1)
+			select {
+			case <-stop:
+				return context.Canceled
+			case radlab <- radLabRequest{mode: mode, stop: stop, out: out, reply: reply}:
+			}
+			return <-reply
+		}
+	}
+	return runner
 }
 
 func runStandaloneSync(stop <-chan struct{}, store *database.Database, mode string) error {
 	if _, orbital := tracksync.OrbitMode(mode); orbital {
-		runner := newSyncRunner(store, nil, nil, nil)
+		runner := newSyncRunner(store, nil, nil, nil, nil)
 		return syncCommand(stop, mode, func(mode string, out io.Writer) error { return runner.Run(stop, mode, out) })
 	}
 	workersStop := make(chan struct{})
 	archiveHTTP, archiveDone := importhttp.NewClient(workersStop, 2*time.Second)
+	radlabHTTP, radlabHTTPDone := importhttp.NewClient(workersStop, 2*time.Second)
+	radlab, radlabDone := startRadLabImport(workersStop, store, radlabHTTP, false)
 	weatherHTTP, weatherDone := importhttp.NewClient(workersStop, 2*time.Second)
 	refresh := make(chan enrichment.RefreshRequest)
 	aircraft := make(chan enrichment.AircraftRequest)
@@ -11597,13 +11851,15 @@ func runStandaloneSync(stop <-chan struct{}, store *database.Database, mode stri
 		<-done
 		<-aircraftDone
 		<-archiveDone
+		<-radlabDone
+		<-radlabHTTPDone
 		<-weatherDone
 		<-demDone
 		<-downloadDone
 	}()
 	safecastClient := safecastimport.NewClient(safecastimport.Config{HTTPClient: archiveHTTP})
 	atomClient := atomfastimport.NewClient(atomfastimport.Config{HTTPClient: archiveHTTP})
-	runner := newSyncRunner(store, refresh, safecastClient, atomClient)
+	runner := newSyncRunner(store, refresh, safecastClient, atomClient, radlab)
 	return syncCommand(stop, mode, func(mode string, out io.Writer) error { return runner.Run(stop, mode, out) })
 }
 
@@ -11916,10 +12172,9 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 	if importers.Safecast {
 		importWorkers = append(importWorkers, startArchiveFeed(importStop, safecastFeed(db, safecastClient)))
 	}
-	if importers.ISS {
-		radlabHTTP, radlabHTTPDone := importhttp.NewClient(importStop, 2*time.Second)
-		importWorkers = append(importWorkers, radlabHTTPDone, startRadLabImport(importStop, db, radlabHTTP))
-	}
+	radlabHTTP, radlabHTTPDone := importhttp.NewClient(importStop, 2*time.Second)
+	radlab, radlabDone := startRadLabImport(importStop, db, radlabHTTP, importers.ISS)
+	importWorkers = append(importWorkers, radlabHTTPDone, radlabDone)
 	defer func() {
 		close(importStop)
 		for _, worker := range importWorkers {
@@ -12040,7 +12295,7 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 	environmentDone := enrichment.Start(environmentStop, db, config)
 	var syncDone <-chan struct{}
 	if controlErr == nil {
-		syncDone, controlErr = control.Serve(environmentStop, newSyncRunner(db, refresh, safecastClient, atomFastClient))
+		syncDone, controlErr = control.Serve(environmentStop, newSyncRunner(db, refresh, safecastClient, atomFastClient, radlab))
 	}
 	if controlErr != nil {
 		log.Printf("local sync control: %v", controlErr)
@@ -12083,6 +12338,7 @@ func runMap(serviceStop <-chan struct{}, ready func()) {
 	http.HandleFunc("/api/geoip", geoIPHandler)
 	http.HandleFunc("/s/", shortRedirectHandler)
 	http.HandleFunc("/api/docs", apiDocsHandler)
+	radlabimport.RegisterWeb(http.DefaultServeMux, db, content, embeddedWebAssets.Base(), getPreferredLanguage)
 
 	// API endpoints ship JSON/archives. Keeping registration close to other
 	// routes avoids surprises for operators scanning main() for handlers.

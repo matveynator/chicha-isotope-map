@@ -27,6 +27,7 @@ import (
 	"github.com/matveynator/chicha-isotope-map/pkg/dem"
 	"github.com/matveynator/chicha-isotope-map/pkg/enrichment"
 	"github.com/matveynator/chicha-isotope-map/pkg/environment"
+	"github.com/matveynator/chicha-isotope-map/pkg/radlabimport"
 	"github.com/matveynator/chicha-isotope-map/pkg/tracksync"
 	"github.com/matveynator/chicha-isotope-map/pkg/webdelivery"
 	"golang.org/x/net/websocket"
@@ -1025,12 +1026,13 @@ func TestMarkerAltitudeWebSocketFindsExactRawMeasurement(t *testing.T) {
 		name, doseRate string
 		seaLevel       *float64
 		aboveGround    *float64
+		ellipsoid      *float64
 		event          string
 	}{
-		{"zoom winner", "0.4", environment.Number("0"), environment.Number("-4"), "altitude"},
-		{"same place and time", "0.5", environment.Number("897"), nil, "altitude"},
-		{"no exact match", "0.3", nil, nil, "altitude"},
-		{"invalid selector", "NaN", nil, nil, "error"},
+		{"zoom winner", "0.4", environment.Number("0"), environment.Number("-4"), environment.Number("15"), "altitude"},
+		{"same place and time", "0.5", environment.Number("897"), nil, nil, "altitude"},
+		{"no exact match", "0.3", nil, nil, nil, "altitude"},
+		{"invalid selector", "NaN", nil, nil, nil, "error"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			connection, err := websocket.Dial(endpoint+test.doseRate, "", server.URL)
@@ -1049,7 +1051,8 @@ func TestMarkerAltitudeWebSocketFindsExactRawMeasurement(t *testing.T) {
 				t.Fatalf("unexpected reply %+v", message)
 			}
 			if test.event == "altitude" {
-				want := environment.MarkerAltitude{SeaLevel: test.seaLevel, AboveGround: test.aboveGround, GroundEstimated: test.aboveGround != nil}
+				want := environment.MarkerAltitude{SeaLevel: test.seaLevel, AboveGround: test.aboveGround,
+					Ellipsoid: test.ellipsoid, GroundEstimated: test.aboveGround != nil}
 				if message.Altitude == nil || !reflect.DeepEqual(*message.Altitude, want) {
 					t.Fatalf("altitude = %+v, want %+v", message.Altitude, want)
 				}
@@ -1425,6 +1428,183 @@ func TestSyncResumesAfterLastCommittedPage(t *testing.T) {
 	}
 }
 
+type radLabTestTransport func(*http.Request) (*http.Response, error)
+
+func (transport radLabTestTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	return transport(request)
+}
+
+func TestRadLabSyncResumesAndArchivesUnlocatedSamples(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "radlab.sqlite")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	boundary, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	now := time.Date(2006, 2, 2, 12, 0, 0, 0, time.UTC)
+	var requests []string
+	interrupted := true
+	client := &http.Client{Transport: radLabTestTransport(func(request *http.Request) (*http.Response, error) {
+		query := request.URL.Query()
+		if !query.Has("spacecraft") || query.Get("spacecraft") != "" {
+			t.Fatalf("request limits spacecraft: %s", request.URL)
+		}
+		from := query.Get("timestamp>")
+		requests = append(requests, from)
+		header := "timestamp,spacecraft,instrument_id,instrument_family,module,celestial_body,trajectory,latitude,longitude,altitude,absorbed_dose_rate,dose_equivalent_rate,flux,b,l\n"
+		if from == "2006-02-01T00:00:00" && interrupted {
+			cancel()
+			return nil, context.Canceled
+		}
+		if from == "2006-01-01T00:00:00" {
+			header += "2006-01-01T00:00:00,ISS,DosTel1,DosTel,Columbus,Earth,LEO,1,2,420,12,16,24,1,2\n"
+			header += "2006-01-01T00:00:01,Orion,EAD,EAD,NA,Moon,Moon flyby,NA,NA,NA,5,NA,8,NA,NA\n"
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(header))}, nil
+	})}
+	if err := syncRadLabArchive(boundary, store, client, "restart", io.Discard, now); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted archive: %v", err)
+	}
+	progress, err := loadRadLabProgress(t.Context(), store, "manual")
+	if err != nil || progress.Finished || progress.Next.Format(time.DateOnly) != "2006-02-01" {
+		t.Fatalf("archive checkpoint %+v: %v", progress, err)
+	}
+	interrupted = false
+	requests = nil
+	if err := syncRadLabArchive(t.Context(), store, client, "continue", io.Discard, now); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(requests, []string{"2006-02-01T00:00:00"}) {
+		t.Fatalf("resume requests: %v", requests)
+	}
+	if err := syncRadLabArchive(t.Context(), store, client, "restart", io.Discard, now); err != nil {
+		t.Fatal(err)
+	}
+	dataset := radlabimport.Dataset{Instrument: "DosTel1", Module: "Columbus"}
+	iss, err := store.EnvironmentMarkers(t.Context(), dataset.TrackID(radLabFirstMonth()), 0, 5)
+	if err != nil || len(iss) != 1 || iss[0].Transport != database.OrbitTransport || iss[0].Altitude != 420000 {
+		t.Fatalf("replayed ISS markers %+v: %v", iss, err)
+	}
+	catalog, err := radlabimport.Catalog(t.Context(), store)
+	if err != nil || len(catalog) != 2 || catalog[1].Spacecraft != "Orion" || catalog[1].Coordinates {
+		t.Fatalf("archive catalog %+v: %v", catalog, err)
+	}
+	mux := http.NewServeMux()
+	radlabimport.RegisterWeb(mux, store, content, embeddedWebAssets.Base(), getPreferredLanguage)
+	for endpoint, want := range map[string]string{
+		"/space": "NASA RadLab",
+		"/space.csv?from=2006-01-01&to=2006-01-01&series=" + catalog[1].ID: ",Orion,EAD,EAD,NA,Moon,Moon flyby,NA,NA,NA,5,NA,8",
+	} {
+		response := httptest.NewRecorder()
+		mux.ServeHTTP(response, httptest.NewRequest(http.MethodGet, endpoint, nil))
+		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), want) {
+			t.Fatalf("GET %s: %d %s", endpoint, response.Code, response.Body)
+		}
+	}
+}
+
+func TestRecoveredAltitudeReachesSpatialStreamsBeforeDEM(t *testing.T) {
+	for _, driver := range []string{"sqlite", "chai"} {
+		t.Run(driver, func(t *testing.T) {
+			config := database.Config{DBType: driver, DBPath: filepath.Join(t.TempDir(), "height.db")}
+			store, err := database.NewDatabase(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.DB.Close()
+			if err := store.InitSchema(config, t.Logf); err != nil {
+				t.Fatal(err)
+			}
+			boundary := t.Context()
+			plane := database.Marker{TrackID: "atomfast-42", Date: 1704150000, Lat: 49, Lon: 14, DoseRate: .18, Speed: 200}
+			rocket := database.Marker{TrackID: "rocket", Date: plane.Date, Lat: 48, Lon: 12, DoseRate: .12, Speed: 250}
+			ascent := rocket
+			ascent.Date++
+			ascent.Lon++
+			if err := store.InsertMarkersBulk(boundary, nil, []database.Marker{plane, rocket, ascent}, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+				t.Fatal(err)
+			}
+			plane.Original = &environment.Original{Format: "atomcloud-v2", Altitude: environment.Number("8450")}
+			rocket.Original = &environment.Original{Format: "kml", Datum: "EGM96", Altitude: environment.Number("19200")}
+			ascent.Original = &environment.Original{Format: "kml", Datum: "EGM96", Altitude: environment.Number("2200000")}
+			if _, err := recoverOriginalMeasurements(boundary.Done(), store, plane.TrackID, "atomfast:42", []database.Marker{plane}); err != nil {
+				t.Fatal(err)
+			}
+			bounds := database.Bounds{MinLat: -90, MaxLat: 90, MinLon: -180, MaxLon: 180}
+			read := func(track, filter string) []database.Marker {
+				ranges, selection := markerSpeedSelection(filter)
+				points, failures := store.StreamMarkerCards(boundary, track, 0, bounds, ranges, selection)
+				var projected []database.Marker
+				for point := range points {
+					attachEllipsoidHeight(&point, func(environment.Location) *float64 { return environment.Number("20") })
+					projected = append(projected, point)
+				}
+				if err := <-failures; err != nil {
+					t.Fatal(err)
+				}
+				return projected
+			}
+			flying := read("", "flight")
+			if len(flying) != 3 || environment.Value(flying[0].EllipsoidHeight) != 8450 || !flying[0].PopupAltitude.RecordedDatumUnknown {
+				t.Fatalf("unexpected aircraft markers: %+v", flying)
+			}
+			if _, err := recoverOriginalMeasurements(boundary.Done(), store, rocket.TrackID, "rocket.kml", []database.Marker{rocket}); err != nil {
+				t.Fatal(err)
+			}
+			if err := projectSpaceTrack(boundary, store, rocket.TrackID); err != nil {
+				t.Fatal(err)
+			}
+			if orbital := read("", "orbit"); len(orbital) != 0 {
+				t.Fatalf("the boundary alone qualified a track: %+v", orbital)
+			}
+			if _, err := recoverOriginalMeasurements(boundary.Done(), store, rocket.TrackID, "rocket.kml", []database.Marker{ascent}); err != nil {
+				t.Fatal(err)
+			}
+			if err := projectSpaceTrack(boundary, store, rocket.TrackID); err != nil {
+				t.Fatal(err)
+			}
+			orbital := read("", "orbit")
+			if len(orbital) != 2 || orbital[0].Speed != 250 || orbital[0].Transport != database.OrbitTransport ||
+				environment.Value(orbital[0].EllipsoidHeight) != 19220 || environment.Value(orbital[1].EllipsoidHeight) != 2200020 {
+				t.Fatalf("orbital stream omitted the ascent: %+v", orbital)
+			}
+			points, failures := store.StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(boundary, 0, -90, -180, 90, 180,
+				0, 0, nil, store.Driver, database.AircraftOrbit)
+			count := 0
+			for point := range points {
+				if point.Transport != database.OrbitTransport || !point.SpaceTrack {
+					t.Fatalf("playback lost space classification: %+v", point)
+				}
+				count++
+			}
+			if err := <-failures; err != nil || count != 2 {
+				t.Fatalf("orbital playback returned %d points: %v", count, err)
+			}
+			// A speed-only track must qualify without any altitude or orbital metadata.
+			fast := database.Marker{Date: plane.Date, Lat: 50, Lon: 15, DoseRate: .4, Speed: database.MaxAircraftSpeed}
+			faster := fast
+			faster.Date += 30
+			faster.Lon += .01
+			faster.Original = &environment.Original{Speed: environment.Number("1050")}
+			if _, _, err := processAndStoreMarkersWithContext(boundary, []database.Marker{fast, faster}, "fast-without-height", store, store.Driver); err != nil {
+				t.Fatal(err)
+			}
+			orbital = read("fast-without-height", "orbit")
+			if len(orbital) != 2 || orbital[1].Speed != 1050 || !orbital[1].SpaceTrack || orbital[1].EllipsoidHeight != nil {
+				t.Fatalf("speed-only track lost its measurements: %+v", orbital)
+			}
+			if flying := read("fast-without-height", "flight"); len(flying) != 0 {
+				t.Fatalf("speed-only space track also appeared in flight: %+v", flying)
+			}
+		})
+	}
+}
+
 func TestRepeatedRawUploadRepairsExistingTrack(t *testing.T) {
 	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "duplicate.db")}
 	store, err := database.NewDatabase(config)
@@ -1774,7 +1954,7 @@ func testSyncOrbitalTrack(t *testing.T, driver string) {
 	if firstExport := readTrack(); !strings.Contains(firstExport, `"speedKMH": 96.8`) {
 		t.Fatalf("unexpected legacy export: %s", firstExport)
 	}
-	runner := newSyncRunner(store, nil, nil, nil)
+	runner := newSyncRunner(store, nil, nil, nil, nil)
 	if err := runner.Run(ctx.Done(), "orbits", io.Discard); err != nil {
 		t.Fatal(err)
 	}

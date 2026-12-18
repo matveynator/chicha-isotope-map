@@ -191,7 +191,27 @@ try {
     await call('Page.navigate',{url:origin+'/?'+query+bounds});
     await until(`performance.timeOrigin !== ${previousOrigin} && document.querySelector("#sfPlane") !== null`,'Map controls missing');
   }
-  if (repeats) {
+  if (process.argv[3] === 'space') {
+    await call('Page.navigate', {url: origin + '/trackid/browser-space-altitude?view=3d&speed=orbit'});
+    await until(`window.testCesiumPoints && [...testCesiumPoints.values()].some(point =>
+      point.id.sourceMarker?.trackID === 'browser-space-altitude' &&
+      point.id.sourceMarker?.speed === 0 &&
+      Math.abs(Cesium.Cartographic.fromCartesian(point.position).height - 2200000) < 1)`,
+      'The measured space altitude should render without orbital speed');
+    await call('Page.navigate', {url: origin + '/trackid/browser-atomfast?view=3d&speed=plane'});
+    await until(`window.testCesiumPoints && [...testCesiumPoints.values()].some(point =>
+      point.id.sourceMarker?.trackID === 'browser-atomfast' &&
+      point.id.sourceMarker?.popupAltitude?.recordedDatumUnknown &&
+      Math.abs(Cesium.Cartographic.fromCartesian(point.position).height - 8450) < 1)`,
+      'The AtomCloud aircraft lost its estimated display height');
+    await call('Page.navigate', {url: origin + '/space'});
+    await until(`document.getElementById('spacecraft')?.value === 'Orion'`, 'The archive should list spacecraft without coordinates');
+    await run("document.getElementById('space-plot').click()");
+    await until(`!document.getElementById('space-chart')?.hidden && document.getElementById('space-status')?.textContent.includes('µGy/h')`,
+      'The archive did not chart the Orion reading');
+    assert(!errors.length && !failed.length, JSON.stringify({errors, failed}));
+    console.log('Cesium space track, AtomCloud height and RadLab archive passed');
+  } else if (repeats) {
     const simulatedRTT = Number(process.env.PELORA_BENCH_CDP_RTT || 0);
     if (simulatedRTT) {
       const throughput = Number(process.env.PELORA_BENCH_CDP_MBPS || 20) * 125000;
@@ -415,54 +435,6 @@ try {
     source: 'Object.defineProperty(Document.prototype, "hasFocus", {value: () => false});'
   });
   await open('view=2d');
-  // Cache metrics and attribution can move the legend during startup.
-  await until('markerSettledToken === markerLoadToken && Object.keys(circleMarkers).length > 0',
-    'Initial measurements did not settle before testing the legend');
-  const legendShape = await run(`(() => {
-    const legend = document.getElementById('legend');
-    const read = () => ({
-      dots: Array.from(legend.querySelectorAll('.legend-dot'), node => node.style.backgroundColor),
-      rows: legend.querySelectorAll('.legend-panel-row').length,
-      height: legend.getBoundingClientRect().height,
-    });
-    const alara = read();
-    setLegendScheme('safecast', {skipUrl:true, skipReload:true});
-    const safecast = read();
-    return {alara, safecast};
-  })()`);
-  assert.equal(legendShape.alara.dots.length, 4);
-  assert.deepEqual(legendShape.safecast.dots, ['rgb(255, 255, 0)', 'rgb(255, 20, 147)', 'rgb(0, 255, 255)', 'rgb(0, 0, 139)']);
-  assert.equal(legendShape.safecast.rows, 15, 'Expanded Safecast legend must keep every palette stop');
-  assert.equal(legendShape.safecast.height, legendShape.alara.height, 'Compact legends must have the same size');
-  // Hover the current location, not a stale coordinate captured before a
-  // cache status update. Check real hit testing and the complete panel.
-  let legendHover;
-  await until(async () => {
-    const position = await run(`(() => {
-      const legend = document.getElementById('legend');
-      const rect = legend.getBoundingClientRect();
-      const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
-      const hit = document.elementFromPoint(x, y);
-      return {x, y, hit: legend.contains(hit), target: hit?.id || hit?.className};
-    })()`);
-    if (!position?.hit) { legendHover = position; return false; }
-    await call('Input.dispatchMouseEvent', {type:'mouseMoved', x:position.x, y:position.y});
-    legendHover = await run(`(() => {
-      const legend = document.getElementById('legend');
-      const panel = legend.querySelector('.legend-panel-body');
-      const style = getComputedStyle(panel);
-      const rect = legend.getBoundingClientRect(), expanded = panel.getBoundingClientRect();
-      const rows = panel.querySelectorAll('.legend-panel-row').length;
-      return {hover:legend.matches(':hover'), visibility:style.visibility, opacity:Number(style.opacity),
-        legend:rect.toJSON(), panel:expanded.toJSON(), rows,
-        ok:legend.matches(':hover') && style.visibility === 'visible' && Number(style.opacity) > 0.99 &&
-          expanded.right < rect.left && rows === 15};
-    })()`);
-    return legendHover?.ok;
-  }, 'Hover must reveal the full Safecast palette to the left of the compact legend')
-    .catch(error => { throw new Error(error.message + '; geometry=' + JSON.stringify(legendHover)); });
-  await call('Input.dispatchMouseEvent', {type:'mouseMoved', x:1, y:1});
-  await run("setLegendScheme('default', {skipUrl:true, skipReload:true})");
   assert(await run(`(() => {
     const filters = Array.from(document.querySelectorAll('.speed-filter-control input'));
     const expected = window.safecastRealtimeEnabled ? ['sfLive', 'sfPed', 'sfCar', 'sfPlane', 'sfOrbit'] : ['sfPed', 'sfCar', 'sfPlane', 'sfOrbit'];
@@ -505,6 +477,14 @@ try {
       getComputedStyle(toggle).backgroundSize === icon.width + 'px ' + icon.height + 'px';
   })()`), 'Base map switch must match the circle and icon size of other desktop controls');
   // Simulate a ready preview without contacting the short-link service.
+  // Stop background preview updates while checking this artificial URL.
+  await run(`(() => {
+    window.removeEventListener('focus', handleShortLinkFocus);
+    handleShortLinkBlur();
+    if (shortLinkAbort) { shortLinkAbort.abort(); shortLinkAbort = null; }
+    pendingShortLinkFull = '';
+    resetShortLinkPreview();
+  })()`);
   const collapsedLink = await run(`(() => {
     const link = document.querySelector('#shortLinkDisplay');
     const initial = link.getBoundingClientRect();
@@ -536,7 +516,11 @@ try {
     return tip && tip.getBoundingClientRect().right <= link.left;
   })()`, 'The short-link tooltip should appear to the left');
   await call('Input.dispatchMouseEvent', {type:'mouseMoved', x:1, y:1});
-  await run(`document.querySelector('#shortLinkDisplay').blur(); resetShortLinkPreview();`);
+  await run(`(() => {
+    document.querySelector('#shortLinkDisplay').blur();
+    resetShortLinkPreview();
+    window.addEventListener('focus', handleShortLinkFocus);
+  })()`);
   for (const selector of ['.upload-btn', '#locateButton', '.leaflet-control-layers-toggle', '#mapViewModeButton', '#qrButton']) {
     await run(`document.querySelector(${JSON.stringify(selector)}).dispatchEvent(new MouseEvent('mouseenter'))`);
     await until(`(() => {
@@ -546,6 +530,65 @@ try {
     })()`, 'Desktop tooltip should appear to the left of ' + selector);
     await run(`document.querySelector(${JSON.stringify(selector)}).dispatchEvent(new MouseEvent('mouseleave'))`);
   }
+  // Cache metrics and attribution can move the legend during startup.
+  await until('markerSettledToken === markerLoadToken && Object.keys(circleMarkers).length > 0',
+    'Initial measurements did not settle before testing the legend');
+  const requestsBeforePalette = markerHTTPRequests;
+  const legendShape = await run(`(() => {
+    const legend = document.getElementById('legend');
+    const read = () => ({
+      dots: Array.from(legend.querySelectorAll('.legend-dot'), node => node.style.backgroundColor),
+      rows: legend.querySelectorAll('.legend-panel-row').length,
+      height: legend.getBoundingClientRect().height,
+    });
+    const alara = read();
+    const entries = Object.entries(circleMarkers).filter(([, marker]) => !marker.isRealtime);
+    const before = entries.map(([, marker]) => marker.options.fillColor);
+    const loadToken = markerLoadToken;
+    const renderer = doseMarkerCanvasRenderer;
+    document.getElementById('legendSchemeToggle').click();
+    const safecast = read();
+    const unchanged = loadToken === markerLoadToken && renderer === doseMarkerCanvasRenderer &&
+      entries.every(([key, marker]) => circleMarkers[key] === marker &&
+        marker.options.fillColor === getGradientColor(marker.doseRate));
+    return {alara, safecast, unchanged, changed:entries.some(([,marker], index) => marker.options.fillColor !== before[index])};
+  })()`);
+  assert(legendShape.unchanged && legendShape.changed, 'Palette toggle must recolor the same 2D markers without requesting a new load');
+  await until('!doseMarkerCanvasRenderer._redrawRequest', 'Canvas did not finish its palette redraw');
+  assert.equal(markerHTTPRequests, requestsBeforePalette, 'Changing the palette requested measurements');
+  assert.equal(legendShape.alara.dots.length, 4);
+  assert.deepEqual(legendShape.safecast.dots, ['rgb(255, 255, 0)', 'rgb(255, 20, 147)', 'rgb(0, 255, 255)', 'rgb(0, 0, 139)']);
+  assert.equal(legendShape.safecast.rows, 15, 'Expanded Safecast legend must keep every palette stop');
+  assert.equal(legendShape.safecast.height, legendShape.alara.height, 'Compact legends must have the same size');
+  // Hover the current location, not a stale coordinate captured before a
+  // cache status update. Check real hit testing and the complete panel.
+  let legendHover;
+  await until(async () => {
+    const position = await run(`(() => {
+      const legend = document.getElementById('legend');
+      const rect = legend.getBoundingClientRect();
+      const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+      const hit = document.elementFromPoint(x, y);
+      return {x, y, hit: legend.contains(hit), target: hit?.id || hit?.className};
+    })()`);
+    if (!position?.hit) { legendHover = position; return false; }
+    await call('Input.dispatchMouseEvent', {type:'mouseMoved', x:position.x, y:position.y});
+    legendHover = await run(`(() => {
+      const legend = document.getElementById('legend');
+      const panel = legend.querySelector('.legend-panel-body');
+      const style = getComputedStyle(panel);
+      const rect = legend.getBoundingClientRect(), expanded = panel.getBoundingClientRect();
+      const rows = panel.querySelectorAll('.legend-panel-row').length;
+      return {hover:legend.matches(':hover'), visibility:style.visibility, opacity:Number(style.opacity),
+        legend:rect.toJSON(), panel:expanded.toJSON(), rows,
+        ok:legend.matches(':hover') && style.visibility === 'visible' && Number(style.opacity) > 0.99 &&
+          expanded.right < rect.left && rows === 15};
+    })()`);
+    return legendHover?.ok;
+  }, 'Hover must reveal the full Safecast palette to the left of the compact legend')
+    .catch(error => { throw new Error(error.message + '; geometry=' + JSON.stringify(legendHover)); });
+  await call('Input.dispatchMouseEvent', {type:'mouseMoved', x:1, y:1});
+  await run("document.getElementById('legendSchemeToggle').click()");
   assert(await run(`(() => {
     const orbit = document.getElementById('sfOrbit');
     orbit.click();
@@ -554,7 +597,7 @@ try {
       new URLSearchParams(location.search).get('legend') === 'safecast';
     orbit.click();
     const retained = !orbit.checked && currentLegendScheme === 'safecast';
-    setLegendScheme('default', {skipReload:true});
+    setLegendScheme('default');
     return switched && retained;
   })()`), 'Entering orbit must immediately select Safecast without forcing a reset on exit');
   await until('Object.keys(circleMarkers).length > 0','No ground measurements');
@@ -593,6 +636,27 @@ try {
   })()`), 'A queued Leaflet redraw ran against a detached canvas');
   assert(await run(`Object.values(circleMarkers).every(marker => marker.date === marker.sourceMarker?.date && marker.doseRate === marker.sourceMarker?.doseRate)`),
     'Switching renderers lost marker dates or radiation values');
+  // The public legend button must update existing Cesium primitives as well.
+  await until(`markerSettledToken === markerLoadToken &&
+    window.testGroundBillboards && Array.from(testGroundBillboards.values()).some(p => Object.values(circleMarkers).includes(p.id)) &&
+    window.testCesiumPoints && Array.from(testCesiumPoints.values()).some(p => Object.values(circleMarkers).includes(p.id))`,
+    'Expected loaded ground and elevated primitives before changing the palette');
+  assert(await run(`(() => {
+    const visibleMarkers = new Set(Object.values(circleMarkers));
+    const primitives = [...testGroundBillboards.values(), ...testCesiumPoints.values()].filter(p => visibleMarkers.has(p.id));
+    const colors = primitives.map(p => Cesium.Color.clone(p.color));
+    const token = markerLoadToken;
+    const session = spatialMapSession;
+    document.getElementById('legendSchemeToggle').click();
+    const changed = primitives.some((p,i) => !Cesium.Color.equals(p.color, colors[i]));
+    const allMatch = primitives.every(p => Cesium.Color.equals(p.color,
+      Cesium.Color.fromCssColorString(getGradientColor(p.id.sourceMarker.doseRate)).withAlpha(p.color.alpha)));
+    const same = token === markerLoadToken && session === spatialMapSession &&
+      primitives.every(p => Object.values(circleMarkers).includes(p.id));
+    document.getElementById('legendSchemeToggle').click();
+    return changed && allMatch && same && token === markerLoadToken &&
+      primitives.every((p,i) => Cesium.Color.equals(p.color, colors[i]));
+  })()`), '3D legend toggle must recolor existing primitives and restore their original colors without a measurement reload');
   await run('window.firstScene=spatialMapSession');
   const combinations = [3,7,5,4,6,2,0,1];
   for (const mask of combinations) {
@@ -744,7 +808,7 @@ try {
     setBaseLayer('Google Satellite');
     saveForcedThemePreference('dark');
     document.documentElement.dataset.theme = 'dark';
-    setLegendScheme('safecast', {skipReload:true});
+    setLegendScheme('safecast');
     saveDateRangeState([1700030001,1700030021]);
     saveDateRangeMode('month');
     updateUrl();

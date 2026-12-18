@@ -68,18 +68,18 @@ func appendMarkerSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []
 	}
 	switch aircraft[0] {
 	case AircraftFlight:
-		sb.WriteString(" AND (transport IS NULL OR transport<>'orbit')")
+		sb.WriteString(" AND (transport IS NULL OR transport<>'orbit') AND NOT (" + spaceTrackPredicate(dbType, wide) + ")")
 		appendMarkerSpeedFilter(sb, args, ranges, dbType, []AircraftSelection{AircraftInclude}, wide)
 		return
 	case AircraftOrbit, AircraftFlightAndOrbit:
-		sb.WriteString(" AND ((altitude>100000 AND speed BETWEEN 5000 AND 10000")
+		sb.WriteString(" AND ((")
 		if wide {
 			// A world viewport can start from the published orbital track IDs.
-			sb.WriteString(" AND trackID IN (SELECT record_key FROM environment_records WHERE kind='orbit-revision-v1' AND record_key<>'')")
+			sb.WriteString("trackID IN (SELECT record_key FROM environment_records WHERE kind='orbit-revision-v1' AND record_key<>'')")
 		} else {
-			sb.WriteString(" AND transport='orbit'")
+			sb.WriteString("transport='orbit'")
 		}
-		sb.WriteString(")")
+		sb.WriteString(" OR " + spaceTrackPredicate(dbType, wide) + ")")
 		if aircraft[0] == AircraftFlightAndOrbit || len(ranges) > 0 {
 			sb.WriteString(" OR (1=1")
 			selection := AircraftExclude

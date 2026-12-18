@@ -15,9 +15,19 @@ import (
 
 	"github.com/matveynator/chicha-isotope-map/pkg/database"
 	"github.com/matveynator/chicha-isotope-map/pkg/environment"
+	"github.com/matveynator/chicha-isotope-map/pkg/radlabimport"
 )
 
 func TestCesiumBrowser(t *testing.T) {
+	testCesiumBrowser(t, "")
+}
+
+func TestCesiumSpaceBrowser(t *testing.T) {
+	testCesiumBrowser(t, "space")
+}
+
+func testCesiumBrowser(t *testing.T, scenario string) {
+	t.Helper()
 	binaryPath := os.Getenv("CHICHA_BROWSER_BINARY")
 	if binaryPath == "" {
 		t.Skip("set CHICHA_BROWSER_BINARY to the server binary for Chromium integration")
@@ -87,7 +97,7 @@ func TestCesiumBrowser(t *testing.T) {
 	if !ready {
 		t.Fatal("Pelora HTTP server did not start")
 	}
-	chrome := exec.CommandContext(t.Context(), "node", "scripts/test-cesium-browser.mjs", address)
+	chrome := exec.CommandContext(t.Context(), "node", "scripts/test-cesium-browser.mjs", address, scenario)
 	output, err := chrome.CombinedOutput()
 	if err != nil {
 		t.Fatalf("full page browser regression: %v\n%s", err, output)
@@ -155,6 +165,35 @@ func seedCesiumBrowserDatabase(t *testing.T, path string) {
 		t.Fatal(err)
 	}
 	if err := store.PublishOrbit(t.Context(), orbitalTrack); err != nil {
+		t.Fatal(err)
+	}
+	highAltitude := 2200000.0
+	spaceMarker := database.Marker{TrackID: "browser-space-altitude", Lat: 12, Lon: -33, Date: 1700030031,
+		Altitude: highAltitude, AltitudeValid: true, DoseRate: .18}
+	atomMarker := database.Marker{TrackID: "browser-atomfast", Lat: 49.448, Lon: 14.41, Date: 1700030032,
+		Altitude: 8450, AltitudeValid: true, Speed: 200, DoseRate: .17}
+	var heightMarkers []database.Marker
+	for zoom := range 21 {
+		spaceMarker.Zoom, atomMarker.Zoom = zoom, zoom
+		heightMarkers = append(heightMarkers, spaceMarker, atomMarker)
+	}
+	if err := store.InsertMarkersBulk(t.Context(), nil, heightMarkers, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveSpaceTrack(t.Context(), spaceMarker.TrackID, database.SpaceTrackEvidence{Altitude: highAltitude}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveEnvironmentRecords(t.Context(), database.MarkerCardTerrainKind, []database.EnvironmentRecord{
+		{Key: database.MarkerCardKey(spaceMarker), Payload: environment.MarkerAltitude{Ellipsoid: &highAltitude}},
+		{Key: database.MarkerCardKey(atomMarker), Payload: environment.MarkerAltitude{Recorded: &atomMarker.Altitude, RecordedDatumUnknown: true}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sampleTime := time.Date(2022, time.November, 18, 12, 0, 0, 0, time.UTC)
+	orion := radlabimport.Series{Dataset: radlabimport.Dataset{Instrument: "EAD"}, Spacecraft: "Orion", Body: "Moon", Trajectory: "Moon flyby"}
+	if err := radlabimport.SaveMonth(t.Context(), store, radlabimport.Month(sampleTime), map[radlabimport.Series][]radlabimport.Sample{
+		orion: {{Millis: sampleTime.UnixMilli(), Timestamp: sampleTime.Format(time.RFC3339), AbsorbedDose: "5"}},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	card := database.EnvironmentRecord{Key: database.MarkerCardKey(measurements[2]), Payload: environment.MarkerAltitude{SeaLevel: &altitude}}
