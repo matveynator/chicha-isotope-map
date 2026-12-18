@@ -238,7 +238,15 @@ jobs:
       - name: go mod tidy (POSIX)
         if: runner.os == 'macOS'
         shell: bash
-        run: go mod tidy
+        run: |
+          for delay in 5 15; do
+            if go mod tidy; then
+              exit 0
+            fi
+            echo "Retrying module preparation in ${delay}s"
+            sleep "$delay"
+          done
+          go mod tidy
 
       - name: go mod tidy (Windows)
         if: runner.os == 'Windows'

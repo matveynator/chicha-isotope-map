@@ -1463,7 +1463,7 @@ func TestParallelSyncStartsBothSources(t *testing.T) {
 				return nil
 			}
 		},
-		Archive:         func(<-chan struct{}, string, io.Writer) error { return nil },
+		Archive:         func(<-chan struct{}, string, string, io.Writer) error { return nil },
 		ArchiveProgress: func(context.Context) (tracksync.ArchiveProgress, error) { return tracksync.ArchiveProgress{}, nil },
 	}
 	done := make(chan error, 1)
@@ -1541,7 +1541,7 @@ func TestRadLabSyncResumesAndArchivesUnlocatedSamples(t *testing.T) {
 		}
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(header))}, nil
 	})}
-	if err := syncRadLabArchive(boundary, store, client, "restart", io.Discard, now); !errors.Is(err, context.Canceled) {
+	if err := syncRadLabArchive(boundary, store, client, "restart", "first-pass", io.Discard, now); !errors.Is(err, context.Canceled) {
 		t.Fatalf("interrupted archive: %v", err)
 	}
 	progress, err := loadRadLabProgress(t.Context(), store, "manual")
@@ -1550,14 +1550,21 @@ func TestRadLabSyncResumesAndArchivesUnlocatedSamples(t *testing.T) {
 	}
 	interrupted = false
 	requests = nil
-	if err := syncRadLabArchive(t.Context(), store, client, "continue", io.Discard, now); err != nil {
+	if err := syncRadLabArchive(t.Context(), store, client, "continue", "first-pass", io.Discard, now); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(requests, []string{"2006-02-01T00:00:00"}) {
 		t.Fatalf("resume requests: %v", requests)
 	}
-	if err := syncRadLabArchive(t.Context(), store, client, "restart", io.Discard, now); err != nil {
+	if err := saveRadLabProgress(t.Context(), store, "manual", progress); err != nil {
 		t.Fatal(err)
+	}
+	requests = nil
+	if err := syncRadLabArchive(t.Context(), store, client, "continue", "second-pass", io.Discard, now); err != nil {
+		t.Fatal(err)
+	}
+	if len(requests) == 0 || requests[0] != "2006-01-01T00:00:00" {
+		t.Fatalf("the new pass resumed an old archive checkpoint: %v", requests)
 	}
 	dataset := radlabimport.Dataset{Instrument: "DosTel1", Module: "Columbus"}
 	iss, err := store.EnvironmentMarkers(t.Context(), dataset.TrackID(radLabFirstMonth()), 0, 5)

@@ -2,6 +2,7 @@ package tracksync
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,12 @@ const progressKind = "track-sync"
 
 // Revisit tracks classified using the previous spaceflight criteria.
 const progressVersion = "v5"
+const parallelSessionKey = "parallel-session"
+
+type parallelSession struct {
+	ID, DEM string
+	Upper   int64
+}
 
 // Progress identifies the completed prefix and the last durable marker page.
 type Progress struct {
@@ -30,6 +37,7 @@ type Progress struct {
 	Recovered, Finished            bool
 	RetryAt                        time.Time
 	DEM                            string `json:"dem,omitempty"`
+	SessionID                      string `json:"sessionID,omitempty"`
 }
 
 type Runner struct {
@@ -39,14 +47,16 @@ type Runner struct {
 	Recover         func(<-chan struct{}, string) error
 	RepairOrbit     func(context.Context, string) (bool, error)
 	Link            func(context.Context, string, string, string) error
-	Archive         func(<-chan struct{}, string, io.Writer) error
+	Archive         func(stop <-chan struct{}, mode, sessionID string, out io.Writer) error
 	ArchiveProgress func(context.Context) (ArchiveProgress, error)
 	source          string
+	sessionID       string
 }
 
 type ArchiveProgress struct {
-	Finished bool
-	Resume   string
+	Finished  bool
+	Resume    string
+	SessionID string
 }
 
 func (runner Runner) Progress(ctx context.Context) (Progress, error) {
@@ -59,7 +69,7 @@ func (runner Runner) Progress(ctx context.Context) (Progress, error) {
 	if record := records[key]; record != nil {
 		err = json.Unmarshal(record, &progress)
 	}
-	if err == nil && progress.DEM != runner.DEM {
+	if err == nil && (progress.DEM != runner.DEM || progress.SessionID != runner.sessionID) {
 		progress = Progress{}
 	}
 	return progress, err
@@ -74,6 +84,7 @@ func (runner Runner) progressKey() string {
 
 func (runner Runner) save(ctx context.Context, progress Progress) error {
 	progress.DEM = runner.DEM
+	progress.SessionID = runner.sessionID
 	return runner.DB.SaveEnvironmentRecords(ctx, progressKind, []database.EnvironmentRecord{{Key: runner.progressKey(), Payload: progress}})
 }
 
@@ -174,30 +185,46 @@ type sourceSync struct {
 }
 
 func (runner Runner) runWithArchive(boundary context.Context, stop <-chan struct{}, mode string, out io.Writer) error {
+	var pass parallelSession
+	records, err := runner.DB.EnvironmentRecords(boundary, progressKind, []string{parallelSessionKey}, database.WorkloadEnvironment)
+	if err != nil {
+		return err
+	}
+	if payload := records[parallelSessionKey]; payload != nil {
+		if err := json.Unmarshal(payload, &pass); err != nil {
+			return err
+		}
+	}
 	archive, err := runner.ArchiveProgress(boundary)
 	if err != nil {
 		return err
 	}
 	var workers []Runner
 	var checkpoints []Progress
-	var upper int64
-	pending := archive.Resume != ""
+	if archive.SessionID != pass.ID {
+		archive = ArchiveProgress{}
+	}
+	upper := pass.Upper
+	pending := archive.Resume != "" || pass.ID != "" && !archive.Finished
 	parallel := false
 	for _, source := range []string{"safecast", "atomfast", "local"} {
 		worker := runner
 		worker.source = source
+		worker.sessionID = pass.ID
 		progress, err := worker.Progress(boundary)
 		if err != nil {
 			return err
 		}
 		workers = append(workers, worker)
 		checkpoints = append(checkpoints, progress)
-		upper = max(upper, progress.Upper)
-		pending = pending || progress.Upper != 0 && !progress.Finished
+		if pass.ID == "" {
+			upper = max(upper, progress.Upper)
+		}
+		pending = pending || !progress.Finished && (progress.Upper != 0 || pass.ID != "")
 		parallel = parallel || progress.Upper != 0 || progress.Finished
 	}
 	var legacy Progress
-	if !parallel && mode != "restart" {
+	if pass.ID == "" && !parallel && mode != "restart" {
 		legacy, err = runner.Progress(boundary)
 		if err != nil {
 			return err
@@ -207,7 +234,7 @@ func (runner Runner) runWithArchive(boundary context.Context, stop <-chan struct
 		}
 	}
 	if mode == "status" {
-		if !parallel {
+		if pass.ID == "" && !parallel {
 			if err := runner.runTracks(boundary, stop, mode, out, nil); err != nil {
 				return err
 			}
@@ -222,8 +249,8 @@ func (runner Runner) runWithArchive(boundary context.Context, stop <-chan struct
 		}
 		return err
 	}
-	restart := mode == "restart" || !pending
-	if restart || upper == 0 {
+	restart := mode == "restart" || !pending || pass.ID != "" && pass.DEM != runner.DEM
+	if restart || pass.ID == "" && upper == 0 {
 		upper, err = runner.DB.LatestEnvironmentMarkerID(boundary)
 		if err != nil {
 			return err
@@ -240,6 +267,14 @@ func (runner Runner) runWithArchive(boundary context.Context, stop <-chan struct
 			source = "local"
 		}
 		bySource[source] = append(bySource[source], target.Track)
+	}
+	if restart {
+		// Publish the pass before any worker starts. An older Finished record
+		// cannot suppress a worker even if this session stops immediately.
+		pass = parallelSession{ID: rand.Text(), DEM: runner.DEM, Upper: upper}
+		if err := runner.DB.SaveEnvironmentRecords(boundary, progressKind, []database.EnvironmentRecord{{Key: parallelSessionKey, Payload: pass}}); err != nil {
+			return err
+		}
 	}
 
 	boundary, cancel := context.WithCancel(boundary)
@@ -259,6 +294,7 @@ func (runner Runner) runWithArchive(boundary context.Context, stop <-chan struct
 	active := 0
 	for index, worker := range workers {
 		if restart || !checkpoints[index].Finished {
+			worker.sessionID = pass.ID
 			tracks := bySource[worker.source]
 			slices.Sort(tracks)
 			scope := sourceSync{upper: upper, tracks: tracks, legacy: legacy}
@@ -268,7 +304,7 @@ func (runner Runner) runWithArchive(boundary context.Context, stop <-chan struct
 	}
 	if restart || !archive.Finished {
 		active++
-		go func() { results <- runner.Archive(session, mode, writer) }()
+		go func() { results <- runner.Archive(session, mode, pass.ID, writer) }()
 	}
 	var failures error
 	var outputErr error
