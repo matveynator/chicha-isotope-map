@@ -5001,7 +5001,8 @@ document.addEventListener('DOMContentLoaded', function () {
 		'<a href="#" class="attr-link" data-info="api">' + translate('attr_api') + '</a> | ' +
     '<a href="#" class="attr-link" data-info="legal">' + translate('attr_legal') + '</a> | ' +
     '<a href="#" class="attr-link" data-info="sources">' + translate('attr_sources') + '</a> | ' +
-    '<a href="#" class="attr-link" data-info="license">' + translate('attr_license') + '</a>'
+    '<a href="#" class="attr-link" data-info="license">' + translate('attr_license') + '</a> | ' +
+    '<a href="/space">NASA RadLab</a>'
   );
   removeLegacyOSMTileCache()
     .then(function() {
@@ -6251,7 +6252,7 @@ function renderMarkerDetector(detectorName, trackID, clickable, labelKey, instru
       [belowGround ? 'marker_altitude_below' : 'marker_altitude_ground',
         Number.isFinite(groundMetres) ? Math.abs(groundMetres) : undefined,
         'meter', altitude.groundEstimated, belowGround ? '↓' : '↑'],
-      ['marker_altitude_recorded', altitude.recorded, 'meter', false, ''],
+      ['marker_altitude_recorded', altitude.recorded, 'meter', altitude.recordedDatumUnknown, ''],
       ['marker_snow_depth', altitude.snowDepthMM > 0 ? altitude.snowDepthMM : undefined, 'millimeter', true, '❄'],
       ['marker_air_temperature', altitude.airTemperature, 'celsius', true, ''],
       ['marker_device_temperature', altitude.deviceTemperature, 'celsius', false, '']

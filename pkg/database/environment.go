@@ -95,6 +95,32 @@ func (db *Database) EnvironmentRecords(ctx context.Context, kind string, keys []
 	return out, err
 }
 
+// EnvironmentRecordPage reads the current records in key order for a catalog.
+func (db *Database) EnvironmentRecordPage(ctx context.Context, kind, after string, limit int) ([]EnvironmentRecord, error) {
+	next := newPlaceholderGenerator(db.Driver)
+	query := formatSQL("SELECT record_key,payload FROM environment_records WHERE kind=%s AND record_key>%s ORDER BY record_key LIMIT %s", next(), next(), next())
+	if db.Driver == "clickhouse" {
+		query = "SELECT record_key,argMax(payload,version) FROM environment_records WHERE kind=? AND record_key>? GROUP BY record_key ORDER BY record_key LIMIT ?"
+	}
+	var records []EnvironmentRecord
+	err := db.withSerializedConnectionFor(ctx, WorkloadWebRead, func(boundary context.Context, connection *sql.DB) error {
+		rows, err := connection.QueryContext(boundary, query, kind, after, limit)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var key, payload string
+			if err := rows.Scan(&key, &payload); err != nil {
+				return err
+			}
+			records = append(records, EnvironmentRecord{Key: key, Payload: json.RawMessage(payload)})
+		}
+		return rows.Err()
+	})
+	return records, err
+}
+
 func (db *Database) readEnvironmentRecords(ctx context.Context, kinds, keys []string, lane WorkloadKind, receive func(kind, key, payload string)) error {
 	if len(keys) == 0 {
 		return nil
@@ -173,7 +199,7 @@ func (db *Database) saveEnvironmentGroupsForMarkers(ctx context.Context, markers
 	var changesMarkers bool
 	for _, group := range groups {
 		switch group.kind {
-		case "plane-agl", "plane-confirmed":
+		case "plane-agl", "plane-confirmed", spaceTrackKind:
 			for _, record := range group.records {
 				tracks = append(tracks, record.Key)
 			}

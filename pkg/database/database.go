@@ -3073,12 +3073,22 @@ func (db *Database) StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 		const pageSize = 256
 		const transportBatchSize = 100
 		var statuses map[string]AircraftStatus
+		var spaceTracks map[string]SpaceTrackEvidence
+		includeSpace := len(aircraft) != 0 && (aircraft[0] == AircraftOrbit || aircraft[0] == AircraftFlightAndOrbit)
 		for trackIndex, trackID := range trackIDs {
 			if trackIndex%transportBatchSize == 0 {
-				statuses, err = db.TrackAircraftStatuses(ctx, trackIDs[trackIndex:min(trackIndex+transportBatchSize, len(trackIDs))])
+				batch := trackIDs[trackIndex:min(trackIndex+transportBatchSize, len(trackIDs))]
+				statuses, err = db.TrackAircraftStatuses(ctx, batch)
 				if err != nil {
 					errCh <- err
 					return
+				}
+				if includeSpace {
+					spaceTracks, err = db.spaceTracks(ctx, batch)
+					if err != nil {
+						errCh <- err
+						return
+					}
 				}
 			}
 			var trackWhere strings.Builder
@@ -3100,12 +3110,22 @@ func (db *Database) StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
 					errCh <- err
 					return
 				}
+				if spaceTracks[trackID].Qualifies() {
+					for index := range page {
+						if page[index].Transport != OrbitTransport {
+							page[index].Transport, page[index].SpaceTrack = OrbitTransport, true
+						}
+					}
+				}
 				if err := db.LoadMarkerCards(ctx, page); err != nil {
 					errCh <- err
 					return
 				}
 				for _, marker := range page {
 					marker.TrackType = statuses[trackID].Transport(marker.Speed)
+					if marker.SpaceTrack {
+						marker.TrackType = OrbitTransport
+					}
 					select {
 					case out <- marker:
 					case <-ctx.Done():

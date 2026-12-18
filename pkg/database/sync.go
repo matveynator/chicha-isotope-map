@@ -14,13 +14,13 @@ import (
 // TrackSyncScope captures a stable upper bound for raw markers in a run.
 func (db *Database) TrackSyncScope(ctx context.Context) (int64, int64, error) {
 	var last, total int64
-	err := db.DB.QueryRowContext(ctx, `SELECT COALESCE(MAX(id),0),COUNT(DISTINCT trackID) FROM markers WHERE zoom=0 AND trackID<>''`).Scan(&last, &total)
+	err := db.DB.QueryRowContext(ctx, `SELECT COALESCE(MAX(id),0),COUNT(DISTINCT trackID) FROM markers WHERE zoom=0 AND trackID<>'' AND COALESCE(transport,'')<>'orbit'`).Scan(&last, &total)
 	return last, total, err
 }
 
 func (db *Database) TrackSyncIDs(ctx context.Context, after string, upper int64, limit int) ([]string, error) {
 	next := newPlaceholderGenerator(db.Driver)
-	query := formatSQL(`SELECT DISTINCT trackID FROM markers WHERE trackID>%s AND zoom=0 AND id<=%s ORDER BY trackID LIMIT %s`, next(), next(), next())
+	query := formatSQL(`SELECT DISTINCT trackID FROM markers WHERE trackID>%s AND zoom=0 AND id<=%s AND COALESCE(transport,'')<>'orbit' ORDER BY trackID LIMIT %s`, next(), next(), next())
 	rows, err := db.DB.QueryContext(ctx, query, after, upper, limit)
 	if err != nil {
 		return nil, err

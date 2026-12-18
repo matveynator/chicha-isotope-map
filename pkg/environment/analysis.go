@@ -21,14 +21,16 @@ type Point struct {
 
 // MarkerAltitude projects only the vertical measurements used by the map popup.
 type MarkerAltitude struct {
-	SnowDepthMM       *float64 `json:"snowDepthMM,omitempty"`
-	AirTemperature    *float64 `json:"airTemperature,omitempty"`
-	DeviceTemperature *float64 `json:"deviceTemperature,omitempty"`
-	SeaLevel          *float64 `json:"seaLevel,omitempty"`
-	AboveGround       *float64 `json:"aboveGround,omitempty"`
-	Recorded          *float64 `json:"recorded,omitempty"`
-	SeaLevelEstimated bool     `json:"seaLevelEstimated,omitempty"`
-	GroundEstimated   bool     `json:"groundEstimated,omitempty"`
+	SnowDepthMM          *float64 `json:"snowDepthMM,omitempty"`
+	AirTemperature       *float64 `json:"airTemperature,omitempty"`
+	DeviceTemperature    *float64 `json:"deviceTemperature,omitempty"`
+	SeaLevel             *float64 `json:"seaLevel,omitempty"`
+	AboveGround          *float64 `json:"aboveGround,omitempty"`
+	Recorded             *float64 `json:"recorded,omitempty"`
+	Ellipsoid            *float64 `json:"ellipsoid,omitempty"`
+	RecordedDatumUnknown bool     `json:"recordedDatumUnknown,omitempty"`
+	SeaLevelEstimated    bool     `json:"seaLevelEstimated,omitempty"`
+	GroundEstimated      bool     `json:"groundEstimated,omitempty"`
 }
 
 func AltitudeForMarker(details Details, geoidHeight *float64) MarkerAltitude {
@@ -38,8 +40,7 @@ func AltitudeForMarker(details Details, geoidHeight *float64) MarkerAltitude {
 	if altitude.AirTemperature == nil {
 		altitude.DeviceTemperature = original.Temperature
 	}
-	if original.Altitude == nil || !finiteAltitude(*original.Altitude) ||
-		original.Fix == "V" || original.Fix == "none" || original.FixQuality != nil && *original.FixQuality == 0 {
+	if !UsableAltitude(original) {
 		return altitude
 	}
 
@@ -49,9 +50,16 @@ func AltitudeForMarker(details Details, geoidHeight *float64) MarkerAltitude {
 		altitude.GroundEstimated = true
 	}
 	switch strings.ToUpper(strings.TrimSpace(original.Datum)) {
-	case "MSL", "EGM96":
+	case "MSL", "EGM96", "EGM2008":
 		altitude.SeaLevel = original.Altitude
+		if original.GeoidHeight != nil && finiteAltitude(*original.GeoidHeight) {
+			ellipsoid := *original.Altitude + *original.GeoidHeight
+			if finiteAltitude(ellipsoid) {
+				altitude.Ellipsoid = &ellipsoid
+			}
+		}
 	case "WGS84":
+		altitude.Ellipsoid = original.Altitude
 		if geoidHeight != nil && finiteAltitude(*geoidHeight) {
 			seaLevel := *original.Altitude - *geoidHeight
 			altitude.SeaLevel = &seaLevel
@@ -68,6 +76,8 @@ func AltitudeForMarker(details Details, geoidHeight *float64) MarkerAltitude {
 	}
 	if altitude.SeaLevel == nil && altitude.AboveGround == nil {
 		altitude.Recorded = original.Altitude
+		altitude.RecordedDatumUnknown = original.Datum == "" &&
+			(original.Format == "atomcloud-v2" || strings.HasPrefix(original.Provenance["altitude"], "atomfast:"))
 	}
 	return altitude
 }
@@ -76,14 +86,47 @@ func finiteAltitude(metres float64) bool {
 	return !math.IsNaN(metres) && !math.IsInf(metres, 0)
 }
 
+func UsableAltitude(original Original) bool {
+	fix := strings.ToUpper(strings.TrimSpace(original.Fix))
+	return original.Altitude != nil && finiteAltitude(*original.Altitude) &&
+		fix != "V" && fix != "NONE" && fix != "0" &&
+		(original.FixQuality == nil || *original.FixQuality > 0)
+}
+
+const SpaceAltitudeThreshold = 19_200 // Approximate Armstrong limit in metres.
+
+// SpaceAltitude uses Earth-referenced heights. The filter uses height above
+// sea level, so ellipsoidal measurements need a geoid.
+func SpaceAltitude(original Original, undulation func() *float64) (float64, bool) {
+	// The embedded EGM96 corrections are smaller than this margin.
+	if !UsableAltitude(original) || *original.Altitude < SpaceAltitudeThreshold-200 {
+		return 0, false
+	}
+	height := *original.Altitude
+	switch strings.ToUpper(strings.TrimSpace(original.Datum)) {
+	case "MSL", "EGM96", "EGM2008":
+	case "WGS84":
+		offset := undulation()
+		if offset == nil || !finiteAltitude(*offset) {
+			return 0, false
+		}
+		height -= *offset
+	default:
+		return 0, false
+	}
+	return height, height > SpaceAltitudeThreshold
+}
+
 func CalculateTerrain(original Original, terrain Terrain, undulation *float64) Terrain {
-	if original.Altitude == nil || terrain.Ground == nil || !finiteAltitude(*original.Altitude) || !finiteAltitude(*terrain.Ground) || original.Fix == "V" || original.Fix == "none" || original.FixQuality != nil && *original.FixQuality == 0 {
+	if !UsableAltitude(original) || terrain.Ground == nil || !finiteAltitude(*terrain.Ground) {
 		return terrain
 	}
 	altitude := *original.Altitude
 	switch {
 	case original.Datum == terrain.Datum && terrain.Datum != "":
-	case original.Datum == "MSL" && terrain.Datum == "EGM96" && safecastGPSAltitude(original.Format):
+	case original.Datum == "MSL" && terrain.Datum == "EGM96" &&
+		(safecastGPSAltitude(original.Format) || strings.HasPrefix(original.Provenance["altitudeDatum"], "safecast:") ||
+			strings.HasPrefix(original.Provenance["altitude"], "safecast:")):
 		// These logs report GPS altitude above sea level, so the DEM gives an estimated clearance.
 	case original.Datum == "WGS84" && terrain.Datum == "EGM96" && undulation != nil:
 		altitude -= *undulation

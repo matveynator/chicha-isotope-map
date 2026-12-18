@@ -356,6 +356,13 @@ func (db *Database) MarkerTrackBounds(ctx context.Context, trackID string, zoom 
 	if altitude.Valid && !math.IsNaN(altitude.Float64) && !math.IsInf(altitude.Float64, 0) {
 		bounds.MaxAltitudeM = &altitude.Float64
 	}
+	if err == nil && zoom == 0 {
+		var space SpaceTrackEvidence
+		space, err = db.SpaceTrack(ctx, trackID)
+		if space.Altitude > 0 && (bounds.MaxAltitudeM == nil || space.Altitude > *bounds.MaxAltitudeM) {
+			bounds.MaxAltitudeM = &space.Altitude
+		}
+	}
 	return bounds, err == nil, err
 }
 

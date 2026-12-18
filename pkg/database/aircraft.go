@@ -52,6 +52,15 @@ func (db *Database) SaveAircraftInputs(ctx context.Context, kind string, records
 	return db.saveEnvironmentGroups(ctx, environmentRecordGroup{kind, records}, environmentRecordGroup{aircraftInputsKind, revisions})
 }
 
+// SaveRecoveredOriginals makes newly recovered heights visible even while DEM
+// coverage is pending and marks the aircraft calculation for another pass.
+func (db *Database) SaveRecoveredOriginals(ctx context.Context, track string, records, cards []EnvironmentRecord, markers []Marker) error {
+	return db.saveEnvironmentGroupsForMarkers(ctx, markers,
+		environmentRecordGroup{"recovered-original", records},
+		environmentRecordGroup{aircraftInputsKind, aircraftInputRevisions(map[string]struct{}{track: {}})},
+		environmentRecordGroup{MarkerCardTerrainKind, cards})
+}
+
 func aircraftInputRevisions(changedTracks map[string]struct{}) []EnvironmentRecord {
 	revisions := make([]EnvironmentRecord, 0, len(changedTracks))
 	if len(changedTracks) != 0 {

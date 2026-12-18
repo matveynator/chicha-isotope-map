@@ -53,7 +53,7 @@ func (db *Database) loadMarkerCards(ctx context.Context, markers []Marker, cache
 	unique := make([]string, 0, len(markers))
 	seen := make(map[string]struct{}, len(markers))
 	for index, marker := range markers {
-		if marker.Transport == OrbitTransport {
+		if marker.Transport == OrbitTransport && !marker.SpaceTrack {
 			if marker.AltitudeValid {
 				recorded := marker.Altitude
 				markers[index].PopupAltitude = &environment.MarkerAltitude{Recorded: &recorded}
@@ -305,7 +305,7 @@ func (db *Database) streamMarkerCards(ctx context.Context, track string, zoom in
 		orbital := track != "" || aircraft == AircraftInclude || aircraft == AircraftOrbit || aircraft == AircraftFlightAndOrbit
 		columns := "id,doseRate,date,lon,lat,countRate,zoom,speed,trackID,COALESCE(device_name, '') AS device_name"
 		if orbital {
-			columns += `, CASE WHEN transport='orbit' THEN 1 ELSE 0 END AS orbital,
+			columns += `, CASE WHEN transport='orbit' THEN 1 WHEN (` + spaceTrackPredicate(db.Driver, false) + `) THEN 2 ELSE 0 END AS orbital,
 				CASE WHEN transport='orbit' THEN altitude END AS orbit_height,
 				CASE WHEN transport='orbit' THEN COALESCE(detector,'') ELSE '' END AS orbit_detector`
 		}
@@ -543,7 +543,7 @@ func (db *Database) markerCardPage(ctx context.Context, query string, args []any
 	}
 	var last MarkerCardPosition
 	var sourceRows int
-	var orbital bool
+	var orbital int
 	var altitude sql.NullFloat64
 	destinations := []any{&marker.ID, &marker.DoseRate, &marker.Date, &marker.Lon, &marker.Lat,
 		&marker.CountRate, &marker.Zoom, &marker.Speed, &marker.TrackID, &marker.DeviceName}
@@ -559,9 +559,13 @@ func (db *Database) markerCardPage(ctx context.Context, query string, args []any
 		}
 		if includeOrbit {
 			marker.Transport, marker.TrackType = "", ""
+			marker.SpaceTrack = orbital == 2
 			marker.Altitude, marker.AltitudeValid = altitude.Float64, altitude.Valid
-			if orbital {
+			if orbital != 0 {
 				marker.Transport, marker.TrackType = OrbitTransport, "plane"
+			}
+			if marker.SpaceTrack {
+				marker.TrackType = OrbitTransport
 			}
 		}
 		if timing != nil && len(page) == 0 {

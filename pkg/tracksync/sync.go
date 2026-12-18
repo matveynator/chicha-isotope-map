@@ -18,8 +18,8 @@ import (
 
 const progressKind = "track-sync"
 
-// Restart older checkpoints because they may have skipped weather enrichment.
-const progressVersion = "v3"
+// Revisit tracks classified using the previous spaceflight criteria.
+const progressVersion = "v5"
 
 // Progress identifies the completed prefix and the last durable marker page.
 type Progress struct {
@@ -31,12 +31,19 @@ type Progress struct {
 }
 
 type Runner struct {
-	DB          *database.Database
-	DEM         string
-	Refresh     chan<- enrichment.RefreshRequest
-	Recover     func(<-chan struct{}, string) error
-	RepairOrbit func(context.Context, string) (bool, error)
-	Link        func(context.Context, string, string, string) error
+	DB              *database.Database
+	DEM             string
+	Refresh         chan<- enrichment.RefreshRequest
+	Recover         func(<-chan struct{}, string) error
+	RepairOrbit     func(context.Context, string) (bool, error)
+	Link            func(context.Context, string, string, string) error
+	Archive         func(<-chan struct{}, string, io.Writer) error
+	ArchiveProgress func(context.Context) (ArchiveProgress, error)
+}
+
+type ArchiveProgress struct {
+	Finished bool
+	Resume   string
 }
 
 func (runner Runner) Progress(ctx context.Context) (Progress, error) {
@@ -143,6 +150,100 @@ func (runner Runner) Run(stop <-chan struct{}, mode string, out io.Writer) error
 		_, err = fmt.Fprintf(out, "Полёт подтверждён: %s\n", track)
 		return err
 	}
+	if runner.Archive != nil {
+		return runner.runWithArchive(boundary, stop, mode, out)
+	}
+	return runner.runTracks(boundary, stop, mode, out)
+}
+
+func (runner Runner) runWithArchive(boundary context.Context, stop <-chan struct{}, mode string, out io.Writer) error {
+	progress, err := runner.Progress(boundary)
+	if err != nil {
+		return err
+	}
+	archive, err := runner.ArchiveProgress(boundary)
+	if err != nil {
+		return err
+	}
+	if mode == "status" {
+		if err := runner.runTracks(boundary, stop, mode, out); err != nil {
+			return err
+		}
+		if archive.Resume != "" {
+			_, err = io.WriteString(out, archive.Resume)
+		}
+		return err
+	}
+
+	boundary, cancel := context.WithCancel(boundary)
+	defer cancel()
+	session := make(chan struct{})
+	done := make(chan struct{})
+	go func(stop, done <-chan struct{}) {
+		defer close(session)
+		select {
+		case <-stop:
+		case <-done:
+		}
+	}(stop, done)
+	output := make(chan string)
+	results := make(chan error, 2)
+	writer := syncOutput{output, session}
+	active := 0
+	if mode == "restart" || !progress.Finished || archive.Resume == "" {
+		active++
+		go func() { results <- runner.runTracks(boundary, session, mode, writer) }()
+	}
+	if mode == "restart" || !archive.Finished || progress.Upper == 0 || progress.Finished {
+		active++
+		go func() { results <- runner.Archive(session, mode, writer) }()
+	}
+	var failures error
+	var outputErr error
+	for active > 0 {
+		select {
+		case <-stop:
+			outputErr = context.Canceled
+			stop = nil
+			cancel()
+			close(done)
+			done = nil
+		case line := <-output:
+			if outputErr == nil {
+				if _, err := io.WriteString(out, line); err != nil {
+					outputErr = err
+					stop = nil
+					cancel()
+					close(done)
+					done = nil
+				}
+			}
+		case err := <-results:
+			active--
+			failures = errors.Join(failures, err)
+		}
+	}
+	if done != nil {
+		close(done)
+	}
+	return errors.Join(outputErr, failures)
+}
+
+type syncOutput struct {
+	lines   chan<- string
+	session <-chan struct{}
+}
+
+func (writer syncOutput) Write(message []byte) (int, error) {
+	select {
+	case writer.lines <- string(message):
+		return len(message), nil
+	case <-writer.session:
+		return 0, io.ErrClosedPipe
+	}
+}
+
+func (runner Runner) runTracks(boundary context.Context, stop <-chan struct{}, mode string, out io.Writer) error {
 	progress, err := runner.Progress(boundary)
 	if err != nil {
 		return err

@@ -1,0 +1,18 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, sans-serif;
+  background: Canvas;
+  color: CanvasText;
+}
+
+body { margin: 0; }
+main { max-width: 62rem; margin: auto; padding: 1.5rem; }
+nav, .space-actions { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; }
+nav { justify-content: space-between; }
+h1 { margin: 1.5rem 0 1rem; font-size: clamp(1.7rem, 5vw, 2.8rem); }
+form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: .9rem; }
+label { min-width: 0; display: grid; gap: .35rem; }
+input, select, button { font: inherit; border: 1px solid GrayText; border-radius: .4rem; padding: .5rem; min-width: 0; }
+button { cursor: pointer; }
+.space-actions { align-self: end; }
+#space-chart { width: 100%; height: clamp(15rem, 42vh, 26rem); }

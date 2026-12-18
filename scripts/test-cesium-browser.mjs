@@ -191,7 +191,27 @@ try {
     await call('Page.navigate',{url:origin+'/?'+query+bounds});
     await until(`performance.timeOrigin !== ${previousOrigin} && document.querySelector("#sfPlane") !== null`,'Map controls missing');
   }
-  if (repeats) {
+  if (process.argv[3] === 'space') {
+    await call('Page.navigate', {url: origin + '/trackid/browser-space-altitude?view=3d&speed=orbit'});
+    await until(`window.testCesiumPoints && [...testCesiumPoints.values()].some(point =>
+      point.id.sourceMarker?.trackID === 'browser-space-altitude' &&
+      point.id.sourceMarker?.speed === 0 &&
+      Math.abs(Cesium.Cartographic.fromCartesian(point.position).height - 2200000) < 1)`,
+      'The measured space altitude should render without orbital speed');
+    await call('Page.navigate', {url: origin + '/trackid/browser-atomfast?view=3d&speed=plane'});
+    await until(`window.testCesiumPoints && [...testCesiumPoints.values()].some(point =>
+      point.id.sourceMarker?.trackID === 'browser-atomfast' &&
+      point.id.sourceMarker?.popupAltitude?.recordedDatumUnknown &&
+      Math.abs(Cesium.Cartographic.fromCartesian(point.position).height - 8450) < 1)`,
+      'The AtomCloud aircraft lost its estimated display height');
+    await call('Page.navigate', {url: origin + '/space'});
+    await until(`document.getElementById('spacecraft')?.value === 'Orion'`, 'The archive should list spacecraft without coordinates');
+    await run("document.getElementById('space-plot').click()");
+    await until(`!document.getElementById('space-chart')?.hidden && document.getElementById('space-status')?.textContent.includes('µGy/h')`,
+      'The archive did not chart the Orion reading');
+    assert(!errors.length && !failed.length, JSON.stringify({errors, failed}));
+    console.log('Cesium space track, AtomCloud height and RadLab archive passed');
+  } else if (repeats) {
     const simulatedRTT = Number(process.env.PELORA_BENCH_CDP_RTT || 0);
     if (simulatedRTT) {
       const throughput = Number(process.env.PELORA_BENCH_CDP_MBPS || 20) * 125000;

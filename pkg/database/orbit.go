@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 )
@@ -13,6 +14,74 @@ const orbitRevisionKind = "orbit-revision-v1"
 const orbitCalculationKind = "orbit-calculation"
 const orbitCalculationVersion = "coordinates-first-v3"
 const orbitReferenceKind = "orbit-track-reference"
+const spaceTrackKind = "space-altitude-v1"
+
+const MaxAircraftSpeed = 1000 // Metres per second.
+
+func AboveAircraftSpeed(speed float64) bool {
+	return speed > MaxAircraftSpeed && !math.IsInf(speed, 0)
+}
+
+type SpaceTrackEvidence struct {
+	Altitude float64 `json:"altitude,omitempty"`
+	Speed    float64 `json:"speed,omitempty"`
+}
+
+func (evidence SpaceTrackEvidence) Qualifies() bool {
+	return evidence.Altitude > 0 || AboveAircraftSpeed(evidence.Speed)
+}
+
+func (db *Database) SpaceTrack(ctx context.Context, track string) (SpaceTrackEvidence, error) {
+	tracks, err := db.spaceTracks(ctx, []string{track})
+	return tracks[track], err
+}
+
+func (db *Database) spaceTracks(ctx context.Context, tracks []string) (map[string]SpaceTrackEvidence, error) {
+	records, err := db.EnvironmentRecords(ctx, spaceTrackKind, tracks, WorkloadWebRead)
+	if err != nil {
+		return nil, err
+	}
+	evidenceByTrack := make(map[string]SpaceTrackEvidence, len(records))
+	for track, payload := range records {
+		var evidence SpaceTrackEvidence
+		var target any = &evidence
+		// Earlier records stored the maximum altitude as a number.
+		if len(payload) > 0 && payload[0] != '{' {
+			target = &evidence.Altitude
+		}
+		if err := json.Unmarshal(payload, target); err != nil {
+			return nil, err
+		}
+		evidenceByTrack[track] = evidence
+	}
+	return evidenceByTrack, nil
+}
+
+func (db *Database) SaveSpaceTrack(ctx context.Context, track string, evidence SpaceTrackEvidence) error {
+	previous, err := db.SpaceTrack(ctx, track)
+	if err != nil || previous == evidence {
+		return err
+	}
+	var payload any
+	if evidence.Qualifies() {
+		payload = evidence
+	}
+	return db.saveEnvironmentGroups(ctx,
+		environmentRecordGroup{spaceTrackKind, []EnvironmentRecord{{Key: track, Payload: payload}}},
+		environmentRecordGroup{orbitRevisionKind, []EnvironmentRecord{{Key: "", Payload: time.Now().UnixNano()}}})
+}
+
+func spaceTrackPredicate(driver string, wide bool) string {
+	if driver == "clickhouse" {
+		return "trackID IN (SELECT record_key FROM environment_records WHERE kind='" + spaceTrackKind +
+			"' GROUP BY record_key HAVING argMax(payload,version)<>'null')"
+	}
+	const condition = "kind='" + spaceTrackKind + "' AND payload<>'null'"
+	if !wide && (driver == "sqlite" || driver == "pgx") {
+		return "EXISTS (SELECT 1 FROM environment_records WHERE " + condition + " AND record_key=markers.trackID)"
+	}
+	return "trackID IN (SELECT record_key FROM environment_records WHERE " + condition + ")"
+}
 
 func orbitProjection(track, publicID string) []environmentRecordGroup {
 	revision := time.Now().UnixNano()
