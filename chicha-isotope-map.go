@@ -5579,13 +5579,14 @@ const (
 type radLabProgress struct {
 	Next, Until, RecentAt, RetryAt time.Time
 	Finished                       bool
+	SessionID                      string `json:"sessionID,omitempty"`
 }
 
 type radLabRequest struct {
-	mode  string
-	stop  <-chan struct{}
-	out   io.Writer
-	reply chan<- error
+	mode, sessionID string
+	stop            <-chan struct{}
+	out             io.Writer
+	reply           chan<- error
 }
 
 func radLabFirstMonth() time.Time {
@@ -5650,28 +5651,28 @@ func runRadLabRequest(parent context.Context, store *database.Database, client *
 	go cancelOnSessionClose(request.stop, boundary.Done(), cancel)
 	err := boundary.Err()
 	if err == nil {
-		err = syncRadLabArchive(boundary, store, client, request.mode, request.out, time.Now())
+		err = syncRadLabArchive(boundary, store, client, request.mode, request.sessionID, request.out, time.Now())
 	}
 	request.reply <- err
 }
 
 func radLabSyncProgress(boundary context.Context, store *database.Database) (tracksync.ArchiveProgress, error) {
 	progress, err := loadRadLabProgress(boundary, store, "manual")
-	info := tracksync.ArchiveProgress{Finished: progress.Finished}
+	info := tracksync.ArchiveProgress{Finished: progress.Finished, SessionID: progress.SessionID}
 	if err == nil && !progress.Next.IsZero() && !progress.Finished {
 		info.Resume = fmt.Sprintf("NASA RadLab: продолжение с %s.\n", progress.Next.Format("2006-01"))
 	}
 	return info, err
 }
 
-func syncRadLabArchive(boundary context.Context, store *database.Database, client *http.Client, mode string, out io.Writer, now time.Time) error {
+func syncRadLabArchive(boundary context.Context, store *database.Database, client *http.Client, mode, sessionID string, out io.Writer, now time.Time) error {
 	const key = "manual"
 	progress, err := loadRadLabProgress(boundary, store, key)
 	if err != nil {
 		return err
 	}
-	if mode == "restart" || progress.Next.IsZero() || progress.Finished {
-		progress = radLabProgress{Next: radLabFirstMonth()}
+	if mode == "restart" || progress.SessionID != sessionID || progress.Next.IsZero() || progress.Finished {
+		progress = radLabProgress{Next: radLabFirstMonth(), SessionID: sessionID}
 	}
 	progress.Until = now.UTC().Truncate(time.Second)
 	if err := saveRadLabProgress(boundary, store, key, progress); err != nil {
@@ -11821,12 +11822,12 @@ func newSyncRunner(store *database.Database, refresh chan<- enrichment.RefreshRe
 		runner.ArchiveProgress = func(boundary context.Context) (tracksync.ArchiveProgress, error) {
 			return radLabSyncProgress(boundary, store)
 		}
-		runner.Archive = func(stop <-chan struct{}, mode string, out io.Writer) error {
+		runner.Archive = func(stop <-chan struct{}, mode, sessionID string, out io.Writer) error {
 			reply := make(chan error, 1)
 			select {
 			case <-stop:
 				return context.Canceled
-			case radlab <- radLabRequest{mode: mode, stop: stop, out: out, reply: reply}:
+			case radlab <- radLabRequest{mode: mode, sessionID: sessionID, stop: stop, out: out, reply: reply}:
 			}
 			return <-reply
 		}
