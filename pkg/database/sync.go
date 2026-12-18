@@ -37,8 +37,44 @@ func (db *Database) TrackSyncIDs(ctx context.Context, after string, upper int64,
 	return tracks, rows.Err()
 }
 
+type TrackSyncTarget struct {
+	Track, Source string
+}
+
+// TrackSyncTargets assigns each track to one worker for the session, including
+// older imports linked to an upstream source under a different track ID.
+func (db *Database) TrackSyncTargets(ctx context.Context, upper int64) ([]TrackSyncTarget, error) {
+	query := formatSQL(`SELECT trackID, CASE
+		WHEN trackID IN (SELECT track_id FROM import_history WHERE status='imported' AND source='safecast') THEN 'safecast'
+		WHEN trackID IN (SELECT track_id FROM import_history WHERE status='imported' AND source='atomfast') THEN 'atomfast'
+		ELSE '' END
+		FROM (SELECT DISTINCT trackID FROM markers
+		      WHERE zoom=0 AND trackID<>'' AND COALESCE(transport,'')<>'orbit' AND id<=%s) sync_tracks`, placeholder(db.Driver, 1))
+	rows, err := db.DB.QueryContext(ctx, query, upper)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var targets []TrackSyncTarget
+	for rows.Next() {
+		var target TrackSyncTarget
+		if err := rows.Scan(&target.Track, &target.Source); err != nil {
+			return nil, err
+		}
+		if target.Source == "" {
+			source, id, prefixed := strings.Cut(target.Track, "-")
+			if number, err := strconv.ParseInt(id, 10, 64); prefixed && err == nil && number > 0 &&
+				(source == "safecast" || source == "atomfast") {
+				target.Source = source
+			}
+		}
+		targets = append(targets, target)
+	}
+	return targets, rows.Err()
+}
+
 func (db *Database) TrackImportSources(ctx context.Context, track string) ([]ImportHistory, error) {
-	query := formatSQL(`SELECT DISTINCT source,source_id FROM import_history WHERE track_id=%s AND status='imported' ORDER BY source,source_id`, placeholder(db.Driver, 1))
+	query := formatSQL(`SELECT DISTINCT source,source_id FROM import_history WHERE track_id=%s AND status='imported' AND source IN ('safecast','atomfast') ORDER BY source,source_id`, placeholder(db.Driver, 1))
 	rows, err := db.DB.QueryContext(ctx, query, track)
 	if err != nil {
 		return nil, err

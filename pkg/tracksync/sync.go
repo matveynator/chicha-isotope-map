@@ -8,6 +8,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -39,6 +41,7 @@ type Runner struct {
 	Link            func(context.Context, string, string, string) error
 	Archive         func(<-chan struct{}, string, io.Writer) error
 	ArchiveProgress func(context.Context) (ArchiveProgress, error)
+	source          string
 }
 
 type ArchiveProgress struct {
@@ -48,11 +51,12 @@ type ArchiveProgress struct {
 
 func (runner Runner) Progress(ctx context.Context) (Progress, error) {
 	var progress Progress
-	records, err := runner.DB.EnvironmentRecords(ctx, progressKind, []string{progressVersion}, database.WorkloadEnvironment)
+	key := runner.progressKey()
+	records, err := runner.DB.EnvironmentRecords(ctx, progressKind, []string{key}, database.WorkloadEnvironment)
 	if err != nil {
 		return progress, err
 	}
-	if record := records[progressVersion]; record != nil {
+	if record := records[key]; record != nil {
 		err = json.Unmarshal(record, &progress)
 	}
 	if err == nil && progress.DEM != runner.DEM {
@@ -61,9 +65,16 @@ func (runner Runner) Progress(ctx context.Context) (Progress, error) {
 	return progress, err
 }
 
+func (runner Runner) progressKey() string {
+	if runner.source == "" {
+		return progressVersion
+	}
+	return "v6:" + runner.source
+}
+
 func (runner Runner) save(ctx context.Context, progress Progress) error {
 	progress.DEM = runner.DEM
-	return runner.DB.SaveEnvironmentRecords(ctx, progressKind, []database.EnvironmentRecord{{Key: progressVersion, Payload: progress}})
+	return runner.DB.SaveEnvironmentRecords(ctx, progressKind, []database.EnvironmentRecord{{Key: runner.progressKey(), Payload: progress}})
 }
 
 func (runner Runner) pause(ctx context.Context, stop <-chan struct{}, progress *Progress, out io.Writer, operation string, failure error) error {
@@ -153,26 +164,82 @@ func (runner Runner) Run(stop <-chan struct{}, mode string, out io.Writer) error
 	if runner.Archive != nil {
 		return runner.runWithArchive(boundary, stop, mode, out)
 	}
-	return runner.runTracks(boundary, stop, mode, out)
+	return runner.runTracks(boundary, stop, mode, out, nil)
+}
+
+type sourceSync struct {
+	upper  int64
+	tracks []string
+	legacy Progress
 }
 
 func (runner Runner) runWithArchive(boundary context.Context, stop <-chan struct{}, mode string, out io.Writer) error {
-	progress, err := runner.Progress(boundary)
-	if err != nil {
-		return err
-	}
 	archive, err := runner.ArchiveProgress(boundary)
 	if err != nil {
 		return err
 	}
-	if mode == "status" {
-		if err := runner.runTracks(boundary, stop, mode, out); err != nil {
+	var workers []Runner
+	var checkpoints []Progress
+	var upper int64
+	pending := archive.Resume != ""
+	parallel := false
+	for _, source := range []string{"safecast", "atomfast", "local"} {
+		worker := runner
+		worker.source = source
+		progress, err := worker.Progress(boundary)
+		if err != nil {
 			return err
+		}
+		workers = append(workers, worker)
+		checkpoints = append(checkpoints, progress)
+		upper = max(upper, progress.Upper)
+		pending = pending || progress.Upper != 0 && !progress.Finished
+		parallel = parallel || progress.Upper != 0 || progress.Finished
+	}
+	var legacy Progress
+	if !parallel && mode != "restart" {
+		legacy, err = runner.Progress(boundary)
+		if err != nil {
+			return err
+		}
+		if !legacy.Finished && legacy.Upper != 0 {
+			upper, pending = legacy.Upper, true
+		}
+	}
+	if mode == "status" {
+		if !parallel {
+			if err := runner.runTracks(boundary, stop, mode, out, nil); err != nil {
+				return err
+			}
+		}
+		for _, worker := range workers {
+			if err := worker.runTracks(boundary, stop, mode, out, nil); err != nil {
+				return err
+			}
 		}
 		if archive.Resume != "" {
 			_, err = io.WriteString(out, archive.Resume)
 		}
 		return err
+	}
+	restart := mode == "restart" || !pending
+	if restart || upper == 0 {
+		upper, err = runner.DB.LatestEnvironmentMarkerID(boundary)
+		if err != nil {
+			return err
+		}
+	}
+	targets, err := runner.DB.TrackSyncTargets(boundary, upper)
+	if err != nil {
+		return err
+	}
+	bySource := make(map[string][]string, len(workers))
+	for _, target := range targets {
+		source := target.Source
+		if source == "" {
+			source = "local"
+		}
+		bySource[source] = append(bySource[source], target.Track)
 	}
 
 	boundary, cancel := context.WithCancel(boundary)
@@ -187,14 +254,19 @@ func (runner Runner) runWithArchive(boundary context.Context, stop <-chan struct
 		}
 	}(stop, done)
 	output := make(chan string)
-	results := make(chan error, 2)
+	results := make(chan error, len(workers)+1)
 	writer := syncOutput{output, session}
 	active := 0
-	if mode == "restart" || !progress.Finished || archive.Resume == "" {
-		active++
-		go func() { results <- runner.runTracks(boundary, session, mode, writer) }()
+	for index, worker := range workers {
+		if restart || !checkpoints[index].Finished {
+			tracks := bySource[worker.source]
+			slices.Sort(tracks)
+			scope := sourceSync{upper: upper, tracks: tracks, legacy: legacy}
+			active++
+			go func() { results <- worker.runTracks(boundary, session, mode, writer, &scope) }()
+		}
 	}
-	if mode == "restart" || !archive.Finished || progress.Upper == 0 || progress.Finished {
+	if restart || !archive.Finished {
 		active++
 		go func() { results <- runner.Archive(session, mode, writer) }()
 	}
@@ -234,6 +306,18 @@ type syncOutput struct {
 	session <-chan struct{}
 }
 
+type sourceOutput struct {
+	source string
+	out    io.Writer
+}
+
+func (writer sourceOutput) Write(message []byte) (int, error) {
+	if _, err := io.WriteString(writer.out, "["+writer.source+"] "+string(message)); err != nil {
+		return 0, err
+	}
+	return len(message), nil
+}
+
 func (writer syncOutput) Write(message []byte) (int, error) {
 	select {
 	case writer.lines <- string(message):
@@ -243,10 +327,13 @@ func (writer syncOutput) Write(message []byte) (int, error) {
 	}
 }
 
-func (runner Runner) runTracks(boundary context.Context, stop <-chan struct{}, mode string, out io.Writer) error {
+func (runner Runner) runTracks(boundary context.Context, stop <-chan struct{}, mode string, out io.Writer, scope *sourceSync) error {
 	progress, err := runner.Progress(boundary)
 	if err != nil {
 		return err
+	}
+	if runner.source != "" {
+		out = sourceOutput{runner.source, out}
 	}
 	if mode == "status" {
 		if progress.Upper != 0 && !progress.Finished {
@@ -258,6 +345,12 @@ func (runner Runner) runTracks(boundary context.Context, stop <-chan struct{}, m
 		}
 		return err
 	}
+	if scope != nil && mode != "restart" && progress.Upper == 0 && !scope.legacy.Finished && scope.legacy.Upper != 0 {
+		progress = scope.legacy
+		if _, found := slices.BinarySearch(scope.tracks, progress.Track); !found {
+			progress.Track, progress.After, progress.Recovered, progress.RetryAt = "", 0, false, time.Time{}
+		}
+	}
 	if mode != "restart" && time.Now().Before(progress.RetryAt) {
 		if _, err := fmt.Fprintf(out, "Следующая попытка после %s.\n", progress.RetryAt.Local().Format(time.RFC3339)); err != nil {
 			return err
@@ -267,11 +360,19 @@ func (runner Runner) runTracks(boundary context.Context, stop <-chan struct{}, m
 		}
 	}
 	if mode == "restart" || progress.Finished || progress.Upper == 0 {
-		upper, total, err := runner.DB.TrackSyncScope(boundary)
-		if err != nil {
-			return err
+		if scope != nil {
+			progress = Progress{Upper: scope.upper}
+		} else {
+			upper, total, err := runner.DB.TrackSyncScope(boundary)
+			if err != nil {
+				return err
+			}
+			progress = Progress{Upper: upper, Total: total}
 		}
-		progress = Progress{Upper: upper, Total: total}
+	}
+	if scope != nil {
+		progress.Total = int64(len(scope.tracks))
+		progress.Completed = int64(syncTrackStart(scope.tracks, progress.Through))
 	}
 	if err := runner.save(boundary, progress); err != nil {
 		return err
@@ -280,9 +381,15 @@ func (runner Runner) runTracks(boundary context.Context, stop <-chan struct{}, m
 		return err
 	}
 	for {
-		tracks, err := runner.DB.TrackSyncIDs(boundary, progress.Through, progress.Upper, 64)
-		if err != nil {
-			return err
+		var tracks []string
+		if scope != nil {
+			start := syncTrackStart(scope.tracks, progress.Through)
+			tracks = scope.tracks[start:min(len(scope.tracks), start+64)]
+		} else {
+			tracks, err = runner.DB.TrackSyncIDs(boundary, progress.Through, progress.Upper, 64)
+			if err != nil {
+				return err
+			}
 		}
 		if len(tracks) == 0 {
 			progress.Finished = true
@@ -339,6 +446,10 @@ func (runner Runner) runTracks(boundary context.Context, stop <-chan struct{}, m
 			}
 		}
 	}
+}
+
+func syncTrackStart(tracks []string, through string) int {
+	return sort.Search(len(tracks), func(index int) bool { return tracks[index] > through })
 }
 
 func (runner Runner) refresh(stop <-chan struct{}, track string, after int64) enrichment.RefreshResult {
