@@ -25,7 +25,7 @@ func TestAltitudeForMarkerDistinguishesHeightReferences(t *testing.T) {
 			MarkerAltitude{SeaLevel: pointer(1248.0), AboveGround: pointer(63.0), SeaLevelEstimated: true}},
 		{"unknown reference", Original{Altitude: pointer(120.0)}, Terrain{Ground: pointer(100.0), Datum: "EGM96"},
 			MarkerAltitude{Recorded: pointer(120.0)}},
-		{"missing altitude", Original{}, Terrain{Ground: pointer(100.0), Datum: "EGM96"}, MarkerAltitude{}},
+		{"missing altitude", Original{}, Terrain{Ground: pointer(100.0), Datum: "EGM96"}, MarkerAltitude{TerrainElevation: pointer(100.0)}},
 		{"invalid GPS fix", Original{Altitude: pointer(120.0), Datum: "MSL", Fix: "V"}, Terrain{}, MarkerAltitude{}},
 	} {
 		t.Run(test.name, func(t *testing.T) {

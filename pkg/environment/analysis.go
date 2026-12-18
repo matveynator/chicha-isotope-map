@@ -28,6 +28,7 @@ type MarkerAltitude struct {
 	AboveGround          *float64 `json:"aboveGround,omitempty"`
 	Recorded             *float64 `json:"recorded,omitempty"`
 	Ellipsoid            *float64 `json:"ellipsoid,omitempty"`
+	TerrainElevation     *float64 `json:"terrainElevation,omitempty"`
 	RecordedDatumUnknown bool     `json:"recordedDatumUnknown,omitempty"`
 	SeaLevelEstimated    bool     `json:"seaLevelEstimated,omitempty"`
 	GroundEstimated      bool     `json:"groundEstimated,omitempty"`
@@ -41,6 +42,7 @@ func AltitudeForMarker(details Details, geoidHeight *float64) MarkerAltitude {
 		altitude.DeviceTemperature = original.Temperature
 	}
 	if !UsableAltitude(original) {
+		altitude.TerrainElevation = TerrainElevationForMarker(original, conditions.Terrain)
 		return altitude
 	}
 
@@ -80,6 +82,19 @@ func AltitudeForMarker(details Details, geoidHeight *float64) MarkerAltitude {
 			(original.Format == "atomcloud-v2" || strings.HasPrefix(original.Provenance["altitude"], "atomfast:"))
 	}
 	return altitude
+}
+
+// TerrainElevationForMarker returns a surface estimate kept apart from GPS and clearance.
+func TerrainElevationForMarker(original Original, terrain Terrain) *float64 {
+	if original.Altitude != nil || terrain.Ground == nil || !finiteAltitude(*terrain.Ground) {
+		return nil
+	}
+	switch terrain.Datum {
+	case "MSL", "EGM96", "EGM2008":
+		return terrain.Ground
+	default:
+		return nil
+	}
 }
 
 func finiteAltitude(metres float64) bool {

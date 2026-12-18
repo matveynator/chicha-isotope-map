@@ -184,7 +184,8 @@ type terrainHistory struct {
 
 func refreshTerrainHistory(stop <-chan struct{}, db *database.Database, cfg Config, history *terrainHistory, realtime bool) (time.Duration, error) {
 	const kind = "terrain-backfill"
-	cursorKey := "v3"
+	// Older cards lack the surface estimate even when DEM data was saved.
+	cursorKey := "v4"
 	if realtime {
 		cursorKey = "live-v1"
 	}
@@ -276,6 +277,7 @@ func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, m
 	}
 	var updates []terrainUpdate
 	var missing []database.Marker
+	var cards []database.EnvironmentRecord
 	var withGround, withClearance int
 	for index, marker := range markers {
 		original := environment.Value(details[index].Original)
@@ -290,6 +292,11 @@ func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, m
 			}
 		}
 		if !force && cached.Complete && cached.Model == model && reflect.DeepEqual(cached.Source, source) {
+			elevation := environment.TerrainElevationForMarker(original, previous)
+			if !reflect.DeepEqual(cached.TerrainElevation, elevation) {
+				cached.TerrainElevation = elevation
+				cards = append(cards, database.EnvironmentRecord{Key: keys[index], Payload: cached})
+			}
 			if previous.Ground != nil {
 				withGround++
 			}
@@ -315,7 +322,6 @@ func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, m
 		}
 	}
 	records := make([]database.EnvironmentRecord, 0, len(updates))
-	cards := make([]database.EnvironmentRecord, 0, len(updates))
 	changedAircraft := make(map[string]struct{})
 	for _, update := range updates {
 		marker := markers[update.index]
@@ -357,7 +363,7 @@ func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, m
 	}
 	// Commit the analysis request before marking the card complete. A failed
 	// handoff is then retried with the same page after restart.
-	if queueAnalysis && len(cards) != 0 && withGround != 0 {
+	if queueAnalysis && len(updates) != 0 && withGround != 0 {
 		job := database.TerrainAnalysis{After: after, Through: markers[len(markers)-1].ID}
 		if err := db.QueueTerrainAnalysis(boundary, job); err != nil {
 			return 0, 0, err

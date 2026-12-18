@@ -91,6 +91,8 @@ func appendMarkerSpeedFilter(sb *strings.Builder, args *[]interface{}, ranges []
 		}
 		sb.WriteString(")")
 		return
+	case AircraftExclude:
+		sb.WriteString(" AND NOT (" + spaceTrackPredicate(dbType, true) + ")")
 	}
 	qualified := "SELECT record_key FROM environment_records WHERE kind IN ('plane-agl','plane-confirmed') AND payload='true'"
 	ground := "SELECT record_key FROM environment_records WHERE kind='plane-agl' AND payload='false'"
