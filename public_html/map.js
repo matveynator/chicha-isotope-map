@@ -6244,11 +6244,13 @@ function renderMarkerDetector(detectorName, trackID, clickable, labelKey, instru
       </svg>`;
   }
 
-  function buildTrackMarkerAltitude(altitude, groundMetres) {
+  function buildTrackMarkerAltitude(altitude, groundMetres, allowTerrain) {
     if (!altitude) return '';
     const belowGround = groundMetres < 0;
+    const terrainEstimate = allowTerrain && !Number.isFinite(altitude.seaLevel) && Number.isFinite(altitude.terrainElevation);
+    const seaLevel = terrainEstimate ? altitude.terrainElevation : altitude.seaLevel;
     const readings = [
-      ['marker_altitude_label', altitude.seaLevel, 'meter', altitude.seaLevelEstimated, ''],
+      ['marker_altitude_label', seaLevel, 'meter', terrainEstimate || altitude.seaLevelEstimated, ''],
       [belowGround ? 'marker_altitude_below' : 'marker_altitude_ground',
         Number.isFinite(groundMetres) ? Math.abs(groundMetres) : undefined,
         'meter', altitude.groundEstimated, belowGround ? '↓' : '↑'],
@@ -6264,7 +6266,8 @@ function renderMarkerDetector(detectorName, trackID, clickable, labelKey, instru
       const symbol = icon ? `<span class="track-marker-altitude-direction" aria-hidden="true">${icon}</span>` : '';
       const hintLabel = translate(label === 'marker_altitude_label' ? 'marker_altitude_sea' : label);
       const hint = ' title="' + escapeHtml(hintLabel) + '"';
-      return `<dt${hint}>${symbol}${escapeHtml(translate(label))}:</dt><dd>${estimated ? '≈ ' : ''}${escapeHtml(formatter.format(reading))}</dd>`;
+      const source = label === 'marker_altitude_label' && terrainEstimate ? ' (DEM)' : '';
+      return `<dt${hint}>${symbol}${escapeHtml(translate(label))}${source}:</dt><dd>${estimated ? '≈ ' : ''}${escapeHtml(formatter.format(reading))}</dd>`;
     });
     return rows.length ? `<dl class="track-marker-altitude">${rows.join('')}</dl>` : '';
   }
@@ -6289,7 +6292,8 @@ function renderMarkerDetector(detectorName, trackID, clickable, labelKey, instru
       : '';
     const groundMetres = altitude?.aboveGround;
     const showGroundAltitude = Number.isFinite(groundMetres) && (groundMetres > 10 || groundMetres <= -0.5);
-    const altitudeBlock = buildTrackMarkerAltitude(altitude, showGroundAltitude ? groundMetres : undefined);
+    const altitudeBlock = buildTrackMarkerAltitude(altitude, showGroundAltitude ? groundMetres : undefined,
+      markerTrackType === 'ped' || markerTrackType === 'car');
     const detectorName = markerDetectorName(marker) || marker.tube || '';
     const instrumentURL = marker.transport === 'orbit' && detectorName ? radlabInstrumentURL(detectorName) : '';
     const detector = renderMarkerDetector(detectorName, trackID, fixed, 'live_marker_detector', instrumentURL);

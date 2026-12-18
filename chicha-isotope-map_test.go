@@ -1428,6 +1428,80 @@ func TestSyncResumesAfterLastCommittedPage(t *testing.T) {
 	}
 }
 
+func TestParallelSyncStartsBothSources(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "sync.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	boundary, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	point := database.Marker{TrackID: "linked-safecast", Date: 1704150000, Lat: 49, Lon: 14, DoseRate: .18}
+	atom := point
+	atom.TrackID = "atomfast-641"
+	if err := store.InsertMarkersBulk(boundary, nil, []database.Marker{point, atom}, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnsureImportHistory(boundary, "safecast", "1", point.TrackID, "imported", "", store.Driver); err != nil {
+		t.Fatal(err)
+	}
+	refresh := make(chan enrichment.RefreshRequest)
+	started := make(chan string, 2)
+	release := make(chan struct{})
+	runner := tracksync.Runner{
+		DB: store, Refresh: refresh,
+		Recover: func(stop <-chan struct{}, track string) error {
+			started <- track
+			select {
+			case <-stop:
+				return context.Canceled
+			case <-release:
+				return nil
+			}
+		},
+		Archive:         func(<-chan struct{}, string, io.Writer) error { return nil },
+		ArchiveProgress: func(context.Context) (tracksync.ArchiveProgress, error) { return tracksync.ArchiveProgress{}, nil },
+	}
+	done := make(chan error, 1)
+	go func() {
+		defer close(done)
+		done <- runner.Run(boundary.Done(), "continue", io.Discard)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	var tracks []string
+	for range 2 {
+		select {
+		case <-boundary.Done():
+			t.Fatalf("the second source did not start while the first was waiting: %v", tracks)
+		case track := <-started:
+			tracks = append(tracks, track)
+		}
+	}
+	slices.Sort(tracks)
+	if !slices.Equal(tracks, []string{atom.TrackID, point.TrackID}) {
+		t.Fatalf("unexpected source assignments: %v", tracks)
+	}
+	close(release)
+	for range 2 {
+		select {
+		case <-boundary.Done():
+			t.Fatal(boundary.Err())
+		case request := <-refresh:
+			request.Reply <- enrichment.RefreshResult{Complete: true}
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 type radLabTestTransport func(*http.Request) (*http.Response, error)
 
 func (transport radLabTestTransport) RoundTrip(request *http.Request) (*http.Response, error) {

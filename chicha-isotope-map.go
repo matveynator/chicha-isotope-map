@@ -3738,8 +3738,12 @@ func recoverOriginalMeasurements(done <-chan struct{}, db *database.Database, tr
 		return 0, fmt.Errorf("metadata recovery requires an existing track ID")
 	}
 	candidates := make(map[int64][]database.Marker)
+	var withAltitude int
 	for _, original := range originals {
 		if original.Original != nil {
+			if environment.UsableAltitude(*original.Original) {
+				withAltitude++
+			}
 			if original.Original.Speed == nil && database.AboveAircraftSpeed(original.Speed) {
 				telemetry := *original.Original
 				telemetry.Speed = &original.Speed
@@ -3786,7 +3790,7 @@ func recoverOriginalMeasurements(done <-chan struct{}, db *database.Database, tr
 			}
 		}
 	}
-	var recovered int
+	var recovered, updatedAltitudes int
 	for start := 0; start < len(matches); start += 100 {
 		select {
 		case <-done:
@@ -3831,6 +3835,11 @@ func recoverOriginalMeasurements(done <-chan struct{}, db *database.Database, tr
 			}
 		}
 		recovered += len(updates)
+		updatedAltitudes += len(cards)
+	}
+	if strings.HasPrefix(source, "safecast:") || strings.HasPrefix(source, "atomfast:") {
+		logT(trackID, "Sync", "%s: высоты в оригинале %d/%d, совпало точек %d, обновлено высот %d",
+			source, withAltitude, len(originals), len(matches), updatedAltitudes)
 	}
 	return recovered, nil
 }
@@ -11831,7 +11840,8 @@ func runStandaloneSync(stop <-chan struct{}, store *database.Database, mode stri
 		return syncCommand(stop, mode, func(mode string, out io.Writer) error { return runner.Run(stop, mode, out) })
 	}
 	workersStop := make(chan struct{})
-	archiveHTTP, archiveDone := importhttp.NewClient(workersStop, 2*time.Second)
+	safecastHTTP, safecastDone := importhttp.NewClient(workersStop, 2*time.Second)
+	atomHTTP, atomDone := importhttp.NewClient(workersStop, 2*time.Second)
 	radlabHTTP, radlabHTTPDone := importhttp.NewClient(workersStop, 2*time.Second)
 	radlab, radlabDone := startRadLabImport(workersStop, store, radlabHTTP, false)
 	weatherHTTP, weatherDone := importhttp.NewClient(workersStop, 2*time.Second)
@@ -11850,15 +11860,16 @@ func runStandaloneSync(stop <-chan struct{}, store *database.Database, mode stri
 		close(workersStop)
 		<-done
 		<-aircraftDone
-		<-archiveDone
+		<-safecastDone
+		<-atomDone
 		<-radlabDone
 		<-radlabHTTPDone
 		<-weatherDone
 		<-demDone
 		<-downloadDone
 	}()
-	safecastClient := safecastimport.NewClient(safecastimport.Config{HTTPClient: archiveHTTP})
-	atomClient := atomfastimport.NewClient(atomfastimport.Config{HTTPClient: archiveHTTP})
+	safecastClient := safecastimport.NewClient(safecastimport.Config{HTTPClient: safecastHTTP})
+	atomClient := atomfastimport.NewClient(atomfastimport.Config{HTTPClient: atomHTTP})
 	runner := newSyncRunner(store, refresh, safecastClient, atomClient, radlab)
 	return syncCommand(stop, mode, func(mode string, out io.Writer) error { return runner.Run(stop, mode, out) })
 }
