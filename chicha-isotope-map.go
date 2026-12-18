@@ -4318,7 +4318,8 @@ func reconcileExistingTrack(ctx context.Context, db *database.Database, track, s
 	if err != nil {
 		return err
 	}
-	canAppend := len(missing) > 0 && len(matched) >= len(previous) && len(previous) > 0
+	coversExistingTrack := len(previous) > 0 && len(matched) == len(previous)
+	canAppend := len(missing) > 0 && coversExistingTrack
 	if needsRepair || canAppend {
 		originals, err := loadRawMarkersForZoomRebuild(ctx, db, db.Driver, track)
 		if err != nil {
@@ -4363,6 +4364,21 @@ func reconcileExistingTrack(ctx context.Context, db *database.Database, track, s
 				track, len(missing), tracksync.FormatHeightChanges(heights)); err != nil {
 				return err
 			}
+		}
+	}
+	if coversExistingTrack && strings.HasPrefix(source, "atomfast:") {
+		deviceName := incoming[0].DeviceName
+		for _, marker := range incoming {
+			if marker.DeviceName != deviceName {
+				deviceName = atomfastimport.UnknownDeviceName
+				break
+			}
+		}
+		if deviceName == "" {
+			deviceName = atomfastimport.UnknownDeviceName
+		}
+		if err := db.ReplaceTrackDeviceName(ctx, track, atomfastimport.LegacyInvalidDeviceName, deviceName); err != nil {
+			return err
 		}
 	}
 	if queueRefresh {

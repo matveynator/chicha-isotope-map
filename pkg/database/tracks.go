@@ -679,6 +679,17 @@ WHERE trackID = %s AND (device_name IS NULL OR device_name <> %s);`, ph, ph2, pl
 	return nil
 }
 
+// ReplaceTrackDeviceName repairs a known legacy label across all zoom levels
+// while preserving other device labels and invalidating affected map regions.
+func (db *Database) ReplaceTrackDeviceName(ctx context.Context, track, previous, replacement string) error {
+	next := newPlaceholderGenerator(db.Driver)
+	query := formatSQL(`UPDATE markers SET device_name = %s WHERE trackID = %s
+AND LOWER(TRIM(device_name)) = %s`, next(), next(), next())
+	return db.withSerializedConnectionFor(ctx, WorkloadArchive, func(boundary context.Context, conn *sql.DB) error {
+		return db.execMarkerTrackRowsChange(boundary, conn, query, replacement, track, strings.ToLower(strings.TrimSpace(previous)))
+	})
+}
+
 // FillMissingTrackDeviceName updates only empty device_name values so existing labels remain unchanged.
 func (db *Database) FillMissingTrackDeviceName(ctx context.Context, trackID, deviceName, dbType string) error {
 	if db == nil || db.DB == nil {

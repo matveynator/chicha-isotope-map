@@ -67,6 +67,32 @@ func TestAtomCloudPublicAPI(t *testing.T) {
 	}
 }
 
+func TestAtomCloudDetectorWithoutCatalogModel(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/api/v2/tracks/78":
+			fmt.Fprint(out, `{"id":78,"devices":["before {","Unknown"]}`)
+		case "/api/v2/tracks/78/points":
+			fmt.Fprint(out, `{"t":[1734048000007,1734048002010],"dose":[0.0358,0.04],"lat":[50,50.01],"lng":[12,12.01],"dv":[0,2]}`)
+		default:
+			http.NotFound(out, request)
+		}
+	}))
+	defer server.Close()
+	client := NewClient(Config{BaseURL: server.URL})
+	track, err := client.FetchTrackPayload(t.Context(), "78")
+	if err != nil || len(track.Markers) != 2 || track.DeviceName != "Unknown" {
+		t.Fatalf("unexpected payload: %+v, %v", track, err)
+	}
+	if unknown := track.Markers[0]; unknown.DeviceName != "Unknown" || unknown.Detector != "" ||
+		unknown.Original.AtomCloud.DeviceCode == nil || *unknown.Original.AtomCloud.DeviceCode != 0 {
+		t.Fatalf("unknown code became a detector: %+v", unknown)
+	}
+	if swift := track.Markers[1]; swift.DeviceName != "AtomSwift" || swift.Detector != "AtomSwift" {
+		t.Fatalf("known code did not supply the model: %+v", swift)
+	}
+}
+
 func TestAtomCloudRejectsHTMLAndMisalignedColumns(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
