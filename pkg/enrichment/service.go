@@ -17,16 +17,37 @@ import (
 // A refresh request transfers the right to reply for one page. Its session
 // closes when the caller no longer needs the result.
 type RefreshRequest struct {
-	Track string
-	After int64
-	Stop  <-chan struct{}
-	Reply chan<- RefreshResult
+	Track      string
+	After      int64
+	Stop       <-chan struct{}
+	Reply      chan<- RefreshResult
+	Checkpoint TerrainCheckpoint
 }
 
+// TerrainCheckpoint builds a progress record from the caller's immutable
+// snapshot. The terrain worker saves it with the page before replying.
+type TerrainCheckpoint func(after int64, terrain TerrainChanges) database.EnvironmentRecord
+
 type RefreshResult struct {
-	After    int64
-	Complete bool
-	Err      error
+	After           int64
+	Complete        bool
+	Err             error
+	Terrain         TerrainChanges
+	CheckpointSaved bool
+	Aircraft        database.AircraftStatus
+	Spaceflight     bool
+}
+
+type TerrainChanges struct {
+	Points, Measured  int
+	Ground, Clearance environment.HeightChanges
+}
+
+func (changes *TerrainChanges) Merge(other TerrainChanges) {
+	changes.Points += other.Points
+	changes.Measured += other.Measured
+	changes.Ground.Merge(other.Ground)
+	changes.Clearance.Merge(other.Clearance)
 }
 
 type Config struct {

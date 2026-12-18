@@ -675,7 +675,7 @@ func TestMetadataRecoveryAndExport(t *testing.T) {
 				},
 			}
 			for attempt, want := range []int{1, 0} {
-				got, err := recoverOriginalMeasurements(ctx.Done(), store, raw.TrackID, "sample", []database.Marker{original})
+				got, err := recoverOriginalMeasurements(ctx.Done(), store, raw.TrackID, "sample", []database.Marker{original}, nil)
 				if err != nil || got != want {
 					t.Fatalf("recovery %d returned %d, %v", attempt, got, err)
 				}
@@ -1454,7 +1454,7 @@ func TestParallelSyncStartsBothSources(t *testing.T) {
 	release := make(chan struct{})
 	runner := tracksync.Runner{
 		DB: store, Refresh: refresh,
-		Recover: func(stop <-chan struct{}, track string) error {
+		Recover: func(stop <-chan struct{}, track string, _ io.Writer) error {
 			started <- track
 			select {
 			case <-stop:
@@ -1613,7 +1613,7 @@ func TestRecoveredAltitudeReachesSpatialStreamsBeforeDEM(t *testing.T) {
 			plane.Original = &environment.Original{Format: "atomcloud-v2", Altitude: environment.Number("8450")}
 			rocket.Original = &environment.Original{Format: "kml", Datum: "EGM96", Altitude: environment.Number("19200")}
 			ascent.Original = &environment.Original{Format: "kml", Datum: "EGM96", Altitude: environment.Number("2200000")}
-			if _, err := recoverOriginalMeasurements(boundary.Done(), store, plane.TrackID, "atomfast:42", []database.Marker{plane}); err != nil {
+			if _, err := recoverOriginalMeasurements(boundary.Done(), store, plane.TrackID, "atomfast:42", []database.Marker{plane}, nil); err != nil {
 				t.Fatal(err)
 			}
 			bounds := database.Bounds{MinLat: -90, MaxLat: 90, MinLon: -180, MaxLon: 180}
@@ -1634,7 +1634,7 @@ func TestRecoveredAltitudeReachesSpatialStreamsBeforeDEM(t *testing.T) {
 			if len(flying) != 3 || environment.Value(flying[0].EllipsoidHeight) != 8450 || !flying[0].PopupAltitude.RecordedDatumUnknown {
 				t.Fatalf("unexpected aircraft markers: %+v", flying)
 			}
-			if _, err := recoverOriginalMeasurements(boundary.Done(), store, rocket.TrackID, "rocket.kml", []database.Marker{rocket}); err != nil {
+			if _, err := recoverOriginalMeasurements(boundary.Done(), store, rocket.TrackID, "rocket.kml", []database.Marker{rocket}, nil); err != nil {
 				t.Fatal(err)
 			}
 			if err := projectSpaceTrack(boundary, store, rocket.TrackID); err != nil {
@@ -1643,7 +1643,7 @@ func TestRecoveredAltitudeReachesSpatialStreamsBeforeDEM(t *testing.T) {
 			if orbital := read("", "orbit"); len(orbital) != 0 {
 				t.Fatalf("the boundary alone qualified a track: %+v", orbital)
 			}
-			if _, err := recoverOriginalMeasurements(boundary.Done(), store, rocket.TrackID, "rocket.kml", []database.Marker{ascent}); err != nil {
+			if _, err := recoverOriginalMeasurements(boundary.Done(), store, rocket.TrackID, "rocket.kml", []database.Marker{ascent}, nil); err != nil {
 				t.Fatal(err)
 			}
 			if err := projectSpaceTrack(boundary, store, rocket.TrackID); err != nil {
@@ -1814,18 +1814,57 @@ func TestSyncRecalculatesLocalDEMAfterSourceRecovery(t *testing.T) {
 	}))
 	defer weatherServer.Close()
 	worker := enrichment.Start(stop, store, enrichment.Config{
-		Refresh: refresh, Aircraft: aircraft, DEM: requests,
-		Providers: environment.Providers{Archive: weatherServer.URL, Client: weatherServer.Client()},
+		ExplicitOnly: true, Refresh: refresh, Aircraft: aircraft, DEM: requests,
 	})
 	defer func() { close(stop); <-worker; <-aircraftDone; <-demDone }()
-	runner := tracksync.Runner{DB: store, Refresh: refresh, Recover: func(session <-chan struct{}, track string) error {
+	runner := tracksync.Runner{DB: store, Refresh: refresh, Recover: func(session <-chan struct{}, track string, out io.Writer) error {
 		original := point
 		original.Original = &environment.Original{Format: "BNRDD", Datum: "MSL", Fix: "A", Altitude: environment.Number("500")}
-		_, err := recoverOriginalMeasurements(session, store, track, "safecast:42", []database.Marker{original})
+		_, err := recoverOriginalMeasurements(session, store, track, "safecast:42", []database.Marker{original}, out)
 		return err
 	}}
-	if err := runner.Run(stop, "restart", io.Discard); err != nil {
+	var syncLog strings.Builder
+	// Interrupt after the terrain worker commits, before the runner receives
+	// the result. Resume must keep the original before/after comparison.
+	firstStop := make(chan struct{})
+	firstRefresh := make(chan enrichment.RefreshRequest)
+	firstRunner := runner
+	firstRunner.Refresh = firstRefresh
+	go func() {
+		defer close(firstStop)
+		select {
+		case <-t.Context().Done():
+		case request := <-firstRefresh:
+			reply := make(chan enrichment.RefreshResult, 1)
+			request.Reply = reply
+			select {
+			case <-t.Context().Done():
+			case refresh <- request:
+				select {
+				case <-t.Context().Done():
+				case <-reply:
+				}
+			}
+		}
+	}()
+	if err := firstRunner.Run(firstStop, "restart", &syncLog); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted run returned %v", err)
+	}
+	progress, err := runner.Progress(t.Context())
+	if err != nil || progress.After != stored[0].ID || progress.Terrain.Ground.Corrected.Count != 1 || !progress.Recovered {
+		t.Fatalf("missing terrain from durable checkpoint: %+v, %v", progress, err)
+	}
+	if err := runner.Run(stop, "continue", &syncLog); err != nil {
 		t.Fatal(err)
+	}
+	for _, expected := range []string{
+		"Исходные высоты: добавлено 1 (500.00 м)",
+		"рельеф DEM: скорректировано 1 (было 490.00 м, стало 385.00 м)",
+		"просвет над рельефом: скорректировано 1 (было 10.00 м, стало 115.00 м)",
+	} {
+		if !strings.Contains(syncLog.String(), expected) {
+			t.Fatalf("missing %q in sync log:\n%s", expected, syncLog.String())
+		}
 	}
 	if err := store.HydrateEnvironment(t.Context(), stored); err != nil {
 		t.Fatal(err)
@@ -1838,6 +1877,11 @@ func TestSyncRecalculatesLocalDEMAfterSourceRecovery(t *testing.T) {
 	if environment.Value(altitude.SeaLevel) != 500 || environment.Value(altitude.AboveGround) != 115 {
 		t.Fatalf("recovered GPS and local terrain not combined: %+v", altitude)
 	}
+	weatherStop := make(chan struct{})
+	weatherDone := enrichment.Start(weatherStop, store, enrichment.Config{
+		Providers: environment.Providers{Archive: weatherServer.URL, Client: weatherServer.Client()},
+	})
+	defer func() { close(weatherStop); <-weatherDone }()
 	deadline := time.Now().Add(8 * time.Second)
 	for altitude.AirTemperature == nil && time.Now().Before(deadline) {
 		time.Sleep(25 * time.Millisecond)

@@ -59,7 +59,7 @@ func startTrackTerrain(stop <-chan struct{}, db *database.Database, cfg Config) 
 					case <-finished:
 					}
 				}()
-				result := refreshLocalTrack(session, db, cfg, request.Track, request.After, true)
+				result := refreshLocalTrack(session, db, cfg, request.Track, request.After, true, request.Checkpoint)
 				close(finished)
 				if result.Complete {
 					result.Err = db.QueueTrackWeather(context.Background(), request.Track)
@@ -94,7 +94,7 @@ func startTrackTerrain(stop <-chan struct{}, db *database.Database, cfg Config) 
 					timer = time.After(2 * time.Second)
 					continue
 				}
-				result := refreshLocalTrack(stop, db, cfg, track, after, false)
+				result := refreshLocalTrack(stop, db, cfg, track, after, false, nil)
 				if result.Err != nil {
 					select {
 					case <-stop:
@@ -138,7 +138,7 @@ func startTrackTerrain(stop <-chan struct{}, db *database.Database, cfg Config) 
 	return done
 }
 
-func refreshLocalTrack(stop <-chan struct{}, db *database.Database, cfg Config, track string, after int64, force bool) RefreshResult {
+func refreshLocalTrack(stop <-chan struct{}, db *database.Database, cfg Config, track string, after int64, force bool, checkpoint TerrainCheckpoint) RefreshResult {
 	markers, err := db.EnvironmentMarkers(context.Background(), track, after, terrainPageSize)
 	if err != nil {
 		return RefreshResult{After: after, Err: err}
@@ -148,13 +148,22 @@ func refreshLocalTrack(stop <-chan struct{}, db *database.Database, cfg Config, 
 		if err == nil {
 			err = db.QueueTerrainAnalysis(context.Background(), database.TerrainAnalysis{Track: track})
 		}
-		if err == nil && cfg.Log != nil {
+		result := RefreshResult{After: after, Complete: err == nil, Err: err}
+		if err == nil && (force || cfg.Log != nil) {
 			statuses, statusErr := db.TrackAircraftStatuses(context.Background(), []string{track})
-			if statusErr != nil {
+			if statusErr != nil && cfg.Log != nil {
 				cfg.Log("DEM track %s complete; read aircraft status: %v", track, statusErr)
-			} else {
+			}
+			result.Aircraft = statuses[track]
+			if force {
+				space, spaceErr := db.SpaceTrack(context.Background(), track)
+				if spaceErr != nil && cfg.Log != nil {
+					cfg.Log("DEM track %s complete; read space status: %v", track, spaceErr)
+				}
+				result.Spaceflight = space.Qualifies()
+			} else if statusErr == nil {
 				state := "unknown"
-				switch statuses[track] {
+				switch result.Aircraft {
 				case database.AircraftConfirmed:
 					state = "aircraft"
 				case database.AircraftGround:
@@ -163,17 +172,14 @@ func refreshLocalTrack(stop <-chan struct{}, db *database.Database, cfg Config, 
 				cfg.Log("DEM track %s complete; classification: %s", track, state)
 			}
 		}
-		return RefreshResult{After: after, Complete: err == nil, Err: err}
+		return result
 	}
-	withGround, withClearance, err := saveLocalTerrain(stop, db, cfg, markers, 0, false, force)
+	report, err := saveLocalTerrain(stop, db, cfg, markers, 0, false, force, checkpoint)
 	if err != nil {
 		return RefreshResult{After: after, Err: err}
 	}
 	last := markers[len(markers)-1].ID
-	if cfg.Log != nil {
-		cfg.Log("DEM track %s: %d points, %d terrain heights, %d clearances (through marker %d)", track, len(markers), withGround, withClearance, last)
-	}
-	return RefreshResult{After: last}
+	return RefreshResult{After: last, Terrain: report, CheckpointSaved: checkpoint != nil}
 }
 
 type terrainHistory struct {
@@ -221,7 +227,7 @@ func refreshTerrainHistory(stop <-chan struct{}, db *database.Database, cfg Conf
 		}
 		next = terrainHistory{ReviewAt: time.Now().Add(24 * time.Hour)}
 	} else {
-		_, _, err := saveLocalTerrain(stop, db, cfg, markers, history.After, !realtime, false)
+		_, err := saveLocalTerrain(stop, db, cfg, markers, history.After, !realtime, false, nil)
 		if err != nil && !errors.Is(err, dem.ErrDownloading) {
 			return time.Minute, err
 		}
@@ -255,13 +261,15 @@ type terrainUpdate struct {
 	original      environment.Original
 	previous      environment.Terrain
 	card          terrainCard
+	cached        terrainCard
 }
 
-func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, markers []database.Marker, after int64, queueAnalysis, force bool) (int, int, error) {
+func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, markers []database.Marker, after int64, queueAnalysis, force bool, checkpoint TerrainCheckpoint) (TerrainChanges, error) {
 	boundary := context.Background()
+	var report TerrainChanges
 	details, err := getDetails(db, markers)
 	if err != nil {
-		return 0, 0, err
+		return report, err
 	}
 	keys := make([]string, len(markers))
 	for index, marker := range markers {
@@ -269,7 +277,7 @@ func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, m
 	}
 	saved, err := db.EnvironmentRecords(boundary, database.MarkerCardTerrainKind, keys, database.WorkloadEnvironment)
 	if err != nil {
-		return 0, 0, err
+		return report, err
 	}
 	model := cfg.DEMModel
 	if model == "" {
@@ -278,7 +286,7 @@ func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, m
 	var updates []terrainUpdate
 	var missing []database.Marker
 	var cards []database.EnvironmentRecord
-	var withGround, withClearance int
+	var withGround int
 	for index, marker := range markers {
 		original := environment.Value(details[index].Original)
 		previous := environment.Value(details[index].Environment).Terrain
@@ -288,7 +296,7 @@ func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, m
 		var cached terrainCard
 		if payload := saved[keys[index]]; payload != nil {
 			if err := json.Unmarshal(payload, &cached); err != nil {
-				return 0, 0, err
+				return report, err
 			}
 		}
 		if !force && cached.Complete && cached.Model == model && reflect.DeepEqual(cached.Source, source) {
@@ -300,13 +308,10 @@ func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, m
 			if previous.Ground != nil {
 				withGround++
 			}
-			if cached.AboveGround != nil {
-				withClearance++
-			}
 			continue
 		}
 		update := terrainUpdate{index: index, lookup: -1, popupKey: keys[index], original: original,
-			previous: previous, card: terrainCard{Model: model, Source: source, Complete: true}}
+			previous: previous, card: terrainCard{Model: model, Source: source, Complete: true}, cached: cached}
 		if force || previous.Ground == nil || previous.Dataset != model.Dataset() {
 			update.lookup = len(missing)
 			missing = append(missing, marker)
@@ -317,8 +322,13 @@ func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, m
 	var lookupErr error
 	if len(missing) != 0 {
 		terrain, lookupErr = localTerrain(stop, cfg, missing)
+		// Explicit sync must keep the previous heights until it can commit
+		// the entire page with its report and cursor.
+		if force && lookupErr != nil {
+			return report, lookupErr
+		}
 		if len(terrain) != len(missing) {
-			return 0, 0, errors.Join(lookupErr, errors.New("incomplete DEM reply"))
+			return report, errors.Join(lookupErr, errors.New("incomplete DEM reply"))
 		}
 	}
 	records := make([]database.EnvironmentRecord, 0, len(updates))
@@ -349,30 +359,49 @@ func saveLocalTerrain(stop <-chan struct{}, db *database.Database, cfg Config, m
 		if height.Ground != nil {
 			withGround++
 		}
-		if height.Relative != nil {
-			withClearance++
+		if force {
+			report.Points++
+			report.Ground.Observe(update.previous.Ground, height.Ground)
+			report.Clearance.Observe(update.previous.Relative, height.Relative)
+			if environment.UsableAltitude(update.original) {
+				report.Measured++
+			}
 		}
 		update.card.MarkerAltitude = environment.AltitudeForMarker(environment.Details{
 			Original: &update.original, Environment: &environment.Result{Terrain: height},
 		}, geoid)
 		update.card.DeviceTemperature = nil // The weather worker owns temperature.
-		cards = append(cards, database.EnvironmentRecord{Key: update.popupKey, Payload: update.card})
+		if !force || !reflect.DeepEqual(update.cached, update.card) {
+			cards = append(cards, database.EnvironmentRecord{Key: update.popupKey, Payload: update.card})
+		}
+	}
+	if force {
+		select {
+		case <-stop:
+			return report, context.Canceled
+		default:
+		}
+		var progress database.EnvironmentRecord
+		if checkpoint != nil {
+			progress = checkpoint(markers[len(markers)-1].ID, report)
+		}
+		return report, db.SaveTrackTerrainPage(boundary, records, cards, markers, changedAircraft, progress)
 	}
 	if err := db.SaveAircraftInputs(boundary, database.LocalTerrainKind, records, changedAircraft); err != nil {
-		return 0, 0, err
+		return report, err
 	}
 	// Commit the analysis request before marking the card complete. A failed
 	// handoff is then retried with the same page after restart.
 	if queueAnalysis && len(updates) != 0 && withGround != 0 {
 		job := database.TerrainAnalysis{After: after, Through: markers[len(markers)-1].ID}
 		if err := db.QueueTerrainAnalysis(boundary, job); err != nil {
-			return 0, 0, err
+			return report, err
 		}
 	}
 	if err := db.SaveMarkerCardRecords(boundary, database.MarkerCardTerrainKind, cards, markers); err != nil {
-		return 0, 0, err
+		return report, err
 	}
-	return withGround, withClearance, lookupErr
+	return report, lookupErr
 }
 
 func projectTrackAircraft(stop <-chan struct{}, queue chan<- AircraftRequest, track string, force bool) error {

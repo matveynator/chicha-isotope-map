@@ -52,6 +52,22 @@ func (db *Database) SaveAircraftInputs(ctx context.Context, kind string, records
 	return db.saveEnvironmentGroups(ctx, environmentRecordGroup{kind, records}, environmentRecordGroup{aircraftInputsKind, revisions})
 }
 
+const TrackSyncProgressKind = "track-sync"
+
+// SaveTrackTerrainPage publishes heights, cards and their sync checkpoint together
+// so replay cannot turn a committed correction into an unchanged height.
+func (db *Database) SaveTrackTerrainPage(ctx context.Context, records, cards []EnvironmentRecord, markers []Marker, changedTracks map[string]struct{}, checkpoint EnvironmentRecord) error {
+	groups := []environmentRecordGroup{
+		{LocalTerrainKind, records},
+		{aircraftInputsKind, aircraftInputRevisions(changedTracks)},
+		{MarkerCardTerrainKind, cards},
+	}
+	if checkpoint.Key != "" {
+		groups = append(groups, environmentRecordGroup{TrackSyncProgressKind, []EnvironmentRecord{checkpoint}})
+	}
+	return db.saveEnvironmentGroupsForMarkers(ctx, markers, groups...)
+}
+
 // SaveRecoveredOriginals makes newly recovered heights visible even while DEM
 // coverage is pending and marks the aircraft calculation for another pass.
 func (db *Database) SaveRecoveredOriginals(ctx context.Context, track string, records, cards []EnvironmentRecord, markers []Marker) error {

@@ -19,7 +19,7 @@ import (
 	"github.com/matveynator/chicha-isotope-map/pkg/importhttp"
 )
 
-const progressKind = "track-sync"
+const progressKind = database.TrackSyncProgressKind
 
 // Revisit tracks classified using the previous spaceflight criteria.
 const progressVersion = "v5"
@@ -36,15 +36,17 @@ type Progress struct {
 	Through, Track                 string
 	Recovered, Finished            bool
 	RetryAt                        time.Time
-	DEM                            string `json:"dem,omitempty"`
-	SessionID                      string `json:"sessionID,omitempty"`
+	DEM                            string                    `json:"dem,omitempty"`
+	SessionID                      string                    `json:"sessionID,omitempty"`
+	Terrain                        enrichment.TerrainChanges `json:"terrain,omitzero"`
+	TerrainPartial                 bool                      `json:"terrainPartial,omitempty"`
 }
 
 type Runner struct {
 	DB              *database.Database
 	DEM             string
 	Refresh         chan<- enrichment.RefreshRequest
-	Recover         func(<-chan struct{}, string) error
+	Recover         func(<-chan struct{}, string, io.Writer) error
 	RepairOrbit     func(context.Context, string) (bool, error)
 	Link            func(context.Context, string, string, string) error
 	Archive         func(stop <-chan struct{}, mode, sessionID string, out io.Writer) error
@@ -83,9 +85,20 @@ func (runner Runner) progressKey() string {
 }
 
 func (runner Runner) save(ctx context.Context, progress Progress) error {
+	return runner.DB.SaveEnvironmentRecords(ctx, progressKind, []database.EnvironmentRecord{runner.progressRecord(progress)})
+}
+
+func (runner Runner) progressRecord(progress Progress) database.EnvironmentRecord {
 	progress.DEM = runner.DEM
 	progress.SessionID = runner.sessionID
-	return runner.DB.SaveEnvironmentRecords(ctx, progressKind, []database.EnvironmentRecord{{Key: runner.progressKey(), Payload: progress}})
+	return database.EnvironmentRecord{Key: runner.progressKey(), Payload: progress}
+}
+
+func (progress Progress) withTerrainPage(after int64, terrain enrichment.TerrainChanges) Progress {
+	progress.After = after
+	progress.RetryAt = time.Time{}
+	progress.Terrain.Merge(terrain)
+	return progress
 }
 
 func (runner Runner) pause(ctx context.Context, stop <-chan struct{}, progress *Progress, out io.Writer, operation string, failure error) error {
@@ -438,15 +451,21 @@ func (runner Runner) runTracks(boundary context.Context, stop <-chan struct{}, m
 		for _, track := range tracks {
 			if progress.Track != track {
 				progress.Track, progress.After, progress.Recovered = track, 0, false
+				progress.Terrain = enrichment.TerrainChanges{}
+				progress.TerrainPartial = false
 				if err := runner.save(boundary, progress); err != nil {
 					return err
 				}
 			}
-			if _, err := fmt.Fprintf(out, "%d / %d — %s, после точки %d\n", progress.Completed+1, progress.Total, track, progress.After); err != nil {
-				return err
+			if progress.After != 0 {
+				// Checkpoints from before terrain reporting have only a cursor.
+				progress.TerrainPartial = progress.TerrainPartial || progress.Terrain.Points == 0
+				if _, err := fmt.Fprintf(out, "Трек %s: продолжаем после точки %d.\n", track, progress.After); err != nil {
+					return err
+				}
 			}
 			for !progress.Recovered && runner.Recover != nil {
-				if err := runner.Recover(stop, track); err != nil {
+				if err := runner.Recover(stop, track, out); err != nil {
 					if err := runner.pause(boundary, stop, &progress, out, "Сверка", err); err != nil {
 						return err
 					}
@@ -459,26 +478,36 @@ func (runner Runner) runTracks(boundary context.Context, stop <-chan struct{}, m
 				}
 			}
 			for {
-				result := runner.refresh(stop, track, progress.After)
+				result := runner.refresh(stop, progress)
 				if result.Err != nil {
 					if err := runner.pause(boundary, stop, &progress, out, "Расчёт", result.Err); err != nil {
 						return err
 					}
 					continue
 				}
-				progress.RetryAt = time.Time{}
-				if result.Complete {
-					progress.Through, progress.Track, progress.After, progress.Recovered = track, "", 0, false
-					progress.Completed++
-				} else {
-					progress.After = result.After
+				if !result.Complete {
+					progress = progress.withTerrainPage(result.After, result.Terrain)
+					if !result.CheckpointSaved {
+						if err := runner.save(boundary, progress); err != nil {
+							return err
+						}
+					}
+					continue
 				}
-				if err := runner.save(boundary, progress); err != nil {
+				completed := progress
+				completed.Through, completed.Track, completed.After, completed.Recovered = track, "", 0, false
+				completed.Completed++
+				completed.RetryAt = time.Time{}
+				completed.Terrain = enrichment.TerrainChanges{}
+				completed.TerrainPartial = false
+				if err := runner.save(boundary, completed); err != nil {
 					return err
 				}
-				if result.Complete {
-					break
+				if err := writeTrackSummary(out, track, completed.Completed, completed.Total, result, progress.Terrain, progress.TerrainPartial); err != nil {
+					return err
 				}
+				progress = completed
+				break
 			}
 		}
 	}
@@ -488,9 +517,14 @@ func syncTrackStart(tracks []string, through string) int {
 	return sort.Search(len(tracks), func(index int) bool { return tracks[index] > through })
 }
 
-func (runner Runner) refresh(stop <-chan struct{}, track string, after int64) enrichment.RefreshResult {
+func (runner Runner) refresh(stop <-chan struct{}, progress Progress) enrichment.RefreshResult {
 	reply := make(chan enrichment.RefreshResult, 1)
-	request := enrichment.RefreshRequest{Track: track, After: after, Stop: stop, Reply: reply}
+	request := enrichment.RefreshRequest{
+		Track: progress.Track, After: progress.After, Stop: stop, Reply: reply,
+		Checkpoint: func(after int64, terrain enrichment.TerrainChanges) database.EnvironmentRecord {
+			return runner.progressRecord(progress.withTerrainPage(after, terrain))
+		},
+	}
 	select {
 	case <-stop:
 		return enrichment.RefreshResult{Err: context.Canceled}
