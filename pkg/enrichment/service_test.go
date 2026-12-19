@@ -87,6 +87,53 @@ func TestTerrainBatchAssociatesAndCachesSamples(t *testing.T) {
 	assertSamples(cached)
 }
 
+func TestAircraftConfirmedBySustainedHighSpeedClearance(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "mixed-flight.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	for _, track := range []string{"sustained", "single-spike"} {
+		var points []database.Marker
+		for i := range 24 {
+			points = append(points, database.Marker{
+				TrackID: track, Date: 1700000000 + int64(i)*5,
+				Lat: 45, Lon: 10 + float64(i)/100, Speed: 821 / 3.6, DoseRate: .15,
+			})
+		}
+		if err := store.InsertMarkersBulk(t.Context(), nil, points, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := store.EnvironmentMarkers(t.Context(), track, 0, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var records []database.EnvironmentRecord
+		for i, point := range stored {
+			clearance := "5"
+			if i == 8 || track == "sustained" && i >= 8 && i <= 14 {
+				clearance = "8000"
+			}
+			details := environment.Details{Environment: &environment.Result{Terrain: environment.Terrain{Relative: environment.Number(clearance)}}}
+			records = append(records, database.EnvironmentRecord{Key: key(point), Payload: details})
+		}
+		if err := store.SaveEnvironmentRecords(t.Context(), "measurement", records); err != nil {
+			t.Fatal(err)
+		}
+		if err := classifyAircraftTrack(t.Context().Done(), store, t.Context(), track); err != nil {
+			t.Fatal(err)
+		}
+	}
+	status, err := store.TrackAircraftStatuses(t.Context(), []string{"sustained", "single-spike"})
+	if err != nil || status["sustained"] != database.AircraftConfirmed || status["single-spike"] != database.AircraftGround {
+		t.Fatalf("classifications: %v, %v", status, err)
+	}
+}
+
 func TestAircraftTrackAltitudeProjection(t *testing.T) {
 	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "aircraft.db")}
 	store, err := database.NewDatabase(config)

@@ -42,7 +42,7 @@ func TestSafecastFlightKMLUsesUTC(t *testing.T) {
 }
 
 func TestSafecastFlightLogUpdatesExistingTrack(t *testing.T) {
-	for _, method := range []string{"upload", "archive", "sync", "utc-upload"} {
+	for _, method := range []string{"upload", "archive", "sync", "utc-upload", "kml-after-log", "merge"} {
 		t.Run(method, func(t *testing.T) {
 			boundary := t.Context()
 			config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "flight.db")}
@@ -76,11 +76,13 @@ func TestSafecastFlightLogUpdatesExistingTrack(t *testing.T) {
 				}
 				saved = append(saved, database.Marker{
 					TrackID: track, Date: recorded.Unix() + offset, Lat: 49, Lon: 14 + float64(index)/60,
-					DoseRate: .18, CountRate: 1, Original: &environment.Original{Format: "kml", Fix: "V"},
+					DoseRate: .18, CountRate: 1, Original: &environment.Original{Format: "kml", Source: "safecast-kml", Fix: "V"},
 				})
 			}
-			if err := store.InsertMarkersBulk(boundary, nil, saved, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
-				t.Fatal(err)
+			if method != "kml-after-log" {
+				if err := store.InsertMarkersBulk(boundary, nil, saved, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+					t.Fatal(err)
+				}
 			}
 			load := func() ([]database.Marker, error) {
 				return parseBGeigieLog(strings.NewReader(log.String()))
@@ -104,7 +106,7 @@ func TestSafecastFlightLogUpdatesExistingTrack(t *testing.T) {
 					return syncUpstream(boundary.Done(), store, track, nil, nil, nil)
 				}
 			}
-			if method == "sync" {
+			if method == "sync" || method == "kml-after-log" || method == "merge" {
 				originals, err := load()
 				if err != nil {
 					t.Fatal(err)
@@ -114,6 +116,38 @@ func TestSafecastFlightLogUpdatesExistingTrack(t *testing.T) {
 				}
 				if err := store.InsertMarkersBulk(boundary, nil, originals, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
 					t.Fatal(err)
+				}
+				if method == "kml-after-log" || method == "merge" {
+					if method == "merge" {
+						var report strings.Builder
+						if err := consolidateSafecastTracks(boundary, store, "64241", "stored-log", track, originals, false, &report); err != nil {
+							t.Fatal(err)
+						}
+						count, err := store.EnvironmentTrackMarkerCount(boundary, track)
+						if err != nil || count != pointCount || !strings.Contains(report.String(), "24 совпадений") {
+							t.Fatalf("preview changed KML or missed matches: %d %v %s", count, err, report.String())
+						}
+						if err := consolidateSafecastTracks(boundary, store, "64241", "stored-log", track, originals, true, &report); err != nil {
+							t.Fatal(err)
+						}
+						reference, err := store.ResolveTrackReference(boundary, track)
+						if err != nil || reference.StorageID != "stored-log" || reference.PublicID != "stored-log" {
+							t.Fatalf("old link: %+v %v", reference, err)
+						}
+					}
+					for range 2 {
+						_, target, err := processAndStoreMarkersWithContext(boundary, append([]database.Marker(nil), saved...), "new-kml", store, store.Driver)
+						if err != nil || target != "stored-log" {
+							t.Fatalf("KML selected %s: %v", target, err)
+						}
+					}
+					for name, want := range map[string]int64{track: 0, "new-kml": 0, "stored-log": pointCount + 1} {
+						got, err := store.EnvironmentTrackMarkerCount(boundary, name)
+						if err != nil || got != want {
+							t.Fatalf("track %s has %d measurements, want %d: %v", name, got, want, err)
+						}
+					}
+					return
 				}
 			}
 			for range 2 {

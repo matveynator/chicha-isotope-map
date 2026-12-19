@@ -49,6 +49,7 @@ type Runner struct {
 	Recover         func(<-chan struct{}, string, io.Writer) error
 	RepairOrbit     func(context.Context, string) (bool, error)
 	Link            func(context.Context, string, string, string) error
+	MergeSafecast   func(context.Context, string, string, string, bool, io.Writer) error
 	Archive         func(stop <-chan struct{}, mode, sessionID string, out io.Writer) error
 	ArchiveProgress func(context.Context) (ArchiveProgress, error)
 	source          string
@@ -153,6 +154,12 @@ func (runner Runner) Run(stop <-chan struct{}, mode string, out io.Writer) error
 	}()
 	if track, orbital := OrbitMode(mode); orbital {
 		return runner.repairOrbits(boundary, track, out)
+	}
+	if sourceID, canonical, duplicate, apply, ok := parseSafecastMerge(mode); ok {
+		if runner.MergeSafecast == nil {
+			return fmt.Errorf("Safecast consolidation is unavailable")
+		}
+		return runner.MergeSafecast(boundary, sourceID, canonical, duplicate, apply, out)
 	}
 	if track, source, sourceID, ok := parseLink(mode); ok {
 		if runner.Link == nil {
@@ -590,6 +597,9 @@ func (runner Runner) repairOrbits(ctx context.Context, track string, out io.Writ
 }
 
 func ValidMode(mode string) bool {
+	if _, _, _, _, ok := parseSafecastMerge(mode); ok {
+		return true
+	}
 	if _, orbital := OrbitMode(mode); orbital {
 		return true
 	}
@@ -602,6 +612,22 @@ func ValidMode(mode string) bool {
 	}
 	_, _, _, ok := parseLink(mode)
 	return ok
+}
+
+func parseSafecastMerge(mode string) (sourceID, canonical, duplicate string, apply, ok bool) {
+	fields, found := strings.CutPrefix(mode, "merge-safecast:")
+	if !found {
+		return "", "", "", false, false
+	}
+	parts := strings.Split(fields, ":")
+	if len(parts) != 3 && !(len(parts) == 4 && parts[3] == "apply") {
+		return "", "", "", false, false
+	}
+	if !validTrack(parts[1]) || !validTrack(parts[2]) || parts[1] == parts[2] ||
+		parts[0] == "" || strings.IndexFunc(parts[0], func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+		return "", "", "", false, false
+	}
+	return parts[0], parts[1], parts[2], len(parts) == 4, true
 }
 
 func validTrack(track string) bool {

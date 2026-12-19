@@ -856,23 +856,6 @@ function openFilteredMarkerStream(query) {
   return events;
 }
 
-function shouldDisplayBySpeed(speed) {
-  /* Key line */
-  if (isTrackView) return true;        // filter disabled in track view
-
-  const st = loadSpeedFilterState();   // global mode
-  if (speed < 0) {                     // Safecast heart markers use negative speed to signal realtime data
-    if (!window.safecastRealtimeEnabled) {
-      // Safety net: when realtime is disabled we never show synthetic negative speeds.
-      return false;
-    }
-    return st.live;
-  }
-  if (speed >= 70 && speed <= 500) return st.plane;  // > 250 km/h
-  if (speed >= 7  && speed <  70)  return st.car;    // 25..250 km/h
-  /* speed < 7 m/s  → pedestrian */
-  return st.ped;                                      // 🚶
-}
 
 
 // Compute marker fill opacity based on speed
@@ -8762,7 +8745,7 @@ function updateMarkers(forceReload, retainTrackPreview){
   if (currentTrackID) {
     params.trackID = window.peloraTrackStorageID || currentTrackID;
     const filters = loadSpeedFilterState();
-    if (filters.plane || filters.orbit) params.spatial = 1;
+    if (spatialMapWanted || filters.plane || filters.orbit) params.spatial = 1;
     params.spatialHeight = 1;
     params.realtime = 0;
     if (!trackViewInitialFitDone || (spatialMapSession && !trackViewInitialSpatialBounds)) params.initialTrack = 1;
@@ -8907,7 +8890,6 @@ function updateMarkers(forceReload, retainTrackPreview){
     if (!isActiveLoad()) {
       return;
     }
-    if (!shouldDisplayBySpeed(marker.speed)) return;
     if (!mapViewModeExplicit && !spatialMapWanted && marker.trackType === 'plane') syncSpatialMap(true);
     markMapStartup('marker-received');
     trackViewMarkers.push(marker);

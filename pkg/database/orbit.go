@@ -115,6 +115,22 @@ func (db *Database) ResolveOrbitTrack(ctx context.Context, id string) (OrbitTrac
 	return reference, err
 }
 
+// ResolveTrackReference follows a consolidated track ID as well as an orbital public ID.
+func (db *Database) ResolveTrackReference(ctx context.Context, id string) (OrbitTrackReference, error) {
+	reference := OrbitTrackReference{StorageID: id, PublicID: id}
+	var selected string
+	err := db.readEnvironmentRecords(ctx, []string{trackAliasKind, orbitReferenceKind}, []string{id}, WorkloadWebRead, func(kind, _, payload string) {
+		if selected == "" || kind == trackAliasKind {
+			selected = payload
+		}
+	})
+	if err != nil || selected == "" {
+		return reference, err
+	}
+	err = json.Unmarshal([]byte(selected), &reference)
+	return reference, err
+}
+
 func (db *Database) PublishOrbit(ctx context.Context, track string) error {
 	return db.saveEnvironmentGroups(ctx, orbitProjection(track, "")...)
 }
