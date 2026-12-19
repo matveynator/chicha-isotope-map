@@ -2190,6 +2190,7 @@ function parseMarkerStreamQueryParams(params, layerName) {
     maxLat: maxLat,
     maxLon: maxLon,
     trackID: params.get('trackID') || '',
+    initialTrack: params.get('initialTrack') === '1',
     speeds: params.get('speeds') || '',
     spatial: params.get('spatial') || '',
     spatialHeight: params.get('spatialHeight') || '',
@@ -2835,9 +2836,16 @@ function syncSpatialMap(enabled) {
       view.restoreCamera(pendingSharedCamera);
       trackViewHasSharedCamera = true;
       pendingSharedCamera = null;
-      fitInitialElevatedTrack(view);
     } else if (!fitInitialElevatedTrack(view)) {
       view.setView(map.getCenter(), map.getZoom());
+    }
+    if (isTrackView) {
+      const keepCamera = function(event) {
+        if (event.isTrusted) trackViewInitialHeightFitDone = true;
+      };
+      ['pointerdown', 'wheel', 'keydown'].forEach(function(eventName) {
+        surface.addEventListener(eventName, keepCamera, {passive:true});
+      });
     }
     useSpatialViewport(view.cameraView());
     transferMarkerGraphics();
@@ -3371,7 +3379,7 @@ function fitInitialElevatedTrack(view) {
   if (!view || trackViewInitialHeightFitDone || !bounds || !(bounds.MaxAltitudeM > 0) ||
       ![bounds.West, bounds.East, bounds.MaxAltitudeM].every(Number.isFinite)) return false;
   trackViewInitialHeightFitDone = true;
-  if (trackViewHasSharedCamera && view.cameraState()[2] > bounds.MaxAltitudeM) return false;
+  if (trackViewHasSharedCamera) return false;
   view.fitElevatedTrack(bounds);
   return true;
 }
@@ -3386,8 +3394,8 @@ function fitTrackViewBoundsToScreen(bounds) {
   const mapSize = map.getSize();
   const horizontalPadding = Math.max(1, Math.round(mapSize.x * 0.05));
   const verticalPadding = Math.max(1, Math.round(mapSize.y * 0.05));
-  if (fitInitialElevatedTrack(spatialMapSession?.view)) {
-    useSpatialViewport(spatialMapSession.view.cameraView());
+  if (spatialMapSession && (trackViewHasSharedCamera || trackViewInitialHeightFitDone || trackViewInitialSpatialBounds?.MaxAltitudeM > 0)) {
+    if (fitInitialElevatedTrack(spatialMapSession.view)) useSpatialViewport(spatialMapSession.view.cameraView());
   } else {
     map.fitBounds(bounds, {padding: [horizontalPadding, verticalPadding]});
   }
@@ -8748,7 +8756,7 @@ function updateMarkers(forceReload, retainTrackPreview){
     if (spatialMapWanted || filters.plane || filters.orbit) params.spatial = 1;
     params.spatialHeight = 1;
     params.realtime = 0;
-    if (!trackViewInitialFitDone || (spatialMapSession && !trackViewInitialSpatialBounds)) params.initialTrack = 1;
+    if (!trackViewInitialSpatialBounds) params.initialTrack = 1;
     if (!shouldLimitTrackViewToViewport() || trackViewInitialViewportFallbackPending) {
       params.minLat = -90;
       params.minLon = -180;
@@ -8764,7 +8772,13 @@ function updateMarkers(forceReload, retainTrackPreview){
   // and caps the two-level detail boost at measurement zoom 20.
   trackQuery.zoom = trackQuery.spatial === '1' && requestedTrackZoom >= 15 ? 0 : Math.min(20, requestedTrackZoom + 2);
   const trackDownloadKey = markerDownloadKey(trackQuery);
+  const needsTrackBounds = trackQuery.initialTrack && navigator.onLine;
+  const activeTrackDownload = markerDownloads.get(trackDownloadKey);
+  const waitingForTrackBounds = function(download) {
+    return download?.query.initialTrack && (download.state === 'loading' || download.state === 'queued');
+  };
   if (!forceReload && activeTrackDownloadKey === trackDownloadKey &&
+      (!needsTrackBounds || activeTrackDownload?.trackBounds || waitingForTrackBounds(activeTrackDownload)) &&
       markerStreamSource?.refreshViewport) {
     // The full track has the same source scope after a camera-mode switch.
     markerStreamSource.refreshViewport(loadToken);
@@ -8986,6 +9000,9 @@ function updateMarkers(forceReload, retainTrackPreview){
 
   function openTrackDownload() {
     let download = markerDownloads.get(trackDownloadKey);
+    if (needsTrackBounds && !download?.trackBounds && !waitingForTrackBounds(download)) {
+      download = null;
+    }
     const ready = download?.state === 'ready' && !download.diskManifest && !forceReload &&
       Date.now() - download.savedAt < markerCacheFreshMilliseconds;
     if (ready) {
@@ -9027,6 +9044,7 @@ function updateMarkers(forceReload, retainTrackPreview){
       const entry = await offlineCacheStorage.readMarkerStream(trackDownloadKey);
       if (!readingCache || !isActiveLoad()) return;
       if (!entry || entry.complete === false ||
+          (needsTrackBounds && !entry.trackBounds) ||
           (navigator.onLine && Date.now() - entry.savedAt >= markerCacheFreshMilliseconds)) {
         openTrackDownload();
         return;

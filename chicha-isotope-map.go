@@ -4054,7 +4054,12 @@ func findSafecastTrack(boundary context.Context, store *database.Database, point
 	if usableProbes < min(len(probe), 10) {
 		return "", errAmbiguousSafecastTrack
 	}
-	var selected string
+	type match struct {
+		track   string
+		markers []database.Marker
+		offset  int64
+	}
+	var matches []match
 	for track, count := range hits {
 		if count < min(len(probe), 3) {
 			continue
@@ -4067,24 +4072,82 @@ func findSafecastTrack(boundary context.Context, store *database.Database, point
 		if reverse {
 			saved, original = points, candidate
 		}
-		_, matched, err := safecastAlignment(saved, original)
+		offset, matched, err := safecastAlignment(saved, original)
 		if err != nil {
 			return "", err
 		}
 		if matched {
-			if selected != "" {
-				return "", errAmbiguousSafecastTrack
-			}
-			selected = track
+			matches = append(matches, match{track, candidate, offset})
 		}
 	}
-	if selected == "" && !reverse {
+	if len(matches) == 1 {
+		return matches[0].track, nil
+	}
+	if len(matches) > 1 {
+		var canonical *match
+		for index := range matches {
+			candidate := &matches[index]
+			if reverse || !environment.IsSafecastLogFormat(environment.Value(candidate.markers[0].Original).Format) {
+				continue
+			}
+			if canonical != nil || candidate.offset != 0 || !sameSafecastLOG(candidate.markers, points) {
+				canonical = nil
+				break
+			}
+			canonical = candidate
+		}
+		if canonical != nil {
+			// A full, exact LOG reupload can coexist with old KML copies of
+			// that recording. Ensure every KML row is accounted for first.
+			for index := range matches {
+				candidate := &matches[index]
+				if candidate == canonical {
+					continue
+				}
+				if _, complete := safecastCompleteMatch(candidate.markers, canonical.markers, candidate.offset); !complete {
+					canonical = nil
+					break
+				}
+			}
+		}
+		if canonical != nil {
+			return canonical.track, nil
+		}
+		tracks := make([]string, 0, len(matches))
+		for _, candidate := range matches {
+			tracks = append(tracks, candidate.track)
+		}
+		slices.Sort(tracks)
+		return "", fmt.Errorf("%w: %s", errAmbiguousSafecastTrack, strings.Join(tracks, ", "))
+	}
+	if !reverse {
 		// Old imports may predate raw format metadata. Keep the existing
 		// exact identity check available for those tracks.
 		legacyProbe := pickIdentityProbe(points, 128)
 		return store.DetectExistingTrackID(legacyProbe, min(10, len(legacyProbe)), store.Driver)
 	}
-	return selected, nil
+	return "", nil
+}
+
+func sameSafecastLOG(saved, uploaded []database.Marker) bool {
+	if len(saved) != len(uploaded) {
+		return false
+	}
+	paired, complete := safecastCompleteMatch(saved, uploaded, 0)
+	if !complete {
+		return false
+	}
+	for index, marker := range saved {
+		old := environment.Value(marker.Original)
+		current := environment.Value(paired[index].Original)
+		differentDevice := old.DeviceID != nil && current.DeviceID != nil && *old.DeviceID != *current.DeviceID
+		if old.Format != current.Format || differentDevice ||
+			environment.Value(old.Counts) != environment.Value(current.Counts) ||
+			environment.Value(old.TotalCounts) != environment.Value(current.TotalCounts) {
+			return false
+		}
+	}
+	return true
 }
 
 func recoverField[T any](into **T, from *T, name, source string, provenance map[string]string) {
@@ -4396,12 +4459,16 @@ func projectSpaceTrack(boundary context.Context, store *database.Database, track
 	var evidence database.SpaceTrackEvidence
 	var geoid markerGeoid
 	var after int64
+	var viewAltitude float64
 	for {
 		markers, err := store.EnvironmentMarkers(boundary, track, after, 100)
 		if err != nil {
 			return err
 		}
 		if len(markers) == 0 {
+			if err := store.SaveTrackViewAltitude(boundary, track, viewAltitude); err != nil {
+				return err
+			}
 			return store.SaveSpaceTrack(boundary, track, evidence)
 		}
 		details, err := store.LoadEnvironmentDetails(boundary, markers, database.WorkloadEnvironment)
@@ -4411,6 +4478,10 @@ func projectSpaceTrack(boundary context.Context, store *database.Database, track
 		for index, marker := range markers {
 			original := environment.Value(details[index].Original)
 			updateSpaceEvidence(&evidence, original, marker, &geoid)
+			if original.Provenance["altitude"] != "" || original.Provenance["altitudeDatum"] != "" {
+				height := environment.AltitudeForMarker(details[index], nil)
+				viewAltitude = max(viewAltitude, environment.Value(height.SeaLevel), environment.Value(height.Ellipsoid))
+			}
 		}
 		after = markers[len(markers)-1].ID
 	}

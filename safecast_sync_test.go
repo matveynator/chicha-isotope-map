@@ -120,6 +120,12 @@ func TestSafecastFlightLogUpdatesExistingTrack(t *testing.T) {
 				if method == "kml-after-log" || method == "merge" {
 					if method == "merge" {
 						var report strings.Builder
+						for range 2 {
+							_, target, err := processBGeigieZenFile(safecastimport.NewBytesFile([]byte(log.String()), "flight.log"), "reuploaded-log", store, store.Driver)
+							if err != nil || target != "stored-log" {
+								t.Fatalf("LOG selected %s while both copies exist: %v", target, err)
+							}
+						}
 						if err := consolidateSafecastTracks(boundary, store, "64241", "stored-log", track, originals, false, &report); err != nil {
 							t.Fatal(err)
 						}
@@ -169,6 +175,10 @@ func TestSafecastFlightLogUpdatesExistingTrack(t *testing.T) {
 			}
 			if details[1].Original.Altitude != nil {
 				t.Fatal("invalid GPS fix supplied a height")
+			}
+			bounds, found, err := store.MarkerTrackBounds(boundary, track, 0)
+			if err != nil || !found || environment.Value(bounds.MaxAltitudeM) != 8000 {
+				t.Fatalf("recovered aircraft bounds: %+v, %v", bounds, err)
 			}
 		})
 	}

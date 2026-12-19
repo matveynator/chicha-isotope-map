@@ -915,6 +915,23 @@ try {
   await until(`performance.timeOrigin !== ${flatNavigation} && typeof circleMarkers !== 'undefined' &&
     Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackID === 'plane')`, 'Explicit 2D aircraft link lost its track');
   assert.equal(await run('typeof Cesium'), 'undefined', 'Explicit 2D aircraft link loaded Cesium');
+  const uploadedFlight = origin + '/trackid/browser-uploaded-flight?minLat=38.92&minLon=-77.56&maxLat=51.99&maxLon=3.16&zoom=14';
+  for (const [width, height] of [[960,720], [430,780]]) {
+    await call('Emulation.setDeviceMetricsOverride', {width,height,deviceScaleFactor:1,mobile:false});
+    const navigation = await run('performance.timeOrigin');
+    await call('Page.navigate', {url:uploadedFlight});
+    await until(`performance.timeOrigin !== ${navigation} && window.testCesiumPoints && spatialMapSession?.view.cameraState()[2] > 11712.2 && (() => {
+      const scene = window.testCesiumScene;
+      const endpoints = [...testCesiumPoints.values()].filter(point =>
+        point.id?.sourceMarker?.trackID === 'browser-uploaded-flight');
+      return endpoints.length >= 2 && endpoints.every(point => {
+        const pixel = Cesium.SceneTransforms.worldToWindowCoordinates(scene, point.position);
+        return pixel && pixel.x > 0 && pixel.x < scene.canvas.clientWidth &&
+          pixel.y > 0 && pixel.y < scene.canvas.clientHeight;
+      });
+    })()`, 'The uploaded flight was not framed above altitude with both endpoints on screen');
+  }
+  await call('Emulation.clearDeviceMetricsOverride');
   const seamCamera = '179.999,0.06,20000,0,-90,0';
   const seamDate = '&from=1700030000&to=1700030003&dateMode=month';
   const seamQuery = 'view=3d&speed=ped&theme=dark&camera='+seamCamera+seamDate;
