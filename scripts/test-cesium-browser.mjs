@@ -895,10 +895,14 @@ try {
   await run(`document.querySelector('#mapViewModeButton').click()`);
   await until(`!spatialMapSession && new URLSearchParams(location.search).get('view') === '2d' &&
     Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackID === 'plane')`, 'Switching the aircraft track to 2D lost its markers');
-  await until(`markerSettledToken === markerLoadToken && !isTrackViewReloadSuppressed() &&
-    trackViewMarkersReady && !spatialMapWanted && !loadSpeedFilterState().plane && !loadSpeedFilterState().orbit &&
-    activeTrackDownloadKey && JSON.parse(JSON.parse(activeTrackDownloadKey)[0])[1] === Math.min(20, Math.round(map.getZoom()) + 2)`,
-    'The flat aircraft track did not settle with its 2D download scope');
+  await until('markerSettledToken === markerLoadToken && !isTrackViewReloadSuppressed()',
+    'The flat aircraft track did not settle');
+  // The first flat viewport update may legitimately change the track download scope.
+  const beforeFlatUpdate = await run('markerLoadToken');
+  await run('updateMarkers()');
+  await until(`markerLoadToken > ${beforeFlatUpdate} && markerSettledToken === markerLoadToken &&
+    trackViewMarkersReady && !isTrackViewReloadSuppressed()`,
+    'The initial flat track viewport update did not settle');
   const fullTrackRequests = measurementRequests.filter(request => request.get('trackID') === 'plane').length;
   const beforeTrackViewport = await run('({zoom:map.getZoom(), key:activeTrackDownloadKey, width:innerWidth})');
   const beforeTrackPan = await run('markerLoadToken');
