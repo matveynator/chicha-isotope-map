@@ -895,8 +895,10 @@ try {
   await run(`document.querySelector('#mapViewModeButton').click()`);
   await until(`!spatialMapSession && new URLSearchParams(location.search).get('view') === '2d' &&
     Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackID === 'plane')`, 'Switching the aircraft track to 2D lost its markers');
-  await until('markerSettledToken === markerLoadToken && !isTrackViewReloadSuppressed()',
-    'The flat aircraft track did not settle');
+  await until(`markerSettledToken === markerLoadToken && !isTrackViewReloadSuppressed() &&
+    trackViewMarkersReady && !spatialMapWanted && !loadSpeedFilterState().plane && !loadSpeedFilterState().orbit &&
+    activeTrackDownloadKey && JSON.parse(JSON.parse(activeTrackDownloadKey)[0])[1] === Math.min(20, Math.round(map.getZoom()) + 2)`,
+    'The flat aircraft track did not settle with its 2D download scope');
   const fullTrackRequests = measurementRequests.filter(request => request.get('trackID') === 'plane').length;
   const beforeTrackViewport = await run('({zoom:map.getZoom(), key:activeTrackDownloadKey, width:innerWidth})');
   const beforeTrackPan = await run('markerLoadToken');
