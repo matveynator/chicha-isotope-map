@@ -16,20 +16,21 @@ const aircraftInputsKind = "aircraft-inputs-v1"
 const aircraftReviewedInputsKind = "aircraft-reviewed-inputs-v1"
 
 type AircraftRevision struct {
-	Count    int64
-	LastID   int64
-	IDSum    int64
-	Altitude string
+	Count     int64
+	LastID    int64
+	IDSum     int64
+	Altitude  string
+	PeakSpeed float64
 }
 
 // Raw points are append-only under their stable row IDs. The indexed count
 // and high-water ID detect new and deleted points even after interrupted imports.
 func (db *Database) AircraftTrackRevision(ctx context.Context, track string) (AircraftRevision, error) {
 	var revision AircraftRevision
-	query := formatSQL("SELECT COUNT(*),COALESCE(MAX(id),0),COALESCE(SUM(id %% 2147483647),0) FROM markers WHERE zoom=0 AND trackID=%s",
+	query := formatSQL("SELECT COUNT(*),COALESCE(MAX(id),0),COALESCE(SUM(id %% 2147483647),0),COALESCE(MAX(speed),0) FROM markers WHERE zoom=0 AND trackID=%s",
 		placeholder(db.Driver, 1))
 	err := db.withSerializedConnectionFor(ctx, WorkloadEnvironment, func(boundary context.Context, connection *sql.DB) error {
-		return connection.QueryRowContext(boundary, query, track).Scan(&revision.Count, &revision.LastID, &revision.IDSum)
+		return connection.QueryRowContext(boundary, query, track).Scan(&revision.Count, &revision.LastID, &revision.IDSum, &revision.PeakSpeed)
 	})
 	if err != nil {
 		return AircraftRevision{}, err
@@ -154,13 +155,15 @@ type aircraftDetails struct {
 }
 
 type AircraftSample struct {
-	ID    int64
-	Above bool
-	Known bool
+	ID, Date           int64
+	Speed              float64
+	Above, High, Known bool
 }
 
 type aircraftRow struct {
 	id       int64
+	date     int64
+	speed    float64
 	original string
 }
 
@@ -173,7 +176,7 @@ func (db *Database) AircraftSamples(ctx context.Context, track string, after, th
 		defer func() { count("aircraft/json-bytes-decoded", decoded) }()
 	}
 	next := newPlaceholderGenerator(db.Driver)
-	query := formatSQL(`SELECT id,COALESCE(original_metadata,'') FROM markers WHERE zoom=0 AND trackID=%s
+	query := formatSQL(`SELECT id,date,speed,COALESCE(original_metadata,'') FROM markers WHERE zoom=0 AND trackID=%s
 AND id>%s AND id<=%s ORDER BY id LIMIT 128`, next(), next(), next())
 	var page []aircraftRow
 	err := db.withSerializedConnectionFor(ctx, WorkloadEnvironment, func(boundary context.Context, connection *sql.DB) error {
@@ -184,7 +187,7 @@ AND id>%s AND id<=%s ORDER BY id LIMIT 128`, next(), next(), next())
 		defer rows.Close()
 		for rows.Next() {
 			var row aircraftRow
-			if err := rows.Scan(&row.id, &row.original); err != nil {
+			if err := rows.Scan(&row.id, &row.date, &row.speed, &row.original); err != nil {
 				return err
 			}
 			page = append(page, row)
@@ -206,7 +209,8 @@ AND id>%s AND id<=%s ORDER BY id LIMIT 128`, next(), next(), next())
 	output := make([]AircraftSample, len(page))
 	var fallback []string
 	for index, key := range keys {
-		output[index].ID = page[index].id
+		row := page[index]
+		output[index] = AircraftSample{ID: row.id, Date: row.date, Speed: row.speed}
 		var height aircraftHeight
 		if payload := local[key]; payload != nil {
 			decoded += uint64(len(payload))
@@ -298,6 +302,7 @@ AND id>%s AND id<=%s ORDER BY id LIMIT 128`, next(), next(), next())
 func (sample *AircraftSample) setHeight(height *float64) {
 	sample.Known = height != nil && !math.IsNaN(*height) && !math.IsInf(*height, 0)
 	sample.Above = sample.Known && *height > 10
+	sample.High = sample.Known && *height >= 300
 }
 
 func (db *Database) SaveMeasurementDetails(ctx context.Context, markers []Marker, details []environment.Details) error {

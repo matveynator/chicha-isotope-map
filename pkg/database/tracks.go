@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
@@ -335,6 +336,28 @@ type TrackViewBounds struct {
 	MaxAltitudeM *float64 `json:",omitempty"`
 }
 
+const trackViewAltitudeKind = "track-view-altitude"
+
+func (db *Database) trackViewAltitude(ctx context.Context, track string) (float64, error) {
+	records, err := db.EnvironmentRecords(ctx, trackViewAltitudeKind, []string{track}, WorkloadWebRead)
+	if err != nil || len(records[track]) == 0 {
+		return 0, err
+	}
+	var height float64
+	err = json.Unmarshal(records[track], &height)
+	return height, err
+}
+
+// SaveTrackViewAltitude preserves the maximum when telemetry was recovered
+// separately from the original marker rows.
+func (db *Database) SaveTrackViewAltitude(ctx context.Context, track string, height float64) error {
+	previous, err := db.trackViewAltitude(ctx, track)
+	if err != nil || previous == height {
+		return err
+	}
+	return db.SaveEnvironmentRecords(ctx, trackViewAltitudeKind, []EnvironmentRecord{{Key: track, Payload: height}})
+}
+
 // MarkerTrackBounds fits tracks across the antimeridian and includes their highest raw measurement.
 func (db *Database) MarkerTrackBounds(ctx context.Context, trackID string, zoom int) (TrackViewBounds, bool, error) {
 	query := formatSQL(`SELECT MIN(lat),MIN(lon),MAX(lat),MAX(lon),MAX(altitude),
@@ -361,6 +384,13 @@ func (db *Database) MarkerTrackBounds(ctx context.Context, trackID string, zoom 
 		space, err = db.SpaceTrack(ctx, trackID)
 		if space.Altitude > 0 && (bounds.MaxAltitudeM == nil || space.Altitude > *bounds.MaxAltitudeM) {
 			bounds.MaxAltitudeM = &space.Altitude
+		}
+		if err == nil {
+			var height float64
+			height, err = db.trackViewAltitude(ctx, trackID)
+			if height > 0 && (bounds.MaxAltitudeM == nil || height > *bounds.MaxAltitudeM) {
+				bounds.MaxAltitudeM = &height
+			}
 		}
 	}
 	return bounds, err == nil, err

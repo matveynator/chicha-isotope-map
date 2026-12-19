@@ -140,7 +140,7 @@ func CalculateTerrain(original Original, terrain Terrain, undulation *float64) T
 	switch {
 	case original.Datum == terrain.Datum && terrain.Datum != "":
 	case original.Datum == "MSL" && terrain.Datum == "EGM96" &&
-		(safecastGPSAltitude(original.Format) || strings.HasPrefix(original.Provenance["altitudeDatum"], "safecast:") ||
+		(IsSafecastLogFormat(original.Format) || strings.HasPrefix(original.Provenance["altitudeDatum"], "safecast:") ||
 			strings.HasPrefix(original.Provenance["altitude"], "safecast:")):
 		// These logs report GPS altitude above sea level, so the DEM gives an estimated clearance.
 	case original.Datum == "WGS84" && terrain.Datum == "EGM96" && undulation != nil:
@@ -163,7 +163,8 @@ func CalculateTerrain(original Original, terrain Terrain, undulation *float64) T
 	return terrain
 }
 
-func safecastGPSAltitude(format string) bool {
+// IsSafecastLogFormat reports which raw device formats use GPS altitude above sea level.
+func IsSafecastLogFormat(format string) bool {
 	switch format {
 	case "BMRDD", "BNRDD", "BNXRDD", "CZRA1":
 		return true

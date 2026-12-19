@@ -818,6 +818,9 @@ function openFilteredMarkerStream(query) {
     settled = true;
     connection.close();
   };
+  events.requestNext = function() {
+    if (!settled && connection.readyState === WebSocket.OPEN) connection.send(JSON.stringify('next'));
+  };
   connection.addEventListener('message', function(message) {
     let packet;
     try {
@@ -831,6 +834,8 @@ function openFilteredMarkerStream(query) {
       events.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(packet.marker) }));
     } else if (packet.event === 'meta') {
       events.dispatchEvent(new MessageEvent('meta', { data: JSON.stringify(packet.summary) }));
+    } else if (packet.event === 'more') {
+      events.dispatchEvent(new Event('more'));
     } else if (packet.event === 'done') {
       settled = true;
       events.dispatchEvent(new MessageEvent('done', { data: 'end' }));
@@ -851,23 +856,6 @@ function openFilteredMarkerStream(query) {
   return events;
 }
 
-function shouldDisplayBySpeed(speed) {
-  /* Key line */
-  if (isTrackView) return true;        // filter disabled in track view
-
-  const st = loadSpeedFilterState();   // global mode
-  if (speed < 0) {                     // Safecast heart markers use negative speed to signal realtime data
-    if (!window.safecastRealtimeEnabled) {
-      // Safety net: when realtime is disabled we never show synthetic negative speeds.
-      return false;
-    }
-    return st.live;
-  }
-  if (speed >= 70 && speed <= 500) return st.plane;  // > 250 km/h
-  if (speed >= 7  && speed <  70)  return st.car;    // 25..250 km/h
-  /* speed < 7 m/s  → pedestrian */
-  return st.ped;                                      // 🚶
-}
 
 
 // Compute marker fill opacity based on speed
@@ -2202,6 +2190,7 @@ function parseMarkerStreamQueryParams(params, layerName) {
     maxLat: maxLat,
     maxLon: maxLon,
     trackID: params.get('trackID') || '',
+    initialTrack: params.get('initialTrack') === '1',
     speeds: params.get('speeds') || '',
     spatial: params.get('spatial') || '',
     spatialHeight: params.get('spatialHeight') || '',
@@ -2240,6 +2229,7 @@ function markerCacheScope(query) {
     query.realtime, query.liveOnly, query.spatial];
   if (query.resolution || query.spatialHeight) scope.push(query.resolution, query.spatialHeight);
   if (query.orbitalRevision) scope.push('orbit', query.orbitalRevision);
+  if (query.speeds === 'orbit' && query.resolution !== 'raw') scope.push('orbit-lod-v2');
   return JSON.stringify(scope);
 }
 
@@ -2846,9 +2836,16 @@ function syncSpatialMap(enabled) {
       view.restoreCamera(pendingSharedCamera);
       trackViewHasSharedCamera = true;
       pendingSharedCamera = null;
-      fitInitialElevatedTrack(view);
     } else if (!fitInitialElevatedTrack(view)) {
       view.setView(map.getCenter(), map.getZoom());
+    }
+    if (isTrackView) {
+      const keepCamera = function(event) {
+        if (event.isTrusted) trackViewInitialHeightFitDone = true;
+      };
+      ['pointerdown', 'wheel', 'keydown'].forEach(function(eventName) {
+        surface.addEventListener(eventName, keepCamera, {passive:true});
+      });
     }
     useSpatialViewport(view.cameraView());
     transferMarkerGraphics();
@@ -3335,10 +3332,28 @@ function renderTrackViewSnapshot() {
   }
   clearTrackViewPlaybackMarkers();
   const zoom = map.getZoom();
-  const displayMarkers = trackViewMarkers.slice().sort(compareTrackMarkersForLayerOrder);
-  displayMarkers.forEach(function(marker, index) {
-    renderTrackViewMarker(marker, zoom, index);
-  });
+  const measurements = trackViewMarkers;
+  const displayMarkers = measurements.slice().sort(compareTrackMarkersForLayerOrder);
+  const spatialSession = spatialMapSession;
+  if (!spatialSession) {
+    displayMarkers.forEach((marker, index) => renderTrackViewMarker(marker, zoom, index));
+    return;
+  }
+  const generation = trackViewPlaybackGeneration;
+  const loadToken = markerLoadToken;
+  let index = 0;
+  function renderSnapshotFrame() {
+    if (measurements !== trackViewMarkers || spatialSession !== spatialMapSession || trackViewPlaybackActive ||
+        generation !== trackViewPlaybackGeneration || loadToken !== markerLoadToken) return;
+    const deadline = performance.now() + 4;
+    while (index < displayMarkers.length) {
+      renderTrackViewMarker(displayMarkers[index], zoom, index);
+      index++;
+      if (performance.now() >= deadline) break;
+    }
+    if (index < displayMarkers.length) requestAnimationFrame(renderSnapshotFrame);
+  }
+  requestAnimationFrame(renderSnapshotFrame);
 }
 
 function trackViewMarkerBounds(markers) {
@@ -3364,7 +3379,7 @@ function fitInitialElevatedTrack(view) {
   if (!view || trackViewInitialHeightFitDone || !bounds || !(bounds.MaxAltitudeM > 0) ||
       ![bounds.West, bounds.East, bounds.MaxAltitudeM].every(Number.isFinite)) return false;
   trackViewInitialHeightFitDone = true;
-  if (trackViewHasSharedCamera && view.cameraState()[2] > bounds.MaxAltitudeM) return false;
+  if (trackViewHasSharedCamera) return false;
   view.fitElevatedTrack(bounds);
   return true;
 }
@@ -3379,8 +3394,8 @@ function fitTrackViewBoundsToScreen(bounds) {
   const mapSize = map.getSize();
   const horizontalPadding = Math.max(1, Math.round(mapSize.x * 0.05));
   const verticalPadding = Math.max(1, Math.round(mapSize.y * 0.05));
-  if (fitInitialElevatedTrack(spatialMapSession?.view)) {
-    useSpatialViewport(spatialMapSession.view.cameraView());
+  if (spatialMapSession && (trackViewHasSharedCamera || trackViewInitialHeightFitDone || trackViewInitialSpatialBounds?.MaxAltitudeM > 0)) {
+    if (fitInitialElevatedTrack(spatialMapSession.view)) useSpatialViewport(spatialMapSession.view.cameraView());
   } else {
     map.fitBounds(bounds, {padding: [horizontalPadding, verticalPadding]});
   }
@@ -3532,6 +3547,9 @@ function trackViewMarkerIsVisibleOnScreen(marker) {
   if (!map || !marker || typeof marker.lat !== 'number' || typeof marker.lon !== 'number') {
     return false;
   }
+  if (spatialMapSession && marker.transport === 'orbit') {
+    return spatialMapSession.view.isOrbitalPlaybackPointVisible(marker);
+  }
   const viewport = visibleMeasurementViewport();
   return Boolean(viewport && boundsContainPoint(viewport.bounds, marker.lat, marker.lon));
 }
@@ -3596,9 +3614,11 @@ function playTrackViewPointsOnTimeline(state, points, playbackPlan) {
         points.length,
         Math.max(state.pointIndex + 1, Math.ceil((elapsedMs / playbackPlan.targetDurationMs) * points.length))
       );
+      const deadline = performance.now() + 4;
       while (state.pointIndex < expectedPointCount && trackViewPlaybackShouldContinue(state)) {
         renderTrackViewMarker(points[state.pointIndex], map.getZoom(), state.pointIndex);
         state.pointIndex += 1;
+        if (spatialMapSession && performance.now() >= deadline) break;
       }
       if (state.pointIndex >= points.length || !trackViewPlaybackShouldContinue(state)) {
         resolve();
@@ -3659,7 +3679,7 @@ async function startTrackViewPlayback() {
     }
     await playTrackViewPoints(trackViewPlaybackState, normalized);
   } catch (err) {
-    return;
+    console.warn('Track playback failed:', err);
   } finally {
     if (playbackGeneration === trackViewPlaybackGeneration) {
       stopTrackViewPlayback(true);
@@ -5446,6 +5466,15 @@ function createDateRangeSlider(){
       markerStreamSource.close();
       markerStreamSource = null;
     }
+    releaseViewportRenderQueue?.();
+    releaseViewportRenderQueue = null;
+    markerLoadToken++;
+    if (spatialMapSession) {
+      spatialMapSession.markerPrefetch?.close();
+      spatialMapSession.markerPrefetch = null;
+    }
+    const loadingOverlay = document.getElementById('loadingOverlay');
+    if (loadingOverlay) loadingOverlay.style.display = 'none';
     clearMarkerLayerGroups();
     clearPlaybackMarkers();
     hidePlaybackCalendar();
@@ -5511,10 +5540,10 @@ function createDateRangeSlider(){
     return tags;
   }
 
-  // The server streams points in track order so the first route can start immediately.
-  function streamPlaybackMarkers(signal, speedTags, onTrackReady, onDone) {
+  // The server streams points in track order, with demand from the 3D orbital player.
+  function streamPlaybackMarkers(signal, speedTags, state) {
     const viewport = visibleMeasurementViewport();
-    if (!viewport) { onDone(); return Promise.resolve(); }
+    if (!viewport) { markPlaybackStreamDone(state); return Promise.resolve(); }
     const bounds = measurementRequestBounds(viewport.bounds);
     const range = resolvePlaybackRange();
     const params = new URLSearchParams({
@@ -5526,13 +5555,9 @@ function createDateRangeSlider(){
       playback: '1',
     });
     if (spatialMapSession && speedTags.some(isFlightMarkerLayer)) params.set('spatial', '1');
+    if (spatialMapSession && speedTags.includes('orbit')) params.set('flow', '1');
     return new Promise(function(resolve, reject) {
       const stream = openFilteredMarkerStream(params);
-      let currentTrack = null;
-      function flushTrack() {
-        if (currentTrack) onTrackReady(currentTrack);
-        currentTrack = null;
-      }
       function closeStream() {
         signal.removeEventListener('abort', abort);
         stream.close();
@@ -5545,16 +5570,16 @@ function createDateRangeSlider(){
       stream.onmessage = function(message) {
         const marker = JSON.parse(message.data);
         if (!marker.trackID || marker.speed < 0) return;
-        if (!currentTrack || marker.trackID !== currentTrack.trackID) {
-          flushTrack();
-          currentTrack = { trackID: marker.trackID, points: [] };
-        }
-        currentTrack.points.push(marker);
+        state.queue.push(marker);
+        wakePlayback(state);
       };
+      stream.addEventListener('more', function() {
+        state.requestNext = stream.requestNext;
+        requestPlaybackBatch(state);
+      });
       stream.addEventListener('done', function() {
         closeStream();
-        flushTrack();
-        onDone();
+        markPlaybackStreamDone(state);
         resolve();
       });
       stream.onerror = function() {
@@ -5591,15 +5616,15 @@ function createDateRangeSlider(){
   function createPlaybackState() {
     return {
       queue: [],
-      currentTrack: null,
-      pointIndex: 0,
+      queueIndex: 0,
+      requestNext: null,
+      trail: [],
       streamDone: false,
       waiter: null,
     };
   }
 
-  function queuePlaybackTrack(state, track) {
-    state.queue.push(track);
+  function wakePlayback(state) {
     if (state.waiter) {
       state.waiter();
       state.waiter = null;
@@ -5608,54 +5633,54 @@ function createDateRangeSlider(){
 
   function markPlaybackStreamDone(state) {
     state.streamDone = true;
-    if (state.waiter) {
-      state.waiter();
-      state.waiter = null;
-    }
+    wakePlayback(state);
   }
 
-  function waitForNextTrack(state) {
-    if (state.queue.length || state.streamDone) {
-      return Promise.resolve();
+  function requestPlaybackBatch(state) {
+    if (state.requestNext && state.queue.length - state.queueIndex <= 32) {
+      const requestNext = state.requestNext;
+      state.requestNext = null;
+      requestNext();
     }
-    return new Promise(function(resolve) {
-      state.waiter = resolve;
-    });
   }
 
   async function playTracksSequentially(state) {
-    while (trackPlaybackActive) {
-      if (!state.currentTrack) {
-        if (!state.queue.length) {
-          if (state.streamDone) {
-            return;
-          }
-          await waitForNextTrack(state);
-          continue;
-        }
-        state.currentTrack = state.queue.shift();
-        state.pointIndex = 0;
+    let activeTrack = null;
+    let pointIndex = 0;
+    while (playbackState === state) {
+      if (state.queueIndex === state.queue.length) {
+        if (state.streamDone) return;
+        await new Promise(resolve => { state.waiter = resolve; });
+        continue;
       }
-      const points = state.currentTrack.points;
-      for (let i = state.pointIndex; i < points.length; i++) {
-        if (!trackPlaybackActive) {
-          return;
-        }
-        if (playbackPaused) {
-          await waitWhilePaused();
-          if (!trackPlaybackActive) {
-            return;
-          }
-        }
-        addPlaybackMarker(points[i], map.getZoom(), i);
-        state.pointIndex = i + 1;
-        await delay(playbackConfig.pointDelayMs);
+      if (playbackPaused) {
+        await waitWhilePaused();
+        if (playbackState !== state) return;
       }
-      state.currentTrack = null;
-      state.pointIndex = 0;
-      if (!state.streamDone || state.queue.length) {
-        await delay(playbackConfig.trackDelayMs);
+      const marker = state.queue[state.queueIndex];
+      state.queue[state.queueIndex++] = null;
+      if (state.queueIndex === state.queue.length ||
+          (state.queueIndex >= 128 && state.queueIndex * 2 >= state.queue.length)) {
+        state.queue = state.queue.slice(state.queueIndex);
+        state.queueIndex = 0;
       }
+      requestPlaybackBatch(state);
+      const orbitalView = spatialMapSession && marker.transport === 'orbit';
+      if (orbitalView && !spatialMapSession.view.isOrbitalPlaybackPointVisible(marker)) continue;
+      if (activeTrack !== marker.trackID) {
+        if (activeTrack !== null) {
+          await delay(playbackConfig.trackDelayMs);
+          if (playbackState !== state) return;
+        }
+        activeTrack = marker.trackID;
+        pointIndex = 0;
+      }
+      if (orbitalView) {
+        state.trail.push(marker.id || marker.trackID + ':' + marker.date + ':' + pointIndex);
+        if (state.trail.length > 256) removeMarkerByKey(state.trail.shift());
+      }
+      addPlaybackMarker(marker, map.getZoom(), pointIndex++);
+      await delay(playbackConfig.pointDelayMs);
     }
   }
 
@@ -5674,6 +5699,7 @@ function createDateRangeSlider(){
       playbackResume();
       playbackResume = null;
     }
+    if (playbackState) markPlaybackStreamDone(playbackState);
     playbackState = null;
     if (btnPlay) {
       setPlayButtonState('stopped');
@@ -5724,22 +5750,19 @@ function createDateRangeSlider(){
         stopPlayback(false);
         return;
       }
-      playbackState = createPlaybackState();
-      const streamPromise = streamPlaybackMarkers(
-        controller.signal,
-        speedTags,
-        function(track) { queuePlaybackTrack(playbackState, track); },
-        function() { markPlaybackStreamDone(playbackState); }
-      );
-      const playbackPromise = playTracksSequentially(playbackState);
+      const state = createPlaybackState();
+      playbackState = state;
+      const streamPromise = streamPlaybackMarkers(controller.signal, speedTags, state);
+      const playbackPromise = playTracksSequentially(state);
       await Promise.all([streamPromise, playbackPromise]);
     } catch (err) {
       if (err && err.name === 'AbortError') {
         return;
       }
+      console.warn('Measurement playback failed:', err);
     } finally {
       // Restore regular viewport markers after playback so zoomed-out views use merged radii again.
-      stopPlayback(true);
+      if (playbackAbortController === controller) stopPlayback(true);
     }
   }
 
@@ -6424,7 +6447,7 @@ function scheduleMeasurementViewportUpdate() {
   if (isTrackView) {
     scheduleTrackViewReload();
   } else if (trackPlaybackActive || playbackMarkersRendered) {
-    stopPlayback(true);
+    window.__stopMapPlayback?.(true);
   } else {
     debounceUpdateMarkers();
   }
@@ -7739,7 +7762,11 @@ function startMarkerLayerStream(layerName, params, viewKey, handlers, refreshCac
         }
         if (!download?.cacheable || download.state === 'failed' || (entry.revision && download.state === 'ready')) {
           let prefix = null;
-          if (entry.complete === false && entry.generation) {
+          const validateRevision = entry.revision && entry.complete !== false;
+          // A complete disk manifest is already shown provisionally. Without
+          // a revision, let normal coverage fetching replace it from scratch.
+          if (entry.generation && entry.complete !== false && !validateRevision) continue;
+          if (entry.generation && !validateRevision) {
             try {
               prefix = await copyMarkerPrefix(entry, () => closed);
             } catch (error) {
@@ -7755,7 +7782,6 @@ function startMarkerLayerStream(layerName, params, viewKey, handlers, refreshCac
           for (const field of ['minLat', 'minLon', 'maxLat', 'maxLon', 'visibleMinLat', 'visibleMinLon', 'visibleMaxLat', 'visibleMaxLon']) {
             streamParams.set(field, entry.query[field]);
           }
-          const validateRevision = entry.revision && entry.complete !== false;
           download = {
             key: entry.key, scope, query: entry.query, endpoint, params: streamParams, peripheral,
             state:'stale',
@@ -8403,7 +8429,8 @@ function updateMapMarkers(loadingEl, forceReload, loadToken, viewport) {
   function planSpatialPrefetch() {
     const connection = navigator.connection;
     if (!navigator.onLine || connection?.saveData || (connection?.downlink > 0 && connection.downlink <= 3)) return;
-    const layerNames = markerLayerNames.filter(name => markerLayerEnabled(name, state));
+    const layerNames = markerLayerNames.filter(name =>
+      markerLayerEnabled(name, state) && (name !== 'orbit' || viewport.zoom >= 10));
     const margin = spatialMeasurementMargin(viewport, coverageBounds, prefetchBounds, regions);
     const requests = margin.flatMap(region => layerNames.map(layerName => ({layerName, region})));
     function nextRequest() {
@@ -8726,10 +8753,10 @@ function updateMarkers(forceReload, retainTrackPreview){
   if (currentTrackID) {
     params.trackID = window.peloraTrackStorageID || currentTrackID;
     const filters = loadSpeedFilterState();
-    if (filters.plane || filters.orbit) params.spatial = 1;
+    if (spatialMapWanted || filters.plane || filters.orbit) params.spatial = 1;
     params.spatialHeight = 1;
     params.realtime = 0;
-    if (!trackViewInitialFitDone || (spatialMapSession && !trackViewInitialSpatialBounds)) params.initialTrack = 1;
+    if (!trackViewInitialSpatialBounds) params.initialTrack = 1;
     if (!shouldLimitTrackViewToViewport() || trackViewInitialViewportFallbackPending) {
       params.minLat = -90;
       params.minLon = -180;
@@ -8745,7 +8772,13 @@ function updateMarkers(forceReload, retainTrackPreview){
   // and caps the two-level detail boost at measurement zoom 20.
   trackQuery.zoom = trackQuery.spatial === '1' && requestedTrackZoom >= 15 ? 0 : Math.min(20, requestedTrackZoom + 2);
   const trackDownloadKey = markerDownloadKey(trackQuery);
+  const needsTrackBounds = trackQuery.initialTrack && navigator.onLine;
+  const activeTrackDownload = markerDownloads.get(trackDownloadKey);
+  const waitingForTrackBounds = function(download) {
+    return download?.query.initialTrack && (download.state === 'loading' || download.state === 'queued');
+  };
   if (!forceReload && activeTrackDownloadKey === trackDownloadKey &&
+      (!needsTrackBounds || activeTrackDownload?.trackBounds || waitingForTrackBounds(activeTrackDownload)) &&
       markerStreamSource?.refreshViewport) {
     // The full track has the same source scope after a camera-mode switch.
     markerStreamSource.refreshViewport(loadToken);
@@ -8871,7 +8904,6 @@ function updateMarkers(forceReload, retainTrackPreview){
     if (!isActiveLoad()) {
       return;
     }
-    if (!shouldDisplayBySpeed(marker.speed)) return;
     if (!mapViewModeExplicit && !spatialMapWanted && marker.trackType === 'plane') syncSpatialMap(true);
     markMapStartup('marker-received');
     trackViewMarkers.push(marker);
@@ -8968,6 +9000,9 @@ function updateMarkers(forceReload, retainTrackPreview){
 
   function openTrackDownload() {
     let download = markerDownloads.get(trackDownloadKey);
+    if (needsTrackBounds && !download?.trackBounds && !waitingForTrackBounds(download)) {
+      download = null;
+    }
     const ready = download?.state === 'ready' && !download.diskManifest && !forceReload &&
       Date.now() - download.savedAt < markerCacheFreshMilliseconds;
     if (ready) {
@@ -9009,6 +9044,7 @@ function updateMarkers(forceReload, retainTrackPreview){
       const entry = await offlineCacheStorage.readMarkerStream(trackDownloadKey);
       if (!readingCache || !isActiveLoad()) return;
       if (!entry || entry.complete === false ||
+          (needsTrackBounds && !entry.trackBounds) ||
           (navigator.onLine && Date.now() - entry.savedAt >= markerCacheFreshMilliseconds)) {
         openTrackDownload();
         return;
