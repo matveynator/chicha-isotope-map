@@ -9236,16 +9236,71 @@ func streamFilteredMarkersWebSocket(store *database.Database, connection *websoc
 	defer cancel()
 
 	session := make(chan struct{})
+	query := request.URL.Query()
+	flowControlled := query.Get("playback") == "1" && query.Get("flow") == "1"
+	if flowControlled {
+		connection.MaxPayloadBytes = 64
+	}
+	credits := make(chan struct{}, 1)
 	go func() {
 		defer close(session)
+		if flowControlled {
+			for {
+				var command string
+				if err := websocket.JSON.Receive(connection, &command); err != nil || command != "next" {
+					return
+				}
+				select {
+				case credits <- struct{}{}:
+				default:
+				}
+			}
+		}
 		var unused [1]byte
 		_, _ = connection.Read(unused[:])
 	}()
 	go cancelOnSessionClose(session, boundary.Done(), cancel)
 
-	streamFilteredMarkers(boundary, store, request.URL.Query(), geoid, func(message environmentMessage) error {
+	const batchSize = 128
+	var sent int
+	send := func(message environmentMessage) error {
 		_ = connection.SetWriteDeadline(time.Now().Add(45 * time.Second))
 		return websocket.JSON.Send(connection, message)
+	}
+	waitForCredit := func() error {
+		heartbeat := time.NewTicker(20 * time.Second)
+		defer heartbeat.Stop()
+		for {
+			select {
+			case <-boundary.Done():
+				return boundary.Err()
+			case <-credits:
+				return nil
+			case <-heartbeat.C:
+				if err := send(environmentMessage{Event: "heartbeat"}); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	streamFilteredMarkers(boundary, store, query, geoid, func(message environmentMessage) error {
+		if !flowControlled || message.Event != "marker" {
+			return send(message)
+		}
+		if sent == batchSize {
+			if err := waitForCredit(); err != nil {
+				return err
+			}
+			sent = 0
+		}
+		if err := send(message); err != nil {
+			return err
+		}
+		sent++
+		if sent == batchSize {
+			return send(environmentMessage{Event: "more"})
+		}
+		return nil
 	}, nil)
 }
 
@@ -9285,8 +9340,7 @@ func streamFilteredMarkers(boundary context.Context, store *database.Database, q
 	var failures <-chan error
 	var summaries <-chan markerStreamSummary
 	if query.Get("playback") == "1" {
-		if spatial && (aircraft == database.AircraftOrbit && len(ranges) == 0 ||
-			aircraft == database.AircraftInclude && len(ranges) == 1) {
+		if spatial && aircraft == database.AircraftInclude && len(ranges) == 1 {
 			zoom = 0
 		}
 		markers, failures = store.StreamMarkersByZoomBoundsSpeedOrderedByTrackDate(
@@ -9976,6 +10030,9 @@ func markerRegionCacheKeys(query url.Values, revision, scope string) (summary, p
 	copyQuery.Del("dateFrom")
 	copyQuery.Del("dateTo")
 	hash := func(namespace, key string) string {
+		if query.Get("speeds") == "orbit" {
+			namespace += ":orbit-lod-v2"
+		}
 		digest := sha256.Sum256([]byte(namespace + ":" + revision + ":" + key))
 		return fmt.Sprintf("%x", digest)
 	}
@@ -10681,7 +10738,12 @@ func newMarkerCellSelection(zoom int, spatial bool) func(*database.Marker) bool 
 	cells := make(map[cell]markerStrength)
 	scale := math.Pow(2, float64(zoom))
 	return func(marker *database.Marker) bool {
-		key := cell{lat: int(marker.Lat * scale), lon: int(marker.Lon * scale)}
+		cellScale := scale
+		if spatial && marker.Transport == database.OrbitTransport && zoom < 15 {
+			// Spaceflight tracks cover much larger areas than ground tracks.
+			cellScale = math.Max(0.125, math.Ldexp(scale, -min(6, 15-zoom)))
+		}
+		key := cell{lat: int(marker.Lat * cellScale), lon: int(marker.Lon * cellScale)}
 		if spatial {
 			key.height = flightHeightCell(*marker, scale)
 		}

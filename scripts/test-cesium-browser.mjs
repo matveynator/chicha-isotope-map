@@ -192,6 +192,22 @@ try {
     await until(`performance.timeOrigin !== ${previousOrigin} && document.querySelector("#sfPlane") !== null`,'Map controls missing');
   }
   if (process.argv[3] === 'space') {
+    await call('Page.navigate', {url: origin + '/?view=3d&speed=orbit&zoom=3&minLat=-40&maxLat=60&minLon=-85&maxLon=20'});
+    await until(`window.testCesiumPoints && [...testCesiumPoints.values()].some(point =>
+      point.id?.sourceMarker?.trackID === 'browser-orbit') && typeof window.__toggleMapPlayback === 'function'`,
+      'The orbital overview and playback control did not load');
+    assert(await run(`(() => {
+      const point = [...testCesiumPoints.values()].find(point => point.id?.sourceMarker?.trackID === 'browser-orbit').id.sourceMarker;
+      const view = spatialMapSession.view;
+      const opposite = {...point, lat: -point.lat, lon: point.lon + 180, earthFixed: undefined};
+      if (!view.isOrbitalPlaybackPointVisible(point) || view.isOrbitalPlaybackPointVisible(opposite)) return false;
+      window.__toggleMapPlayback();
+      if (!trackPlaybackActive) return false;
+      const camera = view.cameraView();
+      view.setView(camera.lat, camera.lon + 10, camera.zoom);
+      useSpatialViewport(view.cameraView());
+      return !trackPlaybackActive && !!spatialMapSession;
+    })()`), 'Orbital playback should reject the far side and release the stream on a camera change');
     await call('Page.navigate', {url: origin + '/trackid/browser-space-altitude?view=3d&speed=orbit'});
     await until(`window.testCesiumPoints && [...testCesiumPoints.values()].some(point =>
       point.id.sourceMarker?.trackID === 'browser-space-altitude' &&
@@ -992,6 +1008,29 @@ try {
   assert.equal(measurementRequests.length - staleRequestStart, 1, 'Expired viewport was not revalidated once');
   assert.equal(measurementRequests[staleRequestStart].get('validate'), 'obsolete-test-region');
 
+  const staleDiskManifest = await call('Runtime.evaluate', {expression:
+    `(async () => {
+      const query = parseMarkerStreamQueryParams(new URLSearchParams(${JSON.stringify(coldBounds.toString())}), 'ped');
+      const entry = await offlineCacheStorage.readMarkerStream(markerDownloadKey(query));
+      if (!entry?.markers?.length) return false;
+      const generation = newMarkerPartGeneration();
+      await offlineCacheStorage.writeMarkerPart(generation, 0, entry.markers);
+      const database = await openOfflineCacheDatabase();
+      const transaction = database.transaction([offlineCacheStoreMarkerStreams], 'readwrite');
+      const manifest = {...entry, generation, partCount:1, head:'', revision:'', cursor:'v2.invalid',
+        savedAt:Date.now() - markerCacheFreshMilliseconds - 1000, complete:true};
+      delete manifest.markers;
+      transaction.objectStore(offlineCacheStoreMarkerStreams).put(manifest);
+      await new Promise((resolve, reject) => {
+        transaction.oncomplete = resolve;
+        transaction.onabort = () => reject(transaction.error);
+      });
+      return true;
+    })()`, awaitPromise:true, returnByValue:true});
+  assert(staleDiskManifest.result?.value, 'Could not store a stale multipart marker manifest');
+  await open(seamQuery);
+  await until(`markerSettledToken === markerLoadToken && markerLayerState.ped.loaded &&
+    Object.keys(circleMarkers).length === 2`, 'The stale multipart manifest stopped the marker layer from refreshing');
 
   const emptyCacheWrite = await call('Runtime.evaluate', {expression:
     `(async () => {
