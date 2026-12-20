@@ -8890,6 +8890,7 @@ function updateMarkers(forceReload, retainTrackPreview){
     if (!isActiveLoad()) return;
     if (![bounds.MinLat, bounds.MinLon, bounds.MaxLat, bounds.MaxLon].every(Number.isFinite)) return;
     trackViewInitialSpatialBounds = bounds;
+    if (!mapViewModeExplicit && !spatialMapWanted && bounds.trackType === 'plane') syncSpatialMap(true);
     if (trackViewInitialFitDone) {
       if (fitInitialElevatedTrack(spatialMapSession?.view)) useSpatialViewport(spatialMapSession.view.cameraView());
       return;

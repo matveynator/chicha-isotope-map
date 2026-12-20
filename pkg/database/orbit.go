@@ -117,18 +117,28 @@ func (db *Database) ResolveOrbitTrack(ctx context.Context, id string) (OrbitTrac
 
 // ResolveTrackReference follows a consolidated track ID as well as an orbital public ID.
 func (db *Database) ResolveTrackReference(ctx context.Context, id string) (OrbitTrackReference, error) {
-	reference := OrbitTrackReference{StorageID: id, PublicID: id}
-	var selected string
-	err := db.readEnvironmentRecords(ctx, []string{trackAliasKind, orbitReferenceKind}, []string{id}, WorkloadWebRead, func(kind, _, payload string) {
-		if selected == "" || kind == trackAliasKind {
-			selected = payload
+	seen := make(map[string]bool)
+	for !seen[id] {
+		seen[id] = true
+		reference := OrbitTrackReference{StorageID: id, PublicID: id}
+		var selected, selectedKind string
+		err := db.readEnvironmentRecords(ctx, []string{trackAliasKind, orbitReferenceKind}, []string{id}, WorkloadWebRead, func(kind, _, payload string) {
+			if selected == "" || kind == trackAliasKind {
+				selected, selectedKind = payload, kind
+			}
+		})
+		if err != nil || selected == "" {
+			return reference, err
 		}
-	})
-	if err != nil || selected == "" {
-		return reference, err
+		if err := json.Unmarshal([]byte(selected), &reference); err != nil {
+			return reference, err
+		}
+		if selectedKind != trackAliasKind {
+			return reference, nil
+		}
+		id = reference.StorageID
 	}
-	err = json.Unmarshal([]byte(selected), &reference)
-	return reference, err
+	return OrbitTrackReference{}, fmt.Errorf("track alias cycle at %s", id)
 }
 
 func (db *Database) PublishOrbit(ctx context.Context, track string) error {

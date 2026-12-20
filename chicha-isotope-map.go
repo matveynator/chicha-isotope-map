@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	// http://localhost:8765/debug/pprof/profile?seconds=30
 	// go tool pprof -http=:8080 Downloads/profile
 	//_ "net/http/pprof"
@@ -4020,7 +4021,7 @@ var errAmbiguousSafecastTrack = errors.New("несколько возможны�
 
 // Probe indexed raw measurements before loading any candidate track in full.
 // In reverse the probe is a local KML and candidates are already stored LOGs.
-func findSafecastTrack(boundary context.Context, store *database.Database, points []database.Marker, reverse bool) (string, error) {
+func findSafecastTrack(boundary context.Context, store *database.Database, points []database.Marker, reverse, consolidate bool) (string, error) {
 	probe := safecastTrackProbe(points, 32)
 	hits := make(map[string]int)
 	var usableProbes int
@@ -4040,11 +4041,11 @@ func findSafecastTrack(boundary context.Context, store *database.Database, point
 		for _, neighbor := range neighbors {
 			format := environment.Value(neighbor.Original).Format
 			offset := neighbor.Date - marker.Date
-			if neighbor.TrackID == marker.TrackID || !nearEnvironmentMarker(neighbor, marker) ||
+			if (reverse && !consolidate && neighbor.TrackID == marker.TrackID) || !nearEnvironmentMarker(neighbor, marker) ||
 				(offset != 0 && offset%safecastTimeStep != 0) || seen[neighbor.TrackID] {
 				continue
 			}
-			if !environment.IsSafecastLogFormat(format) && (reverse || format != "kml") {
+			if !environment.IsSafecastLogFormat(format) && (format != "kml" || reverse && !consolidate) {
 				continue
 			}
 			seen[neighbor.TrackID] = true
@@ -4076,78 +4077,126 @@ func findSafecastTrack(boundary context.Context, store *database.Database, point
 		if err != nil {
 			return "", err
 		}
+		if reverse {
+			offset = -offset
+		}
 		if matched {
-			matches = append(matches, match{track, candidate, offset})
+			_, identical := safecastDuplicatePairs(candidate, points, offset)
+			if identical {
+				matches = append(matches, match{track, candidate, offset})
+			}
 		}
 	}
 	if len(matches) == 1 {
 		return matches[0].track, nil
 	}
 	if len(matches) > 1 {
-		var canonical *match
-		for index := range matches {
-			candidate := &matches[index]
-			if reverse || !environment.IsSafecastLogFormat(environment.Value(candidate.markers[0].Original).Format) {
-				continue
-			}
-			if canonical != nil || candidate.offset != 0 || !sameSafecastLOG(candidate.markers, points) {
-				canonical = nil
-				break
-			}
-			canonical = candidate
-		}
-		if canonical != nil {
-			// A full, exact LOG reupload can coexist with old KML copies of
-			// that recording. Ensure every KML row is accounted for first.
-			for index := range matches {
-				candidate := &matches[index]
-				if candidate == canonical {
-					continue
-				}
-				if _, complete := safecastCompleteMatch(candidate.markers, canonical.markers, candidate.offset); !complete {
-					canonical = nil
-					break
-				}
+		slices.SortFunc(matches, func(a, b match) int { return cmp.Compare(a.markers[0].ID, b.markers[0].ID) })
+		oldest := matches[0]
+		// All later copies must also match the oldest copy directly. Matching
+		// the same upload alone does not establish a transitive identity.
+		proved := consolidate
+		for index, first := range matches {
+			for _, second := range matches[index+1:] {
+				_, identical := safecastDuplicatePairs(second.markers, first.markers, second.offset-first.offset)
+				proved = proved && identical && min(len(first.markers), len(second.markers)) >= 10
 			}
 		}
-		if canonical != nil {
-			return canonical.track, nil
+		if proved {
+			for _, duplicate := range matches[1:] {
+				if err := mergeStoredSafecast(boundary, store, "", oldest.track, duplicate.track, duplicate.offset-oldest.offset, true, io.Discard); err != nil {
+					return "", err
+				}
+			}
+			return oldest.track, nil
 		}
 		tracks := make([]string, 0, len(matches))
 		for _, candidate := range matches {
 			tracks = append(tracks, candidate.track)
 		}
-		slices.Sort(tracks)
 		return "", fmt.Errorf("%w: %s", errAmbiguousSafecastTrack, strings.Join(tracks, ", "))
 	}
 	if !reverse {
 		// Old imports may predate raw format metadata. Keep the existing
 		// exact identity check available for those tracks.
 		legacyProbe := pickIdentityProbe(points, 128)
-		return store.DetectExistingTrackID(legacyProbe, min(10, len(legacyProbe)), store.Driver)
+		track, err := store.DetectExistingTrackID(legacyProbe, min(10, len(legacyProbe)), store.Driver)
+		if err != nil || track == "" {
+			return track, err
+		}
+		first, err := store.EnvironmentMarkers(boundary, track, 0, 1)
+		if err != nil || len(first) == 0 || environment.Value(first[0].Original).Format == "legacy" {
+			return track, err
+		}
 	}
 	return "", nil
 }
 
-func sameSafecastLOG(saved, uploaded []database.Marker) bool {
-	if len(saved) != len(uploaded) {
+// Pair all raw measurements after the time alignment has been established.
+// Candidate discovery may sample the track, but retirement requires bilateral
+// coverage from the full time, position and radiation data.
+func safecastDuplicatePairs(first, second []database.Marker, offset int64) ([]int, bool) {
+	firstAt, secondAt := make(map[int64][]int), make(map[int64][]int)
+	for index, marker := range first {
+		firstAt[marker.Date] = append(firstAt[marker.Date], index)
+	}
+	for index, marker := range second {
+		secondAt[marker.Date] = append(secondAt[marker.Date], index)
+	}
+	unique := func(marker database.Marker, candidates []int, points []database.Marker) int {
+		match := -1
+		for _, index := range candidates {
+			other := points[index]
+			if nearEnvironmentMarker(marker, other) && sameSafecastRadiation(marker, other) {
+				if match != -1 {
+					return -1
+				}
+				match = index
+			}
+		}
+		return match
+	}
+	pairs := make([]int, len(first))
+	var matched int
+	for index, marker := range first {
+		pairs[index] = -1
+		other := unique(marker, secondAt[marker.Date-offset], second)
+		if other != -1 && unique(second[other], firstAt[marker.Date], first) == index {
+			pairs[index] = other
+			matched++
+		}
+	}
+	minimum := min(10, max(len(first), len(second)))
+	// Safecast exports can omit part of the recording. Keep unmatched rows,
+	// and require at least 85 percent coverage in each direction.
+	return pairs, matched > 0 && matched >= minimum && 100*matched >= 85*max(len(first), len(second))
+}
+
+func sameSafecastRadiation(first, second database.Marker) bool {
+	a, b := environment.Value(first.Original), environment.Value(second.Original)
+	if a.DeviceID != nil && b.DeviceID != nil && *a.DeviceID != *b.DeviceID {
 		return false
 	}
-	paired, complete := safecastCompleteMatch(saved, uploaded, 0)
-	if !complete {
-		return false
-	}
-	for index, marker := range saved {
-		old := environment.Value(marker.Original)
-		current := environment.Value(paired[index].Original)
-		differentDevice := old.DeviceID != nil && current.DeviceID != nil && *old.DeviceID != *current.DeviceID
-		if old.Format != current.Format || differentDevice ||
-			environment.Value(old.Counts) != environment.Value(current.Counts) ||
-			environment.Value(old.TotalCounts) != environment.Value(current.TotalCounts) {
+	for _, values := range [][2]*float64{{a.Counts, b.Counts}, {a.TotalCounts, b.TotalCounts}} {
+		if values[0] != nil && values[1] != nil && *values[0] != *values[1] {
 			return false
 		}
 	}
-	return true
+	cpm := func(marker database.Marker, original environment.Original) (float64, bool) {
+		if original.MinuteCounts != nil {
+			return *original.MinuteCounts, true
+		}
+		if original.Format == "kml" && marker.CountRate > 0 {
+			return marker.CountRate * 60, true
+		}
+		return 0, false
+	}
+	firstCPM, hasFirst := cpm(first, a)
+	secondCPM, hasSecond := cpm(second, b)
+	if hasFirst && hasSecond {
+		return math.Abs(firstCPM-secondCPM) < 0.001
+	}
+	return math.Abs(first.DoseRate-second.DoseRate) < 0.00051
 }
 
 func recoverField[T any](into **T, from *T, name, source string, provenance map[string]string) {
@@ -4432,7 +4481,7 @@ func recoverStoredSafecastLog(boundary context.Context, store *database.Database
 	if err != nil {
 		return err
 	}
-	source, err := findSafecastTrack(boundary, store, saved, true)
+	source, err := findSafecastTrack(boundary, store, saved, true, false)
 	if errors.Is(err, errAmbiguousSafecastTrack) || err == nil && source == "" {
 		if out == nil {
 			return nil
@@ -5825,10 +5874,10 @@ func processAndStoreMarkersWithContextOptions(
 		source := "uploaded-original"
 		if len(markers) > 0 && environment.IsSafecastLogFormat(environment.Value(markers[0].Original).Format) {
 			source = "safecast:uploaded-log"
-			existing, err = findSafecastTrack(ctx, db, markers, false)
+			existing, err = findSafecastTrack(ctx, db, markers, false, true)
 		} else {
 			if len(markers) > 0 && environment.Value(markers[0].Original).Source == "safecast-kml" {
-				existing, err = findSafecastTrack(ctx, db, markers, true)
+				existing, err = findSafecastTrack(ctx, db, markers, true, true)
 				if err == nil && existing != "" {
 					return bbox, existing, reconcileSafecastKML(ctx, db, existing, markers)
 				}
@@ -6043,112 +6092,131 @@ func reconcileSafecastKML(ctx context.Context, store *database.Database, track s
 	return finishTrackReconciliation(ctx, store, track, true)
 }
 
-func mergeSafecastDuplicate(ctx context.Context, store *database.Database, client *safecastimport.Client, sourceID, canonical, duplicate string, apply bool, out io.Writer) error {
-	reference, err := store.ResolveTrackReference(ctx, duplicate)
+func mergeSafecastDuplicate(ctx context.Context, store *database.Database, client *safecastimport.Client, sourceID, first, second string, apply bool, out io.Writer) error {
+	firstReference, err := store.ResolveTrackReference(ctx, first)
 	if err != nil {
 		return err
 	}
-	if reference.StorageID == canonical {
-		_, err := fmt.Fprintf(out, "Трек %s уже указывает на %s.\n", duplicate, canonical)
+	secondReference, err := store.ResolveTrackReference(ctx, second)
+	if err != nil {
 		return err
 	}
-	if reference.StorageID != duplicate {
-		return fmt.Errorf("track %s already points to %s", duplicate, reference.StorageID)
+	if firstReference.StorageID == secondReference.StorageID {
+		_, err := fmt.Fprintf(out, "Треки уже объединены под ID %s.\n", firstReference.StorageID)
+		return err
 	}
 	original, err := loadSyncSource(ctx, "safecast", sourceID, client, nil)
 	if err != nil {
 		return err
 	}
-	return consolidateSafecastTracks(ctx, store, sourceID, canonical, duplicate, original, apply, out)
+	return consolidateSafecastTracks(ctx, store, sourceID, firstReference.StorageID, secondReference.StorageID, original, apply, out)
 }
 
-func consolidateSafecastTracks(ctx context.Context, store *database.Database, sourceID, canonical, duplicate string, original []database.Marker, apply bool, out io.Writer) error {
-	logTrack, err := loadRawMarkersForZoomRebuild(ctx, store, store.Driver, canonical)
+func consolidateSafecastTracks(ctx context.Context, store *database.Database, sourceID, first, second string, original []database.Marker, apply bool, out io.Writer) error {
+	tracks := [2]string{first, second}
+	var offsets [2]int64
+	var firstIDs [2]int64
+	for index, track := range tracks {
+		saved, err := safecastStoredTrack(ctx, store, track)
+		if err != nil {
+			return err
+		}
+		offset, aligned, err := safecastAlignment(saved, original)
+		if err != nil {
+			return err
+		}
+		if _, identical := safecastDuplicatePairs(saved, original, offset); !aligned || !identical || min(len(saved), len(original)) < 10 {
+			return fmt.Errorf("track %s does not sufficiently match Safecast LOG %s by time, position and radiation", track, sourceID)
+		}
+		offsets[index], firstIDs[index] = offset, saved[0].ID
+	}
+	if firstIDs[1] < firstIDs[0] {
+		return mergeStoredSafecast(ctx, store, sourceID, second, first, offsets[0]-offsets[1], apply, out)
+	}
+	return mergeStoredSafecast(ctx, store, sourceID, first, second, offsets[1]-offsets[0], apply, out)
+}
+
+func mergeStoredSafecast(ctx context.Context, store *database.Database, sourceID, canonical, duplicate string, offset int64, apply bool, out io.Writer) error {
+	kept, err := loadRawMarkersForZoomRebuild(ctx, store, store.Driver, canonical)
 	if err != nil {
 		return err
 	}
-	kmlTrack, err := loadRawMarkersForZoomRebuild(ctx, store, store.Driver, duplicate)
+	redundant, err := loadRawMarkersForZoomRebuild(ctx, store, store.Driver, duplicate)
 	if err != nil {
 		return err
 	}
-	if len(logTrack) == 0 || !environment.IsSafecastLogFormat(environment.Value(logTrack[0].Original).Format) ||
-		len(kmlTrack) == 0 || environment.Value(kmlTrack[0].Original).Format != "kml" {
-		return fmt.Errorf("Safecast consolidation requires a saved LOG track and a saved KML track")
+	matches, identical := safecastDuplicatePairs(redundant, kept, offset)
+	if !identical {
+		return fmt.Errorf("tracks %s and %s do not sufficiently match by time, position and radiation", canonical, duplicate)
 	}
-	if _, ok := safecastCompleteMatch(logTrack, original, 0); !ok {
-		return fmt.Errorf("track %s does not fully match Safecast LOG %s in UTC", canonical, sourceID)
-	}
-	offset, confirmed, err := safecastAlignment(kmlTrack, logTrack)
+	keptDetails, err := store.LoadEnvironmentDetails(ctx, kept, database.WorkloadEnvironment)
 	if err != nil {
 		return err
 	}
-	matches, complete := safecastCompleteMatch(kmlTrack, logTrack, offset)
-	if !confirmed || !complete {
-		return fmt.Errorf("some KML measurements cannot be matched uniquely; both tracks were preserved")
-	}
-	details, err := store.LoadEnvironmentDetails(ctx, kmlTrack, database.WorkloadEnvironment)
-	if err != nil {
-		return err
-	}
-	logDetails, err := store.LoadEnvironmentDetails(ctx, matches, database.WorkloadEnvironment)
+	details, err := store.LoadEnvironmentDetails(ctx, redundant, database.WorkloadEnvironment)
 	if err != nil {
 		return err
 	}
 	var heights, enriched int
-	points := make([]database.SafecastMergePoint, len(matches))
-	for index, measurement := range matches {
+	var moved []database.Marker
+	points := make([]database.SafecastMergePoint, len(redundant))
+	for index, match := range matches {
 		source := environment.Value(details[index].Original)
-		if source.Datum == "" {
+		if source.Format == "kml" && source.Datum == "" {
 			source.Altitude = nil
 		}
-		original := environment.Value(logDetails[index].Original)
-		merged := fillOriginal(&original, source, "merged-kml:"+duplicate)
-		points[index] = database.SafecastMergePoint{Canonical: measurement, KML: kmlTrack[index], Details: details[index]}
-		if merged {
-			points[index].Recovered = &original
-			enriched++
+		point := database.SafecastMergePoint{Duplicate: redundant[index], Details: details[index]}
+		if match < 0 {
+			marker := redundant[index]
+			marker.TrackID, marker.Date = canonical, marker.Date-offset
+			point.Moved = &marker
+			moved = append(moved, marker)
+			if environment.UsableAltitude(source) {
+				heights++
+			}
+		} else {
+			point.Canonical = kept[match]
+			original := environment.Value(keptDetails[match].Original)
+			origin := "merged-kml:" + duplicate
+			if environment.IsSafecastLogFormat(source.Format) {
+				origin = "safecast:merged-log:" + duplicate
+			}
+			if fillOriginal(&original, source, origin) {
+				point.Recovered = &original
+				keptDetails[match].Original = &original
+				card := environment.AltitudeForMarker(keptDetails[match], nil)
+				point.Card = &card
+				enriched++
+			}
+			if environment.UsableAltitude(original) {
+				heights++
+			}
 		}
-		if environment.UsableAltitude(original) {
-			heights++
-		}
+		points[index] = point
 	}
-	if _, err := fmt.Fprintf(out, "Safecast %s — %d совпадений, %d точек с GPS-высотой, %d точек дополнено полями KML. Основной трек %s, ссылка %s сохранится.\n",
-		sourceID, len(points), heights, enriched, canonical, duplicate); err != nil {
+	if _, err := fmt.Fprintf(out, "Safecast %s — %d совпадений, %d точек с GPS-высотой, %d точек дополнено, %d уникальных точек перенесено. Основной трек %s, ссылка %s сохранится.\n",
+		sourceID, len(points)-len(moved), heights, enriched, len(moved), canonical, duplicate); err != nil {
 		return err
 	}
 	if !apply {
 		return nil
 	}
-	if err := store.MergeSafecastDuplicate(ctx, canonical, duplicate, sourceID, logTrack, points); err != nil {
+	var layers []database.Marker
+	if len(moved) != 0 {
+		layers = precomputeMarkersForAllZoomLevels(append(slices.Clone(kept), moved...))
+		for index := range layers {
+			layers[index].ID = 0
+		}
+	}
+	if err := store.MergeSafecastDuplicate(ctx, canonical, duplicate, sourceID, kept, points, layers); err != nil {
 		return err
 	}
+	if err := projectSpaceTrack(ctx, store, canonical); err != nil {
+		return err
+	}
+	logT(canonical, "Safecast", "merged duplicate %s (%d matches, %d unique points)", duplicate, len(points)-len(moved), len(moved))
 	_, err = fmt.Fprintln(out, "Треки объединены.")
 	return err
-}
-
-// Require every measurement to have a unique counterpart before retiring a
-// duplicate. The broader sampled matcher is only used to discover candidates.
-func safecastCompleteMatch(saved, source []database.Marker, offset int64) ([]database.Marker, bool) {
-	byTime := make(map[int64][]database.Marker)
-	for _, marker := range source {
-		byTime[marker.Date] = append(byTime[marker.Date], marker)
-	}
-	type position struct {
-		date     int64
-		lat, lon float64
-	}
-	used := make(map[position]struct{}, len(saved))
-	result := make([]database.Marker, 0, len(saved))
-	for _, marker := range saved {
-		match, unique := uniqueEnvironmentSample(marker, byTime[marker.Date-offset])
-		key := position{match.Date, match.Lat, match.Lon}
-		if _, duplicate := used[key]; !unique || duplicate {
-			return nil, false
-		}
-		used[key] = struct{}{}
-		result = append(result, match)
-	}
-	return result, len(result) != 0
 }
 
 // =====================
@@ -6950,7 +7018,7 @@ func (feed archiveFeed) store(boundary context.Context, track archiveTrack) erro
 		if !existing {
 			var matched string
 			if source == "safecast" {
-				matched, err = findSafecastTrack(boundary, feed.db, markers, false)
+				matched, err = findSafecastTrack(boundary, feed.db, markers, false, true)
 			} else {
 				matched, err = feed.db.DetectExistingTrackID(pickIdentityProbe(markers, 128), 10, feed.db.Driver)
 			}
@@ -6964,6 +7032,13 @@ func (feed archiveFeed) store(boundary context.Context, track archiveTrack) erro
 		if err := feed.db.SaveEnvironmentRecords(boundary, "archive-track-target", []database.EnvironmentRecord{{Key: identity, Payload: storedID}}); err != nil {
 			return err
 		}
+	}
+	if source == "safecast" {
+		reference, err := feed.db.ResolveTrackReference(boundary, storedID)
+		if err != nil {
+			return err
+		}
+		storedID = reference.StorageID
 	}
 	device := ""
 	if source == "safecast" {
@@ -11516,22 +11591,6 @@ func writeMarkerEvents(headers http.Header, r *http.Request, store *database.Dat
 		}
 	}
 
-	if trackID != "" && parseBool(q.Get("initialTrack")) {
-		bounds, found, err := store.MarkerTrackBounds(ctx, trackID, 0)
-		if !found && err == nil {
-			bounds, found, err = store.MarkerTrackBounds(ctx, trackID, trackStreamZoom)
-		}
-		if err != nil {
-			log.Printf("initial track bounds: %v", err)
-		}
-		if found {
-			encoded, _ := json.Marshal(bounds)
-			if transfer.Send("bounds", string(encoded)) != nil || transfer.Flush() != nil {
-				return
-			}
-		}
-	}
-
 	// Resolve one track's transport before opening its marker cursor.
 	// Ordinary map streams already identify their transport through the layer.
 	var trackStatus database.AircraftStatus
@@ -11541,6 +11600,29 @@ func writeMarkerEvents(headers http.Header, r *http.Request, store *database.Dat
 			log.Printf("stream track transport: %v", err)
 		} else {
 			trackStatus = statuses[trackID]
+		}
+	}
+
+	if trackID != "" && parseBool(q.Get("initialTrack")) {
+		bounds, found, err := store.MarkerTrackBounds(ctx, trackID, 0)
+		if !found && err == nil {
+			bounds, found, err = store.MarkerTrackBounds(ctx, trackID, trackStreamZoom)
+		}
+		if err != nil {
+			log.Printf("initial track bounds: %v", err)
+		}
+		if found {
+			trackType := ""
+			if trackStatus == database.AircraftConfirmed {
+				trackType = trackStatus.Transport(0)
+			}
+			encoded, _ := json.Marshal(struct {
+				database.TrackViewBounds
+				TrackType string `json:"trackType,omitempty"`
+			}{bounds, trackType})
+			if transfer.Send("bounds", string(encoded)) != nil || transfer.Flush() != nil {
+				return
+			}
 		}
 	}
 
@@ -12374,7 +12456,7 @@ func (mode *trackSyncMode) Set(input string) error {
 		input = "continue"
 	}
 	if !tracksync.ValidMode(input) || input == "status" {
-		return fmt.Errorf("use --sync, --sync=restart, --sync=link:TRACK:SOURCE:ID, --sync=confirm-flight:TRACK or --sync=merge-safecast:ID:LOG:KML[:apply]")
+		return fmt.Errorf("use --sync, --sync=restart, --sync=link:TRACK:SOURCE:ID, --sync=confirm-flight:TRACK or --sync=merge-safecast:ID:TRACK:TRACK[:apply]")
 	}
 	*mode = trackSyncMode(input)
 	return nil
@@ -12604,7 +12686,7 @@ func resolveStorageFlags() error {
 }
 
 func main() {
-	flag.Var(&syncMode, "sync", "Refresh track sources and environment data. Use --sync=orbits for orbital repairs or --sync=merge-safecast:ID:LOG:KML[:apply] to preview or apply consolidation")
+	flag.Var(&syncMode, "sync", "Refresh track sources and environment data. Use --sync=orbits for orbital repairs or --sync=merge-safecast:ID:TRACK:TRACK[:apply] to preview or apply consolidation")
 	flag.Parse()
 	if *buildRevision {
 		revision, _ := profiler.SourceRevision()

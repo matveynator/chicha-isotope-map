@@ -42,7 +42,7 @@ func TestSafecastFlightKMLUsesUTC(t *testing.T) {
 }
 
 func TestSafecastFlightLogUpdatesExistingTrack(t *testing.T) {
-	for _, method := range []string{"upload", "archive", "sync", "utc-upload", "kml-after-log", "merge"} {
+	for _, method := range []string{"upload", "archive", "sync", "utc-upload", "kml-after-log", "merge", "auto-merge"} {
 		t.Run(method, func(t *testing.T) {
 			boundary := t.Context()
 			config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "flight.db")}
@@ -106,7 +106,7 @@ func TestSafecastFlightLogUpdatesExistingTrack(t *testing.T) {
 					return syncUpstream(boundary.Done(), store, track, nil, nil, nil)
 				}
 			}
-			if method == "sync" || method == "kml-after-log" || method == "merge" {
+			if method == "sync" || method == "kml-after-log" || method == "merge" || method == "auto-merge" {
 				originals, err := load()
 				if err != nil {
 					t.Fatal(err)
@@ -117,37 +117,68 @@ func TestSafecastFlightLogUpdatesExistingTrack(t *testing.T) {
 				if err := store.InsertMarkersBulk(boundary, nil, originals, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
 					t.Fatal(err)
 				}
-				if method == "kml-after-log" || method == "merge" {
-					if method == "merge" {
+				if method == "kml-after-log" || method == "merge" || method == "auto-merge" {
+					kept, removed := "stored-log", track
+					if method != "kml-after-log" {
+						kept, removed = track, "stored-log"
 						var report strings.Builder
-						for range 2 {
-							_, target, err := processBGeigieZenFile(safecastimport.NewBytesFile([]byte(log.String()), "flight.log"), "reuploaded-log", store, store.Driver)
-							if err != nil || target != "stored-log" {
-								t.Fatalf("LOG selected %s while both copies exist: %v", target, err)
-							}
-						}
-						if err := consolidateSafecastTracks(boundary, store, "64241", "stored-log", track, originals, false, &report); err != nil {
+						if err := consolidateSafecastTracks(boundary, store, "64241", kept, removed, originals, false, &report); err != nil {
 							t.Fatal(err)
 						}
-						count, err := store.EnvironmentTrackMarkerCount(boundary, track)
+						count, err := store.EnvironmentTrackMarkerCount(boundary, kept)
 						if err != nil || count != pointCount || !strings.Contains(report.String(), "24 совпадений") {
 							t.Fatalf("preview changed KML or missed matches: %d %v %s", count, err, report.String())
 						}
-						if err := consolidateSafecastTracks(boundary, store, "64241", "stored-log", track, originals, true, &report); err != nil {
-							t.Fatal(err)
+						if method == "merge" {
+							if err := consolidateSafecastTracks(boundary, store, "64241", removed, kept, originals, true, &report); err != nil {
+								t.Fatal(err)
+							}
+						} else {
+							third, err := load()
+							if err != nil {
+								t.Fatal(err)
+							}
+							for index := range third {
+								third[index].TrackID = "another-log"
+							}
+							if err := store.InsertMarkersBulk(boundary, nil, third, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+								t.Fatal(err)
+							}
+							for range 2 {
+								_, target, err := processBGeigieZenFile(safecastimport.NewBytesFile([]byte(log.String()), "flight.log"), "reuploaded-log", store, store.Driver)
+								if err != nil || target != kept {
+									t.Fatalf("LOG selected %s while both copies exist: %v", target, err)
+								}
+							}
+							thirdReference, err := store.ResolveTrackReference(boundary, "another-log")
+							if err != nil || thirdReference.StorageID != kept {
+								t.Fatalf("third copy did not become an alias: %+v %v", thirdReference, err)
+							}
+							count, err := store.EnvironmentTrackMarkerCount(boundary, "another-log")
+							if err != nil || count != 0 {
+								t.Fatalf("third copy has %d active measurements: %v", count, err)
+							}
 						}
-						reference, err := store.ResolveTrackReference(boundary, track)
-						if err != nil || reference.StorageID != "stored-log" || reference.PublicID != "stored-log" {
-							t.Fatalf("old link: %+v %v", reference, err)
+						reference, err := store.ResolveTrackReference(boundary, removed)
+						if err != nil || reference.StorageID != kept || reference.PublicID != kept {
+							t.Fatalf("retired link: %+v %v", reference, err)
+						}
+						rows, err := safecastStoredTrack(boundary, store, kept)
+						if err != nil || len(rows) != pointCount+1 {
+							t.Fatalf("unique LOG point was not moved: %d, %v", len(rows), err)
+						}
+						details, err := store.LoadEnvironmentDetails(boundary, rows, database.WorkloadEnvironment)
+						if err != nil || environment.Value(details[0].Original.Altitude) != 8000 || environment.Value(details[len(rows)-1].Original.Altitude) != 8000 {
+							t.Fatalf("LOG heights were not preserved: %v", err)
 						}
 					}
 					for range 2 {
 						_, target, err := processAndStoreMarkersWithContext(boundary, append([]database.Marker(nil), saved...), "new-kml", store, store.Driver)
-						if err != nil || target != "stored-log" {
+						if err != nil || target != kept {
 							t.Fatalf("KML selected %s: %v", target, err)
 						}
 					}
-					for name, want := range map[string]int64{track: 0, "new-kml": 0, "stored-log": pointCount + 1} {
+					for name, want := range map[string]int64{removed: 0, "new-kml": 0, kept: pointCount + 1} {
 						got, err := store.EnvironmentTrackMarkerCount(boundary, name)
 						if err != nil || got != want {
 							t.Fatalf("track %s has %d measurements, want %d: %v", name, got, want, err)
@@ -181,5 +212,32 @@ func TestSafecastFlightLogUpdatesExistingTrack(t *testing.T) {
 				t.Fatalf("recovered aircraft bounds: %+v, %v", bounds, err)
 			}
 		})
+	}
+}
+
+func TestSafecastDuplicateProofUsesRadiationAcrossBothTracks(t *testing.T) {
+	first := make([]database.Marker, 100)
+	second := make([]database.Marker, len(first))
+	for index := range first {
+		point := database.Marker{Date: 1704150000 + int64(index)*5, Lat: 49, Lon: 14 + float64(index)/500, CountRate: 1}
+		point.Original = &environment.Original{Format: "kml"}
+		first[index] = point
+		point.Original = &environment.Original{Format: "BNRDD", MinuteCounts: environment.Number("60")}
+		point.Date += 7200
+		second[index] = point
+	}
+	if _, identical := safecastDuplicatePairs(first, second, -7200); !identical {
+		t.Fatal("identical CPM and coordinates across time-aligned tracks must match")
+	}
+	// Sparse discovery can still find the route, but the radiation readings
+	// differ along most of it.
+	for index := 15; index < len(second); index++ {
+		second[index].Original.MinuteCounts = environment.Number("90")
+	}
+	if _, identical := safecastDuplicatePairs(first, second, -7200); identical {
+		t.Fatal("a small matching subset is insufficient to delete another track")
+	}
+	if _, identical := safecastDuplicatePairs(first[:10], second[:15], -7200); identical {
+		t.Fatal("coverage must be sufficient in both directions")
 	}
 }
