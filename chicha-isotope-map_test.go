@@ -1,33 +1,45 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"image/color"
 	"image/png"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/matveynator/chicha-isotope-map/pkg/api"
 	"github.com/matveynator/chicha-isotope-map/pkg/database"
 	"github.com/matveynator/chicha-isotope-map/pkg/dem"
 	"github.com/matveynator/chicha-isotope-map/pkg/enrichment"
 	"github.com/matveynator/chicha-isotope-map/pkg/environment"
 	"github.com/matveynator/chicha-isotope-map/pkg/radlabimport"
+	"github.com/matveynator/chicha-isotope-map/pkg/safecastimport"
 	"github.com/matveynator/chicha-isotope-map/pkg/tracksync"
 	"github.com/matveynator/chicha-isotope-map/pkg/webdelivery"
 	"golang.org/x/net/websocket"
@@ -515,6 +527,67 @@ func TestRCTRKDeviceLabels(t *testing.T) {
 	if marker.DeviceName != "RC-103G" || environment.Value(marker.Original.DeviceID) != "RC-103G-000123" ||
 		marker.Original.Public().DeviceID != nil {
 		t.Fatalf("unexpected text RCTRK metadata: %+v", marker)
+	}
+}
+
+// Compressed RadiaCode track imports.
+
+func TestZRCTRKExamples(t *testing.T) {
+	tests := []struct {
+		name                                      string
+		dose, count, altitude, accuracy, lat, lon float64
+		date                                      time.Time
+	}{
+		{"radiacode-zrctrk-reshetikha-excerpt.zrctrk", .0196, 1.39, 107.5, 5, 56.2221065, 43.2916267, time.Date(2026, 8, 26, 14, 34, 24, 0, time.UTC)},
+		{"radiacode-zrctrk-vld-excerpt.zrctrk", .0362, 2, 78.5, 13, 56.206557, 43.06923, time.Date(2026, 8, 30, 13, 48, 59, 0, time.UTC)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			file, err := os.Open("rawdata/radiacode/" + test.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			markers, err := parseZRCTRK(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(markers) != 2 {
+				t.Fatalf("got %d markers, want 2", len(markers))
+			}
+			m := markers[0]
+			if m.Original == nil || m.Original.Altitude == nil || m.Original.HorizontalError == nil || m.Original.CountRate == nil {
+				t.Fatalf("missing original observations: %+v", m)
+			}
+			if math.Abs(m.DoseRate-test.dose) > 1e-12 || !m.DoseRateValid ||
+				m.CountRate != test.count || *m.Original.CountRate != test.count ||
+				*m.Original.Altitude != test.altitude || *m.Original.HorizontalError != test.accuracy ||
+				m.Lat != test.lat || m.Lon != test.lon || m.Date != test.date.Unix() ||
+				m.DeviceName != "RadiaCode" || m.Original.Datum != "" {
+				t.Fatalf("unexpected marker: %+v, original: %+v", m, m.Original)
+			}
+			if markers[1].Date <= m.Date {
+				t.Fatal("timestamps are not increasing")
+			}
+		})
+	}
+}
+
+func TestZRCTRKInvalidArchive(t *testing.T) {
+	if _, err := parseZRCTRK(strings.NewReader("not a ZIP")); err == nil {
+		t.Fatal("invalid archive accepted")
+	}
+}
+
+func TestZRCTRKExplicitTimestampAndUnits(t *testing.T) {
+	kml := `<kml><Document><Placemark><Point><coordinates>43,56,0</coordinates><altitudeMode>absolute</altitudeMode></Point><TimeStamp><when>2026-08-26T17:34:24+03:00</when></TimeStamp><description><![CDATA[0,12 µSv/h</br>0 cps</br>Accuracy: ±5 m]]></description></Placemark></Document></kml>`
+	markers, err := parseZRCTRKPoints(strings.NewReader(kml))
+	if err != nil || len(markers) != 1 {
+		t.Fatalf("markers=%v, err=%v", markers, err)
+	}
+	m := markers[0]
+	if m.DoseRate != .12 || m.CountRate != 0 || m.Date != time.Date(2026, 8, 26, 14, 34, 24, 0, time.UTC).Unix() || m.Original.Datum != "EGM96" {
+		t.Fatalf("unexpected marker: %+v", m)
 	}
 }
 
@@ -1583,7 +1656,7 @@ func TestRadLabSyncResumesAndArchivesUnlocatedSamples(t *testing.T) {
 	if !slices.Equal(requests, []string{"2006-02-01T00:00:00"}) {
 		t.Fatalf("resume requests: %v", requests)
 	}
-	if err := saveRadLabProgress(t.Context(), store, "manual", progress); err != nil {
+	if err := saveRadLabProgress(t.Context(), store, "manual", progress, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	requests = nil
@@ -1613,6 +1686,156 @@ func TestRadLabSyncResumesAndArchivesUnlocatedSamples(t *testing.T) {
 		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), want) {
 			t.Fatalf("GET %s: %d %s", endpoint, response.Code, response.Body)
 		}
+	}
+}
+
+// RadLab storage retries.
+
+func TestRadLabStorageRetry(t *testing.T) {
+	for _, scenario := range []struct {
+		name, code string
+		attempts   int
+		cancel     bool
+		recovers   bool
+	}{
+		{name: "sustained serialization", code: "40001", attempts: 11, recovers: true},
+		{name: "other SQL error", code: "23505", attempts: 1},
+		{name: "cancel during backoff", code: "40001", attempts: 1, cancel: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				stop := make(chan struct{})
+				failure := fmt.Errorf("bulk exec: %w", &pgconn.PgError{Code: scenario.code})
+				want := error(failure)
+				if scenario.recovers {
+					want = nil
+				}
+				if scenario.cancel {
+					time.AfterFunc(100*time.Millisecond, func() { close(stop) })
+					want = context.Canceled
+				}
+				started := time.Now()
+				var attempts int
+				err := retryRadLabStorage(stop, "2007-11", io.Discard, func() error {
+					attempts++
+					if scenario.recovers && attempts == scenario.attempts {
+						return nil
+					}
+					return failure
+				})
+				if !errors.Is(err, want) || attempts != scenario.attempts {
+					t.Fatalf("got %d attempts, %v; want %d attempts, %v", attempts, err, scenario.attempts, want)
+				}
+				if scenario.cancel && time.Since(started) != 100*time.Millisecond {
+					t.Fatalf("backoff did not stop on cancellation: %v", time.Since(started))
+				}
+				if scenario.recovers && time.Since(started) != 121750*time.Millisecond {
+					t.Fatalf("backoff did not cap at 30 seconds: %v", time.Since(started))
+				}
+			})
+		})
+	}
+}
+
+type radLabRetryLog func([]byte) (int, error)
+
+func (log radLabRetryLog) Write(message []byte) (int, error) { return log(message) }
+
+func TestRadLabRetriesPostgresLayerWrite(t *testing.T) {
+	dsn := os.Getenv("CHICHA_TEST_POSTGRES")
+	if dsn == "" {
+		t.Skip("set CHICHA_TEST_POSTGRES to a disposable PostgreSQL instance")
+	}
+	boundary := t.Context()
+	connection, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+	schema := "radlab_test_" + strings.ToLower(rand.Text())
+	if _, err := connection.ExecContext(boundary, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, err := connection.Exec("DROP SCHEMA " + schema + " CASCADE"); err != nil {
+			t.Error(err)
+		}
+	}()
+	pgConfig, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pgConfig.RuntimeParams["search_path"] = schema
+	registered := stdlib.RegisterConnConfig(pgConfig)
+	defer stdlib.UnregisterConnConfig(registered)
+	config := database.Config{DBType: "pgx", DBConn: registered}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fail the first zoom-layer insert after the raw insert. Sequence increments
+	// survive rollback so the next transaction can commit.
+	for _, statement := range []string{
+		`CREATE SEQUENCE radlab_test_attempt`,
+		`CREATE FUNCTION radlab_fail_first_layer() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF nextval('radlab_test_attempt') = 1 THEN
+				RAISE EXCEPTION 'injected layer write conflict' USING ERRCODE = '40001';
+			END IF;
+			RETURN NEW;
+		END;
+		$$`,
+		`CREATE TRIGGER radlab_fail_first_layer BEFORE INSERT ON markers
+		FOR EACH ROW WHEN (NEW.zoom > 0) EXECUTE FUNCTION radlab_fail_first_layer()`,
+	} {
+		if _, err := store.DB.ExecContext(boundary, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	month := time.Date(2007, 11, 1, 0, 0, 0, 0, time.UTC)
+	if err := saveRadLabProgress(boundary, store, "manual", radLabProgress{Next: month, SessionID: "test"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	var requests, retries int
+	client := &http.Client{Transport: radLabTestTransport(func(*http.Request) (*http.Response, error) {
+		requests++
+		csv := "timestamp,spacecraft,instrument_id,instrument_family,module,celestial_body,trajectory,latitude,longitude,altitude,absorbed_dose_rate,dose_equivalent_rate,flux,b,l\n" +
+			"2007-11-01T00:00:00,ISS,DosTel1,DosTel,Columbus,Earth,LEO,1,2,420,12,16,24,1,2\n"
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(csv))}, nil
+	})}
+	out := radLabRetryLog(func(message []byte) (int, error) {
+		if strings.Contains(string(message), "40001") {
+			retries++
+			progress, err := loadRadLabProgress(boundary, store, "manual")
+			if err != nil || !progress.Next.Equal(month) || progress.Finished {
+				t.Fatalf("checkpoint advanced during a failed write: %+v, %v", progress, err)
+			}
+			var rows int
+			if err := store.DB.QueryRowContext(boundary, "SELECT COUNT(*) FROM markers").Scan(&rows); err != nil || rows != 0 {
+				t.Fatalf("failed transaction published %d marker rows: %v", rows, err)
+			}
+		}
+		return len(message), nil
+	})
+	if err := syncRadLabArchive(boundary, store, client, "continue", "test", out, month.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	progress, err := loadRadLabProgress(boundary, store, "manual")
+	if err != nil || !progress.Finished || !progress.Next.Equal(month.AddDate(0, 1, 0)) || requests != 1 || retries != 1 {
+		t.Fatalf("checkpoint %+v, requests %d, retries %d, error %v", progress, requests, retries, err)
+	}
+	dataset := radlabimport.Dataset{Instrument: "DosTel1", Module: "Columbus"}
+	var raw, layers int
+	err = store.DB.QueryRowContext(boundary, `SELECT COUNT(*) FILTER (WHERE zoom=0),COUNT(*) FILTER (WHERE zoom>0)
+		FROM markers WHERE trackID=$1`, dataset.TrackID(month)).Scan(&raw, &layers)
+	if err != nil || raw != 1 || layers == 0 {
+		t.Fatalf("raw %d, layers %d, error %v", raw, layers, err)
 	}
 }
 
@@ -1779,6 +2002,236 @@ func TestSafecastHelicopterExamplePreservesGPSAltitude(t *testing.T) {
 	first := markers[0].Original
 	if first == nil || first.Datum != "MSL" || first.Altitude == nil || *first.Altitude != 497.1 {
 		t.Fatalf("missing original helicopter GPS altitude: %+v", first)
+	}
+}
+
+// Safecast flight imports and consolidation.
+
+func TestSafecastFlightKMLUsesUTC(t *testing.T) {
+	for _, sample := range []struct {
+		id, firstTime string
+	}{
+		{"38324", "2018-07-10T20:31:45Z"},
+		{"64241", "2024-06-30T08:47:58Z"},
+	} {
+		t.Run(sample.id, func(t *testing.T) {
+			file, err := os.Open("rawdata/safecast/safecast-airplane-switch-timezones-" + sample.id + ".kml")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			points, err := parseKML(sample.id, file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := time.Unix(points[0].Date, 0).UTC().Format(time.RFC3339); got != sample.firstTime {
+				t.Fatalf("first timestamp = %s, want %s", got, sample.firstTime)
+			}
+			if points[0].Original.Altitude != nil {
+				t.Fatal("the KML fixture unexpectedly contains a measured altitude")
+			}
+		})
+	}
+}
+
+func TestSafecastFlightLogUpdatesExistingTrack(t *testing.T) {
+	for _, method := range []string{"upload", "archive", "sync", "utc-upload", "kml-after-log", "merge", "auto-merge"} {
+		t.Run(method, func(t *testing.T) {
+			boundary := t.Context()
+			config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "flight.db")}
+			store, err := database.NewDatabase(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.DB.Close()
+			if err := store.InitSchema(config, t.Logf); err != nil {
+				t.Fatal(err)
+			}
+
+			const track = "public-flight"
+			const pointCount = 24
+			offset, expected := int64(-2*3600), pointCount
+			if method == "utc-upload" {
+				offset, expected = 0, pointCount+1
+			}
+			var log strings.Builder
+			var saved []database.Marker
+			for index := range pointCount + 1 {
+				recorded := time.Date(2024, 7, 1, 12, 0, index*5, 0, time.UTC)
+				fix := "A"
+				if index == 1 {
+					fix = "V"
+				}
+				fmt.Fprintf(&log, "$BNRDD,123,%s,60,5,120,A,4900.0,N,014%02d.0,E,8000,%s,7,100\n",
+					recorded.Format(time.RFC3339), index, fix)
+				if index == pointCount {
+					break
+				}
+				saved = append(saved, database.Marker{
+					TrackID: track, Date: recorded.Unix() + offset, Lat: 49, Lon: 14 + float64(index)/60,
+					DoseRate: .18, CountRate: 1, Original: &environment.Original{Format: "kml", Source: "safecast-kml", Fix: "V"},
+				})
+			}
+			if method != "kml-after-log" {
+				if err := store.InsertMarkersBulk(boundary, nil, saved, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+					t.Fatal(err)
+				}
+			}
+			load := func() ([]database.Marker, error) {
+				return parseBGeigieLog(strings.NewReader(log.String()))
+			}
+			recoverLog := func() error {
+				switch method {
+				case "upload", "utc-upload":
+					_, target, err := processBGeigieZenFile(safecastimport.NewBytesFile([]byte(log.String()), "flight.log"), "new-flight", store, store.Driver)
+					if err == nil && target != track {
+						t.Fatalf("upload selected %s, want %s", target, track)
+					}
+					return err
+				case "archive":
+					feed := archiveFeed{
+						db: store, source: "Safecast",
+						load:   func(_ context.Context, _ archiveTrack) ([]database.Marker, error) { return load() },
+						attach: func(_ context.Context, _ archiveTrack, _ string) error { return nil },
+					}
+					return feed.store(boundary, archiveTrack{ID: "38324"})
+				default:
+					return syncUpstream(boundary.Done(), store, track, nil, nil, nil)
+				}
+			}
+			if method == "sync" || method == "kml-after-log" || method == "merge" || method == "auto-merge" {
+				originals, err := load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				for index := range originals {
+					originals[index].TrackID = "stored-log"
+				}
+				if err := store.InsertMarkersBulk(boundary, nil, originals, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+					t.Fatal(err)
+				}
+				if method == "kml-after-log" || method == "merge" || method == "auto-merge" {
+					kept, removed := "stored-log", track
+					if method != "kml-after-log" {
+						kept, removed = track, "stored-log"
+						var report strings.Builder
+						if err := consolidateSafecastTracks(boundary, store, "64241", kept, removed, originals, false, &report); err != nil {
+							t.Fatal(err)
+						}
+						count, err := store.EnvironmentTrackMarkerCount(boundary, kept)
+						if err != nil || count != pointCount || !strings.Contains(report.String(), "24 совпадений") {
+							t.Fatalf("preview changed KML or missed matches: %d %v %s", count, err, report.String())
+						}
+						if method == "merge" {
+							if err := consolidateSafecastTracks(boundary, store, "64241", removed, kept, originals, true, &report); err != nil {
+								t.Fatal(err)
+							}
+						} else {
+							third, err := load()
+							if err != nil {
+								t.Fatal(err)
+							}
+							for index := range third {
+								third[index].TrackID = "another-log"
+							}
+							if err := store.InsertMarkersBulk(boundary, nil, third, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+								t.Fatal(err)
+							}
+							for range 2 {
+								_, target, err := processBGeigieZenFile(safecastimport.NewBytesFile([]byte(log.String()), "flight.log"), "reuploaded-log", store, store.Driver)
+								if err != nil || target != kept {
+									t.Fatalf("LOG selected %s while both copies exist: %v", target, err)
+								}
+							}
+							thirdReference, err := store.ResolveTrackReference(boundary, "another-log")
+							if err != nil || thirdReference.StorageID != kept {
+								t.Fatalf("third copy did not become an alias: %+v %v", thirdReference, err)
+							}
+							count, err := store.EnvironmentTrackMarkerCount(boundary, "another-log")
+							if err != nil || count != 0 {
+								t.Fatalf("third copy has %d active measurements: %v", count, err)
+							}
+						}
+						reference, err := store.ResolveTrackReference(boundary, removed)
+						if err != nil || reference.StorageID != kept || reference.PublicID != kept {
+							t.Fatalf("retired link: %+v %v", reference, err)
+						}
+						rows, err := safecastStoredTrack(boundary, store, kept)
+						if err != nil || len(rows) != pointCount+1 {
+							t.Fatalf("unique LOG point was not moved: %d, %v", len(rows), err)
+						}
+						details, err := store.LoadEnvironmentDetails(boundary, rows, database.WorkloadEnvironment)
+						if err != nil || environment.Value(details[0].Original.Altitude) != 8000 || environment.Value(details[len(rows)-1].Original.Altitude) != 8000 {
+							t.Fatalf("LOG heights were not preserved: %v", err)
+						}
+					}
+					for range 2 {
+						_, target, err := processAndStoreMarkersWithContext(boundary, append([]database.Marker(nil), saved...), "new-kml", store, store.Driver)
+						if err != nil || target != kept {
+							t.Fatalf("KML selected %s: %v", target, err)
+						}
+					}
+					for name, want := range map[string]int64{removed: 0, "new-kml": 0, kept: pointCount + 1} {
+						got, err := store.EnvironmentTrackMarkerCount(boundary, name)
+						if err != nil || got != want {
+							t.Fatalf("track %s has %d measurements, want %d: %v", name, got, want, err)
+						}
+					}
+					return
+				}
+			}
+			for range 2 {
+				if err := recoverLog(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			actual, err := store.EnvironmentMarkers(boundary, track, 0, expected+1)
+			if err != nil || len(actual) != expected || actual[0].Date != saved[0].Date {
+				t.Fatalf("stored track changed: %d points, %v", len(actual), err)
+			}
+			details, err := store.LoadEnvironmentDetails(boundary, actual, database.WorkloadEnvironment)
+			if err != nil {
+				t.Fatal(err)
+			}
+			height := environment.CalculateTerrain(*details[0].Original, environment.Terrain{Datum: "EGM96", Ground: environment.Number("500")}, nil)
+			if height.Relative == nil || *height.Relative != 7500 {
+				t.Fatalf("AGL = %v, original = %+v", height.Relative, details[0].Original)
+			}
+			if details[1].Original.Altitude != nil {
+				t.Fatal("invalid GPS fix supplied a height")
+			}
+			bounds, found, err := store.MarkerTrackBounds(boundary, track, 0)
+			if err != nil || !found || environment.Value(bounds.MaxAltitudeM) != 8000 {
+				t.Fatalf("recovered aircraft bounds: %+v, %v", bounds, err)
+			}
+		})
+	}
+}
+
+func TestSafecastDuplicateProofUsesRadiationAcrossBothTracks(t *testing.T) {
+	first := make([]database.Marker, 100)
+	second := make([]database.Marker, len(first))
+	for index := range first {
+		point := database.Marker{Date: 1704150000 + int64(index)*5, Lat: 49, Lon: 14 + float64(index)/500, CountRate: 1}
+		point.Original = &environment.Original{Format: "kml"}
+		first[index] = point
+		point.Original = &environment.Original{Format: "BNRDD", MinuteCounts: environment.Number("60")}
+		point.Date += 7200
+		second[index] = point
+	}
+	if _, identical := safecastDuplicatePairs(first, second, -7200); !identical {
+		t.Fatal("identical CPM and coordinates across time-aligned tracks must match")
+	}
+	// Sparse discovery can still find the route, but the radiation readings
+	// differ along most of it.
+	for index := 15; index < len(second); index++ {
+		second[index].Original.MinuteCounts = environment.Number("90")
+	}
+	if _, identical := safecastDuplicatePairs(first, second, -7200); identical {
+		t.Fatal("a small matching subset is insufficient to delete another track")
+	}
+	if _, identical := safecastDuplicatePairs(first[:10], second[:15], -7200); identical {
+		t.Fatal("coverage must be sufficient in both directions")
 	}
 }
 
@@ -2048,6 +2501,89 @@ func TestMarkerCandidateBlocksReuseClippedAndOrderedRows(t *testing.T) {
 	}
 }
 
+// Orbital overview and playback.
+
+func TestOrbitalPlaybackStreamsZoomRowsOnDemand(t *testing.T) {
+	config := database.Config{DBType: "sqlite", DBPath: filepath.Join(t.TempDir(), "orbit.db")}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	sample := database.Marker{TrackID: "orbit-playback", Date: 1700000000, Lat: 12, Lon: -33,
+		Speed: 7658, Altitude: 420000, AltitudeValid: true, Transport: database.OrbitTransport, DoseRate: .4}
+	points := []database.Marker{sample}
+	for index := range 130 {
+		point := sample
+		point.Zoom = 3
+		point.Date += int64(index + 1)
+		points = append(points, point)
+	}
+	if err := store.InsertMarkersBulk(t.Context(), nil, points, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(websocketEnvironmentHandler(store, nil))
+	defer server.Close()
+	endpoint := "ws" + strings.TrimPrefix(server.URL, "http") +
+		"?zoom=3&minLat=11&maxLat=13&minLon=-34&maxLon=-32&speeds=orbit&spatial=1&playback=1&flow=1"
+	connection, err := websocket.Dial(endpoint, "", server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+	if err := connection.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	counted := 0
+	for {
+		var event environmentMessage
+		if err := websocket.JSON.Receive(connection, &event); err != nil {
+			t.Fatal(err)
+		}
+		switch event.Event {
+		case "marker":
+			counted++
+			if event.Marker == nil || event.Marker.Date != sample.Date+int64(counted) || event.Marker.EllipsoidHeight == nil {
+				t.Fatalf("unexpected orbital point %d: %+v", counted, event.Marker)
+			}
+		case "more":
+			if counted != 128 {
+				t.Fatalf("flow signal after %d points", counted)
+			}
+			if err := websocket.JSON.Send(connection, "next"); err != nil {
+				t.Fatal(err)
+			}
+		case "done":
+			if counted != 130 {
+				t.Fatalf("playback streamed %d points", counted)
+			}
+			return
+		default:
+			t.Fatalf("unexpected playback event: %+v", event)
+		}
+	}
+}
+
+func TestOrbitalOverviewCombinesNearbyTracks(t *testing.T) {
+	sample := database.Marker{TrackID: "first", Lat: 12, Lon: -33, Altitude: 420000,
+		AltitudeValid: true, Transport: database.OrbitTransport, DoseRate: .4}
+	neighbor := sample
+	neighbor.TrackID = "second"
+	neighbor.Lat += .5
+	neighbor.DoseRate = .2
+	selectMarker := newMarkerCellSelection(3, true)
+	if !selectMarker(&sample) || selectMarker(&neighbor) || sample.AggregateKey == "" {
+		t.Fatalf("wider orbital view did not merge nearby measurements: %+v", sample)
+	}
+	selectMarker = newMarkerCellSelection(15, true)
+	if !selectMarker(&sample) || !selectMarker(&neighbor) {
+		t.Fatal("detailed orbital view merged distinct observations")
+	}
+}
+
 func TestSyncOrbitalTrack(t *testing.T) {
 	for _, driver := range []string{"sqlite", "chai"} {
 		t.Run(driver, func(t *testing.T) { testSyncOrbitalTrack(t, driver) })
@@ -2220,5 +2756,288 @@ func TestGroundAndAircraftSpeedLimits(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Cesium browser integration and fixtures.
+
+func TestCesiumBrowser(t *testing.T) {
+	testCesiumBrowser(t, "")
+}
+
+func TestCesiumSpaceBrowser(t *testing.T) {
+	testCesiumBrowser(t, "space")
+}
+
+func testCesiumBrowser(t *testing.T, scenario string) {
+	t.Helper()
+	binaryPath := os.Getenv("CHICHA_BROWSER_BINARY")
+	if binaryPath == "" {
+		t.Skip("set CHICHA_BROWSER_BINARY to the server binary for Chromium integration")
+	}
+	workDir := t.TempDir()
+	host := os.Getenv("PELORA_BENCH_HOST")
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	listener, err := net.Listen("tcp4", host+":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	_ = listener.Close()
+	databasePath := filepath.Join(workDir, fmt.Sprintf("database-%d.sqlite", port))
+	seedCesiumBrowserDatabase(t, databasePath)
+	if os.Getenv("PELORA_BENCH_REPEATS") != "" {
+		seedHighLatencyBrowserDatabase(t, databasePath)
+	}
+	writeCesiumBrowserDEM(t, filepath.Join(workDir, "dem", "srtm90"))
+
+	server := exec.CommandContext(t.Context(), binaryPath, fmt.Sprintf("-port=%d", port),
+		"-dem-path="+filepath.Join(workDir, "dem"), "-environment=false", "-safecast-realtime=false", "-auto-locate-default=false",
+		"-osm-vector-light-style-url=", "-osm-vector-dark-style-url=")
+	server.Dir = workDir
+	logPath := filepath.Join(workDir, "server.log")
+	serverLog, err := os.Create(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverLog.Close()
+	server.Stdout, server.Stderr = serverLog, serverLog
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = server.Process.Kill()
+		_ = server.Wait()
+		if t.Failed() {
+			output, _ := os.ReadFile(logPath)
+			t.Log(string(output))
+			if os.Getenv("PELORA_BENCH_REPEATS") != "" {
+				usage, err := exec.CommandContext(t.Context(), "ps", "-o", "rss=,time=", "-p", fmt.Sprint(server.Process.Pid)).Output()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Logf("Server RSS KiB and cumulative CPU time: %s", usage)
+			}
+		}
+	}()
+
+	address := fmt.Sprintf("http://%s:%d", host, port)
+	client := &http.Client{Timeout: time.Second}
+	ready := false
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); {
+		response, err := client.Head(address)
+		if err == nil {
+			response.Body.Close()
+			if response.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("Pelora HTTP server did not start")
+	}
+	chrome := exec.CommandContext(t.Context(), "node", "scripts/test-cesium-browser.mjs", address, scenario)
+	output, err := chrome.CombinedOutput()
+	if err != nil {
+		t.Fatalf("full page browser regression: %v\n%s", err, output)
+	}
+	t.Log(string(output))
+	if os.Getenv("PELORA_BENCH_REPEATS") != "" {
+		usage, err := exec.CommandContext(t.Context(), "ps", "-o", "rss=,time=", "-p", fmt.Sprint(server.Process.Pid)).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("Server RSS KiB and cumulative CPU time: %s", usage)
+	}
+
+}
+
+func seedCesiumBrowserDatabase(t *testing.T, path string) {
+	t.Helper()
+	config := database.Config{DBType: "sqlite", DBPath: path}
+	store, err := database.NewDatabase(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	if err := store.InitSchema(config, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	altitude := 1450.0
+	measurements := []database.Marker{
+		{TrackID: "walking", Lat: 49.41, Lon: 14.41, Date: 1700030000, Speed: 2, DoseRate: .15},
+		{TrackID: "car", Lat: 49.412, Lon: 14.412, Date: 1700030010, Speed: 20, DoseRate: .25},
+		{TrackID: "plane", Lat: 49.414, Lon: 14.414, Date: 1700030020, Speed: 140, DoseRate: .5},
+		{TrackID: "walking-east", Lat: 0.06, Lon: 179.99, Date: 1700030001, Speed: 2, DoseRate: .21},
+		{TrackID: "walking-west", Lat: 0.07, Lon: -179.99, Date: 1700030002, Speed: 2, DoseRate: .24},
+		{TrackID: "walking-west-later", Lat: 0.07, Lon: -179.99, Date: 1700030010, Speed: 2, DoseRate: .9},
+		{TrackID: "tilt-near", Lat: 49.70, Lon: 14.41, Date: 1700050001, Speed: 2, DoseRate: .2},
+		{TrackID: "tilt-distant", Lat: 50.55, Lon: 14.41, Date: 1700050002, Speed: 2, DoseRate: .95},
+	}
+	var markers []database.Marker
+	for zoom := range 21 {
+		for _, marker := range measurements {
+			marker.Zoom = zoom
+			markers = append(markers, marker)
+		}
+		if zoom == 0 || zoom >= 12 {
+			for point := range 5 {
+				markers = append(markers, database.Marker{
+					TrackID: "tilt-detail", Zoom: zoom, Lat: 49.448 + float64(point)*.0000001, Lon: 14.41,
+					Date: 1700050005 + int64(point), Speed: 2, DoseRate: .15 + float64(point)*.02,
+				})
+			}
+		}
+	}
+	if err := store.InsertMarkersBulk(t.Context(), nil, markers, store.Driver, 100, nil, database.WorkloadUserUpload); err != nil {
+		t.Fatal(err)
+	}
+	const orbitalTrack = "browser-orbit"
+	orbitMarker := database.Marker{TrackID: orbitalTrack, Lat: 12, Lon: -33, Date: 1700030030, Speed: 7658,
+		Altitude: 420000, AltitudeValid: true, Transport: database.OrbitTransport, DoseRate: 2.5}
+	orbitMarkers := []database.Marker{orbitMarker}
+	for zoom := 1; zoom <= 20; zoom++ {
+		orbitMarker.Zoom = zoom
+		orbitMarkers = append(orbitMarkers, orbitMarker)
+	}
+	if err := store.InsertMarkersBulk(t.Context(), nil, orbitMarkers, store.Driver, 100, nil, database.WorkloadUserUpload); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PublishOrbit(t.Context(), orbitalTrack); err != nil {
+		t.Fatal(err)
+	}
+	highAltitude := 2200000.0
+	spaceMarker := database.Marker{TrackID: "browser-space-altitude", Lat: 12, Lon: -33, Date: 1700030031,
+		Altitude: highAltitude, AltitudeValid: true, DoseRate: .18}
+	atomMarker := database.Marker{TrackID: "browser-atomfast", Lat: 49.448, Lon: 14.41, Date: 1700030032,
+		Altitude: 8450, AltitudeValid: true, Speed: 200, DoseRate: .17}
+	var heightMarkers []database.Marker
+	for zoom := range 21 {
+		spaceMarker.Zoom, atomMarker.Zoom = zoom, zoom
+		heightMarkers = append(heightMarkers, spaceMarker, atomMarker)
+	}
+	if err := store.InsertMarkersBulk(t.Context(), nil, heightMarkers, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveSpaceTrack(t.Context(), spaceMarker.TrackID, database.SpaceTrackEvidence{Altitude: highAltitude}); err != nil {
+		t.Fatal(err)
+	}
+	const wideFlight = "browser-uploaded-flight"
+	const flightAltitude = 11712.2
+	var wideFlightCards []database.EnvironmentRecord
+	var wideFlightMarkers []database.Marker
+	for index, location := range [][2]float64{{38.92, -77.56}, {51.99, 3.16}} {
+		marker := database.Marker{TrackID: wideFlight, Lat: location[0], Lon: location[1],
+			Date: 1700100000 + int64(index)*20000, Speed: 230, DoseRate: .18}
+		wideFlightCards = append(wideFlightCards, database.EnvironmentRecord{Key: database.MarkerCardKey(marker),
+			Payload: environment.MarkerAltitude{Ellipsoid: environment.Number("11712.2")}})
+		for zoom := range 21 {
+			marker.Zoom = zoom
+			wideFlightMarkers = append(wideFlightMarkers, marker)
+		}
+	}
+	if err := store.InsertMarkersBulk(t.Context(), nil, wideFlightMarkers, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveEnvironmentRecords(t.Context(), database.MarkerCardTerrainKind, wideFlightCards); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveTrackViewAltitude(t.Context(), wideFlight, flightAltitude); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveEnvironmentRecords(t.Context(), "plane-confirmed", []database.EnvironmentRecord{{Key: wideFlight, Payload: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveEnvironmentRecords(t.Context(), database.MarkerCardTerrainKind, []database.EnvironmentRecord{
+		{Key: database.MarkerCardKey(spaceMarker), Payload: environment.MarkerAltitude{Ellipsoid: &highAltitude}},
+		{Key: database.MarkerCardKey(atomMarker), Payload: environment.MarkerAltitude{Recorded: &atomMarker.Altitude, RecordedDatumUnknown: true}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sampleTime := time.Date(2022, time.November, 18, 12, 0, 0, 0, time.UTC)
+	orion := radlabimport.Series{Dataset: radlabimport.Dataset{Instrument: "EAD"}, Spacecraft: "Orion", Body: "Moon", Trajectory: "Moon flyby"}
+	if err := radlabimport.SaveMonth(t.Context(), store, radlabimport.Month(sampleTime), map[radlabimport.Series][]radlabimport.Sample{
+		orion: {{Millis: sampleTime.UnixMilli(), Timestamp: sampleTime.Format(time.RFC3339), AbsorbedDose: "5"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	card := database.EnvironmentRecord{Key: database.MarkerCardKey(measurements[2]), Payload: environment.MarkerAltitude{SeaLevel: &altitude}}
+	if err := store.SaveEnvironmentRecords(t.Context(), database.MarkerCardTerrainKind, []database.EnvironmentRecord{card}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetMaintenanceState(t.Context(), store.Driver, markerZoomRebuildMaintenanceTask, "done", "test fixture"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func seedHighLatencyBrowserDatabase(t *testing.T, path string) {
+	t.Helper()
+	store, err := database.NewDatabase(database.Config{DBType: "sqlite", DBPath: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB.Close()
+	trackCount := 40
+	if configured := os.Getenv("PELORA_BENCH_TRACKS"); configured != "" {
+		count, err := strconv.Atoi(configured)
+		if err != nil || count < 3 || count > 40 {
+			t.Fatalf("invalid PELORA_BENCH_TRACKS %q", configured)
+		}
+		trackCount = count
+	}
+	for track := range trackCount {
+		speed := []float64{2, 20, 140}[track%3]
+		trackID := fmt.Sprintf("benchmark-%02d", track)
+		points := make([]database.Marker, 0, 3600)
+		for point := range 1200 {
+			marker := database.Marker{TrackID: trackID, DeviceName: "Benchmark detector", Date: 1700030000 + int64(track*1200+point),
+				Lat: 49.376 + float64(point%48)*.0014, Lon: 14.393 + float64(track-trackCount/2)*.002 + float64(point/48)*.0014,
+				Speed: speed, DoseRate: .05 + float64(point%127)/200, CountRate: float64(300 + point%90)}
+			for _, zoom := range []int{0, 13, 14} {
+				marker.Zoom = zoom
+				points = append(points, marker)
+			}
+		}
+		if err := store.InsertMarkersBulk(t.Context(), nil, points, store.Driver, 256, nil, database.WorkloadArchive); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func writeCesiumBrowserDEM(t *testing.T, directory string) {
+	t.Helper()
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(directory, ".complete-v1"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Create(filepath.Join(directory, "N49E014.hgt.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	archive := zip.NewWriter(file)
+	tile, err := archive.Create("N49E014.hgt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	samples := make([]byte, 1201*1201*2)
+	for index := range 1201 * 1201 {
+		row, column := index/1201, index%1201
+		ridgeNorth := max(0, 130-max(row-300, 300-row))
+		ridgeEast := max(0, 140-max(column-276, 276-column))
+		height := 480 + column/8 + ridgeNorth*ridgeEast/10
+		binary.BigEndian.PutUint16(samples[2*index:], uint16(height))
+	}
+	if _, err := tile.Write(samples); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
