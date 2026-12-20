@@ -87,7 +87,7 @@ import (
 // simple and mirrors the "A little copying is better than a little dependency"
 // proverb by avoiding extra runtime file IO.
 //
-//go:embed public_html/* LICENSE LICENSE.CC0 LICENSE.MAPLIBRE LICENSE.MAPLIBRE-LEAFLET
+//go:embed public_html/* LICENSE licenses/*
 //go:embed public_html/translations/*.json all:public_html/precompressed
 var content embed.FS
 
@@ -6255,8 +6255,11 @@ func loadRadLabProgress(boundary context.Context, store *database.Database, key 
 	return progress, err
 }
 
-func saveRadLabProgress(boundary context.Context, store *database.Database, key string, progress radLabProgress) error {
-	return store.SaveEnvironmentRecords(boundary, radLabProgressKind, []database.EnvironmentRecord{{Key: key, Payload: progress}})
+func saveRadLabProgress(boundary context.Context, store *database.Database, key string, progress radLabProgress, out io.Writer) error {
+	label := "контрольная точка " + progress.Next.Format("2006-01")
+	return retryRadLabStorage(boundary.Done(), label, out, func() error {
+		return store.SaveEnvironmentRecords(boundary, radLabProgressKind, []database.EnvironmentRecord{{Key: key, Payload: progress}})
+	})
 }
 
 func startRadLabImport(stop <-chan struct{}, store *database.Database, client *http.Client, automatic bool) (chan<- radLabRequest, <-chan struct{}) {
@@ -6328,7 +6331,7 @@ func syncRadLabArchive(boundary context.Context, store *database.Database, clien
 		progress = radLabProgress{Next: radLabFirstMonth(), SessionID: sessionID}
 	}
 	progress.Until = now.UTC().Truncate(time.Second)
-	if err := saveRadLabProgress(boundary, store, key, progress); err != nil {
+	if err := saveRadLabProgress(boundary, store, key, progress, out); err != nil {
 		return err
 	}
 	if _, err := fmt.Fprintf(out, "NASA RadLab: %s — %s UTC.\n", progress.Next.Format(time.DateOnly), progress.Until.Format(time.DateTime)); err != nil {
@@ -6357,7 +6360,7 @@ func syncRadLabArchive(boundary context.Context, store *database.Database, clien
 			}
 			if delay := radLabRetryDelay(err); delay > 0 && boundary.Err() == nil {
 				progress.RetryAt = time.Now().UTC().Add(delay)
-				if err := saveRadLabProgress(boundary, store, key, progress); err != nil {
+				if err := saveRadLabProgress(boundary, store, key, progress, out); err != nil {
 					return err
 				}
 				if _, err := fmt.Fprintf(out, "NASA RadLab: %v. Повтор после %s.\n", err, progress.RetryAt.Format(time.RFC3339)); err != nil {
@@ -6370,7 +6373,7 @@ func syncRadLabArchive(boundary context.Context, store *database.Database, clien
 		progress.Next = next
 		progress.RetryAt = time.Time{}
 		progress.Finished = !next.Before(progress.Until)
-		if err := saveRadLabProgress(boundary, store, key, progress); err != nil {
+		if err := saveRadLabProgress(boundary, store, key, progress, out); err != nil {
 			return err
 		}
 	}
@@ -6393,9 +6396,9 @@ func radLabRetryDelay(err error) time.Duration {
 
 // A serialization failure aborts the transaction. Retry from durable state
 // while keeping the downloaded observations in the owner's current session.
-func retryRadLabStorage(stop <-chan struct{}, month string, out io.Writer, save func() error) error {
-	const maxAttempts = 5
-	for attempt := 1; ; attempt++ {
+func retryRadLabStorage(stop <-chan struct{}, operation string, out io.Writer, save func() error) error {
+	delay := 250 * time.Millisecond
+	for attempt := 2; ; attempt++ {
 		select {
 		case <-stop:
 			return context.Canceled
@@ -6403,20 +6406,21 @@ func retryRadLabStorage(stop <-chan struct{}, month string, out io.Writer, save 
 		}
 		err := save()
 		var failure interface{ SQLState() string }
-		if attempt == maxAttempts || !errors.As(err, &failure) || failure.SQLState() != "40001" {
+		if !errors.As(err, &failure) || failure.SQLState() != "40001" {
 			return err
 		}
-		if _, err := fmt.Fprintf(out, "NASA RadLab %s: конфликт записи PostgreSQL (40001). Попытка %d/%d.\n",
-			month, attempt+1, maxAttempts); err != nil {
+		if _, err := fmt.Fprintf(out, "NASA RadLab %s: конфликт записи PostgreSQL (40001). Попытка %d через %s.\n",
+			operation, attempt, delay); err != nil {
 			return err
 		}
-		timer := time.NewTimer(250 * time.Millisecond << (attempt - 1))
+		timer := time.NewTimer(delay)
 		select {
 		case <-stop:
 			timer.Stop()
 			return context.Canceled
 		case <-timer.C:
 		}
+		delay = min(2*delay, 30*time.Second)
 	}
 }
 
@@ -6458,7 +6462,7 @@ func pollRadLab(boundary context.Context, store *database.Database, client *http
 	}
 	progress.Next = target.AddDate(0, -1, 0)
 	progress.Finished = progress.Finished || progress.Next.Before(radLabFirstMonth())
-	if err := saveRadLabProgress(boundary, store, key, progress); err != nil {
+	if err := saveRadLabProgress(boundary, store, key, progress, log.Writer()); err != nil {
 		return 0, err
 	}
 	setImportStatus("ISS", "idle")
@@ -9392,11 +9396,11 @@ func licenseHandler(w http.ResponseWriter, r *http.Request) {
 	case "mit":
 		file = "LICENSE"
 	case "cc0":
-		file = "LICENSE.CC0"
+		file = "licenses/LICENSE.CC0"
 	case "maplibre":
-		file = "LICENSE.MAPLIBRE"
+		file = "licenses/LICENSE.MAPLIBRE"
 	case "maplibre-leaflet":
-		file = "LICENSE.MAPLIBRE-LEAFLET"
+		file = "licenses/LICENSE.MAPLIBRE-LEAFLET"
 	default:
 		http.NotFound(w, r)
 		return

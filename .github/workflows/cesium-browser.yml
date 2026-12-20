@@ -4,7 +4,7 @@ on:
   pull_request:
     paths:
       - 'chicha-isotope-map.go'
-      - 'cesium_browser_test.go'
+      - 'chicha-isotope-map_test.go'
       - 'pkg/dem/**'
       - 'pkg/database/**'
       - 'public_html/**'
