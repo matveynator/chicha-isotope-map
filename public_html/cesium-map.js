@@ -568,6 +568,22 @@ function createPeloraCesiumScene(container, options) {
     return CesiumAPI.Cartesian3.fromDegrees(measurement.lon, measurement.lat, measurement.ellipsoidHeight);
   }
 
+  const playbackOccluder = new CesiumAPI.EllipsoidalOccluder(scene.globe.ellipsoid);
+  const playbackPixel = new CesiumAPI.Cartesian2();
+  const playbackDirection = new CesiumAPI.Cartesian3();
+  function isOrbitalPlaybackPointVisible(marker) {
+    const position = absolutePosition(marker);
+    if (!position) return false;
+    const camera = scene.camera;
+    CesiumAPI.Cartesian3.subtract(position, camera.positionWC, playbackDirection);
+    if (CesiumAPI.Cartesian3.dot(playbackDirection, camera.directionWC) <= 0) return false;
+    playbackOccluder.cameraPosition = camera.positionWC;
+    if (!playbackOccluder.isPointVisible(position)) return false;
+    const pixel = CesiumAPI.SceneTransforms.worldToWindowCoordinates(scene, position, playbackPixel);
+    return !!pixel && pixel.x >= 0 && pixel.y >= 0 &&
+      pixel.x < scene.canvas.clientWidth && pixel.y < scene.canvas.clientHeight;
+  }
+
   function batchFor(layerName, latitude, longitude, absolute, zoom) {
     // At low detail, larger geographic batches avoid a draw call for each
     // sparsely populated region of a globe-scale view.
@@ -774,7 +790,7 @@ function createPeloraCesiumScene(container, options) {
       scene.requestRender();
     },
     add: schedule, remove, restyle, recolorMarkers, setImagery, setView, fitElevatedTrack, cameraView, cameraState, restoreCamera,
-    zoomBy,
+    zoomBy, isOrbitalPlaybackPointVisible,
     destroy: function() {
       disposed = true;
       abort.abort();

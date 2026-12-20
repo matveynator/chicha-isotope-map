@@ -199,6 +199,7 @@ test('reopening a disk-backed track replays all parts and refetches an evicted p
       markers:new Map(), cacheable:true, cursor:'previous-track-end'};
     runInNewContext('(function() {\n' + trackSource + '\n})()', {
       trackDownloadKey:'track', forceReload:false, markerCacheFreshMilliseconds:300000,
+      needsTrackBounds:false,
       markerDownloads:new Map([['track', recent]]), markerStreamSource:null,
       window:{indexedDB:{}}, navigator:{onLine:true}, isActiveLoad:() => true,
       receiveTrackMarker:marker => received.push(marker.id),

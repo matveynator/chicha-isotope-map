@@ -183,6 +183,32 @@ func seedCesiumBrowserDatabase(t *testing.T, path string) {
 	if err := store.SaveSpaceTrack(t.Context(), spaceMarker.TrackID, database.SpaceTrackEvidence{Altitude: highAltitude}); err != nil {
 		t.Fatal(err)
 	}
+	const wideFlight = "browser-uploaded-flight"
+	const flightAltitude = 11712.2
+	var wideFlightCards []database.EnvironmentRecord
+	var wideFlightMarkers []database.Marker
+	for index, location := range [][2]float64{{38.92, -77.56}, {51.99, 3.16}} {
+		marker := database.Marker{TrackID: wideFlight, Lat: location[0], Lon: location[1],
+			Date: 1700100000 + int64(index)*20000, Speed: 230, DoseRate: .18}
+		wideFlightCards = append(wideFlightCards, database.EnvironmentRecord{Key: database.MarkerCardKey(marker),
+			Payload: environment.MarkerAltitude{Ellipsoid: environment.Number("11712.2")}})
+		for zoom := range 21 {
+			marker.Zoom = zoom
+			wideFlightMarkers = append(wideFlightMarkers, marker)
+		}
+	}
+	if err := store.InsertMarkersBulk(t.Context(), nil, wideFlightMarkers, store.Driver, 100, nil, database.WorkloadArchive); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveEnvironmentRecords(t.Context(), database.MarkerCardTerrainKind, wideFlightCards); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveTrackViewAltitude(t.Context(), wideFlight, flightAltitude); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveEnvironmentRecords(t.Context(), "plane-confirmed", []database.EnvironmentRecord{{Key: wideFlight, Payload: true}}); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.SaveEnvironmentRecords(t.Context(), database.MarkerCardTerrainKind, []database.EnvironmentRecord{
 		{Key: database.MarkerCardKey(spaceMarker), Payload: environment.MarkerAltitude{Ellipsoid: &highAltitude}},
 		{Key: database.MarkerCardKey(atomMarker), Payload: environment.MarkerAltitude{Recorded: &atomMarker.Altitude, RecordedDatumUnknown: true}},

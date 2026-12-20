@@ -192,6 +192,22 @@ try {
     await until(`performance.timeOrigin !== ${previousOrigin} && document.querySelector("#sfPlane") !== null`,'Map controls missing');
   }
   if (process.argv[3] === 'space') {
+    await call('Page.navigate', {url: origin + '/?view=3d&speed=orbit&zoom=3&minLat=-40&maxLat=60&minLon=-85&maxLon=20'});
+    await until(`window.testCesiumPoints && [...testCesiumPoints.values()].some(point =>
+      point.id?.sourceMarker?.trackID === 'browser-orbit') && typeof window.__toggleMapPlayback === 'function'`,
+      'The orbital overview and playback control did not load');
+    assert(await run(`(() => {
+      const point = [...testCesiumPoints.values()].find(point => point.id?.sourceMarker?.trackID === 'browser-orbit').id.sourceMarker;
+      const view = spatialMapSession.view;
+      const opposite = {...point, lat: -point.lat, lon: point.lon + 180, earthFixed: undefined};
+      if (!view.isOrbitalPlaybackPointVisible(point) || view.isOrbitalPlaybackPointVisible(opposite)) return false;
+      window.__toggleMapPlayback();
+      if (!trackPlaybackActive) return false;
+      const camera = view.cameraView();
+      view.setView(camera.lat, camera.lon + 10, camera.zoom);
+      useSpatialViewport(view.cameraView());
+      return !trackPlaybackActive && !!spatialMapSession;
+    })()`), 'Orbital playback should reject the far side and release the stream on a camera change');
     await call('Page.navigate', {url: origin + '/trackid/browser-space-altitude?view=3d&speed=orbit'});
     await until(`window.testCesiumPoints && [...testCesiumPoints.values()].some(point =>
       point.id.sourceMarker?.trackID === 'browser-space-altitude' &&
@@ -881,6 +897,12 @@ try {
     Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackID === 'plane')`, 'Switching the aircraft track to 2D lost its markers');
   await until('markerSettledToken === markerLoadToken && !isTrackViewReloadSuppressed()',
     'The flat aircraft track did not settle');
+  // The first flat viewport update may legitimately change the track download scope.
+  const beforeFlatUpdate = await run('markerLoadToken');
+  await run('updateMarkers()');
+  await until(`markerLoadToken > ${beforeFlatUpdate} && markerSettledToken === markerLoadToken &&
+    trackViewMarkersReady && !isTrackViewReloadSuppressed()`,
+    'The initial flat track viewport update did not settle');
   const fullTrackRequests = measurementRequests.filter(request => request.get('trackID') === 'plane').length;
   const beforeTrackViewport = await run('({zoom:map.getZoom(), key:activeTrackDownloadKey, width:innerWidth})');
   const beforeTrackPan = await run('markerLoadToken');
@@ -899,6 +921,23 @@ try {
   await until(`performance.timeOrigin !== ${flatNavigation} && typeof circleMarkers !== 'undefined' &&
     Object.values(circleMarkers).some(marker => marker.sourceMarker?.trackID === 'plane')`, 'Explicit 2D aircraft link lost its track');
   assert.equal(await run('typeof Cesium'), 'undefined', 'Explicit 2D aircraft link loaded Cesium');
+  const uploadedFlight = origin + '/trackid/browser-uploaded-flight?minLat=38.92&minLon=-77.56&maxLat=51.99&maxLon=3.16&zoom=14';
+  for (const [width, height] of [[960,720], [430,780]]) {
+    await call('Emulation.setDeviceMetricsOverride', {width,height,deviceScaleFactor:1,mobile:false});
+    const navigation = await run('performance.timeOrigin');
+    await call('Page.navigate', {url:uploadedFlight});
+    await until(`performance.timeOrigin !== ${navigation} && window.testCesiumPoints && spatialMapSession?.view.cameraState()[2] > 11712.2 && (() => {
+      const scene = window.testCesiumScene;
+      const endpoints = [...testCesiumPoints.values()].filter(point =>
+        point.id?.sourceMarker?.trackID === 'browser-uploaded-flight');
+      return endpoints.length >= 2 && endpoints.every(point => {
+        const pixel = Cesium.SceneTransforms.worldToWindowCoordinates(scene, point.position);
+        return pixel && pixel.x > 0 && pixel.x < scene.canvas.clientWidth &&
+          pixel.y > 0 && pixel.y < scene.canvas.clientHeight;
+      });
+    })()`, 'The uploaded flight was not framed above altitude with both endpoints on screen');
+  }
+  await call('Emulation.clearDeviceMetricsOverride');
   const seamCamera = '179.999,0.06,20000,0,-90,0';
   const seamDate = '&from=1700030000&to=1700030003&dateMode=month';
   const seamQuery = 'view=3d&speed=ped&theme=dark&camera='+seamCamera+seamDate;
@@ -992,6 +1031,29 @@ try {
   assert.equal(measurementRequests.length - staleRequestStart, 1, 'Expired viewport was not revalidated once');
   assert.equal(measurementRequests[staleRequestStart].get('validate'), 'obsolete-test-region');
 
+  const staleDiskManifest = await call('Runtime.evaluate', {expression:
+    `(async () => {
+      const query = parseMarkerStreamQueryParams(new URLSearchParams(${JSON.stringify(coldBounds.toString())}), 'ped');
+      const entry = await offlineCacheStorage.readMarkerStream(markerDownloadKey(query));
+      if (!entry?.markers?.length) return false;
+      const generation = newMarkerPartGeneration();
+      await offlineCacheStorage.writeMarkerPart(generation, 0, entry.markers);
+      const database = await openOfflineCacheDatabase();
+      const transaction = database.transaction([offlineCacheStoreMarkerStreams], 'readwrite');
+      const manifest = {...entry, generation, partCount:1, head:'', revision:'', cursor:'v2.invalid',
+        savedAt:Date.now() - markerCacheFreshMilliseconds - 1000, complete:true};
+      delete manifest.markers;
+      transaction.objectStore(offlineCacheStoreMarkerStreams).put(manifest);
+      await new Promise((resolve, reject) => {
+        transaction.oncomplete = resolve;
+        transaction.onabort = () => reject(transaction.error);
+      });
+      return true;
+    })()`, awaitPromise:true, returnByValue:true});
+  assert(staleDiskManifest.result?.value, 'Could not store a stale multipart marker manifest');
+  await open(seamQuery);
+  await until(`markerSettledToken === markerLoadToken && markerLayerState.ped.loaded &&
+    Object.keys(circleMarkers).length === 2`, 'The stale multipart manifest stopped the marker layer from refreshing');
 
   const emptyCacheWrite = await call('Runtime.evaluate', {expression:
     `(async () => {

@@ -697,7 +697,7 @@ func (h *Handler) handleTracksByMonth(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) serveTrackData(w http.ResponseWriter, r *http.Request, trackID string) {
 	ctx := r.Context()
 
-	reference, err := h.DB.ResolveOrbitTrack(ctx, trackID)
+	reference, err := h.DB.ResolveTrackReference(ctx, trackID)
 	if err != nil {
 		h.handleCacheError(w, "orbital track reference", err)
 		return

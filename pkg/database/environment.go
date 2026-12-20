@@ -268,6 +268,16 @@ func (db *Database) EnvironmentMarkersThrough(ctx context.Context, track string,
 }
 
 func (db *Database) EnvironmentNeighbors(ctx context.Context, marker Marker, radius float64, limit int) ([]Marker, error) {
+	return db.environmentNeighbors(ctx, marker, radius, 0, limit)
+}
+
+// MeasurementNeighbors limits the archive probe to nearby raw measurements
+// within the possible time zone difference.
+func (db *Database) MeasurementNeighbors(ctx context.Context, marker Marker, radius float64, seconds int64, limit int) ([]Marker, error) {
+	return db.environmentNeighbors(ctx, marker, radius, seconds, limit)
+}
+
+func (db *Database) environmentNeighbors(ctx context.Context, marker Marker, radius float64, seconds int64, limit int) ([]Marker, error) {
 	// Longitude expands towards the poles and wraps at the date line.
 	latitudeDelta := radius / 110000
 	longitudeDelta := environment.LongitudeDelta(marker.Lat, radius)
@@ -286,6 +296,10 @@ func (db *Database) EnvironmentNeighbors(ctx context.Context, marker Marker, rad
 	default:
 		query += " AND lon BETWEEN " + next() + " AND " + next()
 		args = append(args, lower, upper)
+	}
+	if seconds > 0 {
+		query += " AND date BETWEEN " + next() + " AND " + next()
+		args = append(args, marker.Date-seconds, marker.Date+seconds)
 	}
 	query += " ORDER BY date DESC,id DESC LIMIT " + next()
 	args = append(args, limit)

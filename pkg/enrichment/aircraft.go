@@ -8,7 +8,7 @@ import (
 	"github.com/matveynator/chicha-isotope-map/pkg/database"
 )
 
-const aircraftAlgorithm = "agl-strict-80-v1"
+const aircraftAlgorithm = "agl-sustained-flight-v2"
 
 type aircraftReview struct {
 	Revision  database.AircraftRevision
@@ -172,6 +172,9 @@ func reviewAircraftTrack(stop <-chan struct{}, db *database.Database, boundary c
 	total := revision.Count
 	minimum := total - (total+4)/5 + 1
 	var after, above, known, checked int64
+	var firstFast, lastFast int64
+	var fastSamples int
+	var sustained bool
 	for after < revision.LastID {
 		select {
 		case <-stop:
@@ -192,16 +195,31 @@ func reviewAircraftTrack(stop <-chan struct{}, db *database.Database, boundary c
 					above++
 				}
 			}
+			// A sustained high-speed climb or cruise can identify a flight
+			// even when DEM coverage or GPS fixes are missing elsewhere.
+			if !sample.High || sample.Speed < 70 || sample.Speed > 400 {
+				firstFast, lastFast, fastSamples = 0, 0, 0
+				continue
+			}
+			if lastFast == 0 || sample.Date <= lastFast || sample.Date-lastFast > 30 {
+				firstFast, fastSamples = sample.Date, 0
+			}
+			lastFast = sample.Date
+			fastSamples++
+			if fastSamples >= 5 && lastFast-firstFast >= 30 {
+				sustained = true
+				break
+			}
 		}
 		checked += int64(len(page))
 		after = page[len(page)-1].ID
-		if above >= minimum || (known > 0 && above+total-checked < minimum) {
+		if sustained || above >= minimum || (revision.PeakSpeed < 70 && known > 0 && above+total-checked < minimum) {
 			break
 		}
 	}
 	var classification *bool
 	if known > 0 {
-		isAircraft := total > 0 && above >= minimum
+		isAircraft := sustained || total > 0 && above >= minimum
 		classification = &isAircraft
 	}
 	// A writer can publish new evidence between pages. Leave the old review
